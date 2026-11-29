@@ -45,7 +45,7 @@ from protocol import MatterWrite
 
 __all__ = [
     "OfferedSetting", "PlannedWrite", "MARKER_YES", "MARKER_NO",
-    "offered_settings", "unimplemented_states", "config_ui_values",
+    "offered_settings", "unimplemented_states", "undetermined_states", "config_ui_values",
     "validate_settings", "planned_writes", "apply_setting",
     "RemovedStateLog", "PrimedLookup", "picker_rows", "edited_settings", "matches_seed", "candidate_edits", "NO_ATTRIBUTE_LIST_REASON",
     "UNREAD_OPTION_ID", "UNREAD_OPTION_LABEL",
@@ -214,10 +214,14 @@ def unimplemented_states(device_type_id: str,
     and the attribute is absent from it. ``implements`` returning None (never
     reconciled, cluster not captured, list unparseable) keeps the state.
 
-    That also makes the answer stable across a restart in the way that matters:
-    state lists are built at device start, while AttributeLists are cached at
+    State lists are built at device start, while AttributeLists are cached at
     reconcile, so there is always a window where nothing is known. Treating that
-    window as "absent" would make states vanish and reappear on every launch.
+    window as "absent" would withdraw states a device holds on every launch, so
+    this function alone keeps them. It does NOT, by itself, stop a state a
+    positive NO already withdrew from being re-created in that window: for that
+    ``getDeviceStateList`` also consults :func:`undetermined_states` and the
+    persisted :class:`RemovedStateLog` (issue #402), and declines to re-declare
+    a state the device does not hold and a positive NO removed last time.
     """
     absent: list[DeviceSetting] = []
     for setting in settings_for_type(device_type_id):
@@ -225,6 +229,22 @@ def unimplemented_states(device_type_id: str,
         if implements(listed, setting.attribute) is False:
             absent.append(setting)
     return absent
+
+
+def undetermined_states(device_type_id: str,
+                        attribute_list: Optional[Callable] = None) -> list[DeviceSetting]:
+    """Settings whose answer is UNKNOWN for this unit (``implements`` is None).
+
+    The sibling of :func:`unimplemented_states`: that one lists positive NOs,
+    this lists the settings nobody could answer yet (cold cache, cluster not
+    captured, list unparseable). Never a reason to withdraw a state.
+    """
+    unknown: list[DeviceSetting] = []
+    for setting in settings_for_type(device_type_id):
+        listed = attribute_list(setting.cluster) if attribute_list is not None else None
+        if implements(listed, setting.attribute) is None:
+            unknown.append(setting)
+    return unknown
 
 
 def config_ui_values(device_type_id: str, states: dict, limits: LimitsLookup,
@@ -672,6 +692,15 @@ class RemovedStateLog:
     def fingerprint(removed: Iterable[str]) -> str:
         """A stable, order-independent answer for a removed-key set."""
         return ",".join(sorted(set(removed)))
+
+    def last_removed(self, dev_id: Any) -> set[str]:
+        """The removed keys last recorded for this device (issue #402).
+
+        Empty when nothing is recorded or the stored fingerprint is unusable.
+        """
+        with self._lock:
+            stored = self._last.get(str(int(dev_id)), "")
+        return {key for key in str(stored).split(",") if key}
 
     def should_log(self, dev_id: Any, fingerprint: str) -> bool:
         """Has this device's removed-set changed since it was last logged?

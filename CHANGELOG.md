@@ -10,6 +10,7 @@ current version is `Info.plist`'s `PluginVersion`.
   by a placeholder write (issue #402). The plugin no longer writes a state that already
   holds the value, and its placeholder writes no longer clear a device's error flag.
 - A colour or white-level command no longer clears a device's error flag (issue #390).
+- A state a device does not implement is no longer re-created and removed again at every plugin start, which also moved its "last successful communication" time (issue #402).
 
 ## 2026.39.2 — Failed commands are no longer hidden
 

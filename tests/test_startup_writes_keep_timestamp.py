@@ -165,6 +165,39 @@ def test_relay_first_start_writes_placeholder_and_keeps_error(plugin_cls, ds, in
     assert dev.errorState == "unreachable"
 
 
+def test_relay_without_start_up_on_off_restart_declares_and_writes_nothing(
+        plugin_cls, ds, indigo_env, mock_indigo_base, mock_logger):
+    """The live 2026-11-29 case: the unit does not implement StartUpOnOff (a positive NO
+    persisted last run), the AttributeList cache is cold at start, and the node is
+    unreachable. The state must not be re-declared (a re-declare plus the "unknown"
+    display write is what moved lastSuccessfulComm), and nothing may be written."""
+    from test_plugin_module import _state_list_plugin
+    _indigo, devices = indigo_env
+    dev = _relay(5, {"onOffState": False, "onTime": 0, "onTime.ui": "<unused>"})
+    devices.add(dev)
+    _unreachable(dev)
+    _fatal(dev)
+    dev.states.pop("startUpOnOff", None)        # the observed device holds no such state
+    dev.states.pop("startUpOnOff.ui", None)
+    real = _state_list_plugin(plugin_cls, mock_indigo_base, mock_logger, {})
+    real.device_sync = ds                       # the real, cold cache
+    real.removed_state_log.record(5, "startUpOnOff")
+    declared = []
+
+    def refresh():
+        keys = [state["Key"] for state in real.getDeviceStateList(dev)]
+        declared.append(keys)
+        for key in keys:                        # Indigo adds a declared state at its default 0
+            dev.states.setdefault(key, 0)
+
+    dev.stateListOrDisplayStateIdChanged = refresh
+    _start(plugin_cls, ds, dev)
+    assert declared and "startUpOnOff" not in declared[0]
+    assert "startUpOnOff" not in dev.states
+    assert dev.attempts == []
+    assert dev.errorState == "unreachable"
+
+
 def _node(dev_id=6, states=None):
     return FakeDev(dev_id, "Node", "matterNode", {"nodeId": "42"}, states)
 
