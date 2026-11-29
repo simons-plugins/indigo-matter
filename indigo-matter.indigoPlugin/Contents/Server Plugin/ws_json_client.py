@@ -201,8 +201,9 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
         #: is the only place a broken supervisor is ever mentioned.
         self._outage_check_failed = False
         self._diag_fired = False
-        #: Set when the current connection delivered a frame after its handshake —
-        #: the proof it was a working connection, not merely an accepted socket.
+        #: Set when the current connection delivered a frame after its handshake, or
+        #: got an inline handshake request answered — the proof it was a working
+        #: connection, not merely an accepted socket.
         self._frame_seen = False
         self._sleep = sleep
         self._now = now
@@ -847,10 +848,15 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
                 self._handle_frame(incoming)
 
         try:
-            return await asyncio.wait_for(_pump(), timeout)
+            result = await asyncio.wait_for(_pump(), timeout)
         except asyncio.TimeoutError:
             raise asyncio.TimeoutError(
                 f"{what} not answered within {timeout:g}s by {self.PEER} ({self.uri})") from None
+        # An answered request (an error response raised above) proves the peer is
+        # working just as a listened frame does — a bridge that attached may then
+        # say nothing for hours, and its eventual drop is not a failed connection.
+        self._frame_seen = True
+        return result
 
     # ------------------------------------------------------------------
     # Lifecycle helpers

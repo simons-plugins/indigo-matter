@@ -18,6 +18,7 @@ import types
 
 import pytest
 
+import bridge_client as bridge_client_module
 import bridge_protocol
 import protocol
 from bridge_client import BridgeClient
@@ -1050,8 +1051,8 @@ class _EndsWith(FakeWebSocket):
     the node dump arrived", 1 is "dropped after the dump".
     """
 
-    def __init__(self, error, frames_first: int = 0):
-        super().__init__()
+    def __init__(self, error, frames_first: int = 0, **kw):
+        super().__init__(**kw)
         self._error = error
         self._frames_first = frames_first
 
@@ -1126,6 +1127,80 @@ class TestFirstFrameBeforeBackoffResets:
             return delays
         delays = run(scenario())
         assert delays[:3] == [1, 2, 1], f"a good connection rewinds the grown backoff: {delays}"
+
+
+class TestAnsweredInlineRequestCountsAsAWorkingConnection:
+    """A bridge that attached is a working connection even if it then says nothing.
+
+    The attach answer is read inline by `_handshake_request`, never by `_listen`, and
+    a healthy bridge with nothing to report sends no frame afterwards — so without
+    this its eventual drop would be counted as a failed connection.
+    """
+
+    HELLO = {"protocolVersion": bridge_protocol.PROTOCOL_VERSION, "bridgeVersion": "1",
+             "matterJsVersion": "1"}
+    STATUS = {"commissioned": False, "fabrics": [], "endpointCount": 0, "endpoints": [], "drift": []}
+
+    def _socket(self, answer):
+        def responder(frame):
+            if answer == "ok":
+                return [{"message_id": frame["message_id"], "result": self.STATUS}]
+            if answer == "error":
+                return [{"message_id": frame["message_id"], "error_code": "SOME_ATTACH_ERROR",
+                         "details": "nope"}]
+            return []  # "silent": the attach is never answered
+        return _EndsWith(ConnectionError("dropped"), handshake=self.HELLO, responder=responder)
+
+    def _drive(self, mock_logger, answer, stop_after):
+        delays = []
+
+        def fatal_report(_n):
+            raise AssertionError("repeated-failure report fired for a working connection")
+
+        async def scenario():
+            async def fake_sleep(delay):
+                delays.append(delay)
+                if len(delays) >= stop_after:
+                    await client.close()
+                await asyncio.sleep(0)
+
+            client = BridgeClient(mock_logger, {}, connect=lambda uri: returns(self._socket(answer)),
+                                  sleep=fake_sleep, on_repeated_failure=fatal_report)
+            await asyncio.wait_for(client.run(), timeout=5)
+        run(scenario())
+        return delays
+
+    def test_an_attached_bridge_that_drops_silently_twice_stays_at_the_base_backoff(self, mock_logger):
+        # The report callback is fatal: if the second quiet drop is counted as a
+        # failure it raises, and the (absorbing) hook guard logs it — asserted below.
+        delays = self._drive(mock_logger, "ok", stop_after=3)
+        assert delays == [1, 1, 1], delays
+        assert "on_repeated_failure hook raised" not in logged(mock_logger, "exception")
+
+    def test_an_error_response_to_the_attach_does_not_count_as_working(self, mock_logger):
+        delays = self._drive_expecting_failure(mock_logger, "error")
+        assert delays[:3] == [1, 2, 4], delays
+
+    def test_an_unanswered_attach_does_not_count_as_working(self, mock_logger, monkeypatch):
+        monkeypatch.setattr(bridge_client_module, "attach_timeout_for", lambda _n: 0.02)
+        delays = self._drive_expecting_failure(mock_logger, "silent")
+        assert delays[:3] == [1, 2, 4], delays
+
+    def _drive_expecting_failure(self, mock_logger, answer):
+        delays = []
+
+        async def scenario():
+            async def fake_sleep(delay):
+                delays.append(delay)
+                if len(delays) >= 3:
+                    await client.close()
+                await asyncio.sleep(0)
+
+            client = BridgeClient(mock_logger, {}, connect=lambda uri: returns(self._socket(answer)),
+                                  sleep=fake_sleep)
+            await asyncio.wait_for(client.run(), timeout=5)
+        run(scenario())
+        return delays
 
 
 class TestOversizedFrameHalts:
