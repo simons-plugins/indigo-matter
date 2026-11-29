@@ -223,6 +223,47 @@ def test_cluster_command_result_is_never_inspected(plug):
     assert plug._send_matter_command(MatterCommand(1, 1, 6, "On", {}), _dev()) is True
 
 
+def test_composite_first_fails_later_command_not_sent_and_flag_kept(plug):
+    """#390: a later success must not clear the flag a failed earlier command set."""
+    sent = []
+
+    def fake_send(command, dev):
+        sent.append(command)
+        if command == "first":
+            dev.setErrorStateOnServer("cmd failed")
+            return False
+        dev.setErrorStateOnServer("")  # a success path clears the flag
+        return True
+    plug._send_matter_command = fake_send
+    dev = SimpleNamespace(name="Lamp", error=None)
+    dev.setErrorStateOnServer = lambda v: setattr(dev, "error", v)
+    plug._send_built_commands(["first", "second"], dev)
+    assert sent == ["first"]
+    assert dev.error == "cmd failed"
+
+
+def test_composite_stops_after_a_later_failure(plug):
+    sent = []
+
+    def fake_send(command, dev):
+        sent.append(command)
+        return command == "a"
+    plug._send_matter_command = fake_send
+    plug._send_built_commands(["a", "b", "c"], SimpleNamespace(name="Lamp"))
+    assert sent == ["a", "b"]
+
+
+def test_composite_all_succeed_sends_all_and_clears_flag(plug):
+    """No regression: every command is sent and the real success path still clears the flag."""
+    _write_plug(plug, None)
+    dev = SimpleNamespace(name="Lamp", errorState="cmd failed", error="cmd failed")
+    dev.setErrorStateOnServer = lambda v: setattr(dev, "error", v)
+    from protocol import MatterCommand
+    plug._send_built_commands(
+        [MatterCommand(1, 1, 6, "On", {}), MatterCommand(1, 1, 8, "MoveToLevel", {})], dev)
+    assert dev.error == ""
+
+
 # ---------------------------------------------------------------------------
 # Universal actions (Request Status / Energy Update / Energy Reset / Beep)
 # ---------------------------------------------------------------------------

@@ -2295,13 +2295,17 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         """Send a handler's command(s). Handlers may return one MatterAction or
         a list for composite operations (the colour W slider is CT mode + level
         — two Matter commands); each is sent and acked individually so a
-        failure surfaces on the device exactly as a single command's would."""
+        failure surfaces on the device exactly as a single command's would. The
+        first failure ends the operation: a later success would clear the flag the
+        failure set, and the rest of a half-applied operation is not worth sending
+        (issue #390)."""
         if commands is None:
             return
         if not isinstance(commands, list):
             commands = [commands]
         for command in commands:
-            self._send_matter_command(command, dev)
+            if not self._send_matter_command(command, dev):
+                return
 
     def actionControlSensor(self, action, dev):  # noqa: N802
         self.logger.info('ignored "%s" — Matter sensor is read-only', dev.name)
