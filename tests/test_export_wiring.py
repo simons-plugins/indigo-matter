@@ -608,6 +608,48 @@ class TestLifecycleWiring:
         plug._health_tick()
         plug.export_bridge.health_tick.assert_called_once_with()
 
+    def _tick_matter(self, plug, ticks, **matter):
+        plug.runtime = Mock(is_running=True)
+        plug.export_bridge = None
+        plug._matter_halted_reported = False
+        plug.matter = Mock(connected=False, **matter)
+        for _ in range(ticks):
+            plug._health_tick()
+        return " ".join(str(c) for c in plug.logger.warning.call_args_list)
+
+    def _said(self, plug):
+        return " ".join(str(c) for c in plug.logger.warning.call_args_list)
+
+    def test_a_halt_landing_after_earlier_disconnected_ticks_is_still_reported_once(self, plug):
+        # The tick counter keeps counting while disconnected, so a halt that lands
+        # at tick 3 must not depend on tick == 1 (and must not be silenced by the
+        # halted branch swallowing the tick-4 warning).
+        self._tick_matter(plug, 2, halted=False, halted_reason=None)
+        plug.matter.halted, plug.matter.halted_reason = True, "frame_too_big"
+        for _ in range(5):
+            plug._health_tick()
+        said = self._said(plug)
+        assert said.count("HALTED") == 1 and "frame_too_big" in said, said
+        assert "still not connected" not in said, said
+
+    def test_a_second_halt_after_recovery_is_reported_again(self, plug):
+        self._tick_matter(plug, 3, halted=True, halted_reason="frame_too_big")
+        plug.matter.halted, plug.matter.connected = False, True
+        plug._health_tick()                       # recovered: the latch re-arms
+        plug.matter.halted, plug.matter.connected = True, False
+        for _ in range(3):
+            plug._health_tick()
+        assert self._said(plug).count("HALTED") == 2
+
+    def test_a_halted_matter_client_is_reported_as_halted_once_not_as_transient(self, plug):
+        said = self._tick_matter(plug, 6, halted=True, halted_reason="frame_too_big")
+        assert said.count("HALTED") == 1 and "frame_too_big" in said, said
+        assert "still not connected" not in said, "a permanent halt must not read as transient"
+
+    def test_an_unhalted_disconnected_matter_client_keeps_the_generic_warning(self, plug):
+        said = self._tick_matter(plug, 4, halted=False, halted_reason=None)
+        assert "still not connected after ~1 min" in said and "HALTED" not in said, said
+
     def test_the_watchdog_skips_a_bridge_that_does_not_exist(self, plug):
         plug.export_bridge = None
         plug.runtime = Mock(is_running=True)

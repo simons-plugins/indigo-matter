@@ -3,6 +3,26 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.1 — A very large Matter device list no longer causes a silent reconnect loop
+
+- If matter-server's list of devices was ever bigger than the plugin could receive in one
+  piece (more than about 140 devices), the plugin dropped the connection and reconnected
+  every second, and every Matter device kept flipping to unreachable (issue #396). The
+  log only repeated the connection library's own "frame exceeds limit" text, with no
+  plain statement of the cause and no end to the loop. The plugin now accepts a list of
+  several thousand devices.
+- If the device list is too large even for that, the plugin stops reconnecting to
+  matter-server and logs one error naming the cause. Restarting the plugin will fail the
+  same way for as long as the list stays that large. The plugin's regular connection
+  check now also says the matter-server connection is halted, instead of "still not
+  connected".
+- This one concerns the matter-server connection only: a connection that opens but drops
+  before matter-server has sent anything is no longer treated as a good connection. The
+  wait between reconnects now grows. When the plugin manages matter-server itself, its
+  usual "cannot reach matter-server" diagnosis also appears, as for any other failing
+  connection; with a matter-server you run yourself, only the growing wait and the
+  per-attempt log lines show it.
+
 ## 2026.39.0 — The Matter controller moves to matter-server 1.6.1
 
 - The Matter controller this release installs moves from matter-server 1.2.2 to

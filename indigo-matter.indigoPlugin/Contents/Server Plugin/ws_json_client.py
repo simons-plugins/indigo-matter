@@ -43,7 +43,7 @@ try:  # pragma: no cover - import guard
     WS_ERRORS: tuple = (OSError, ConnectionError, WebSocketException)
 
     def _default_connect(uri: str) -> Awaitable:
-        return websockets.connect(uri, open_timeout=10, ping_interval=20)
+        return websockets.connect(uri, open_timeout=10, ping_interval=20, max_size=MAX_FRAME_BYTES)
 except ImportError:  # pragma: no cover
     websockets = None
     WS_ERRORS = (OSError, ConnectionError)
@@ -52,6 +52,17 @@ except ImportError:  # pragma: no cover
         raise RuntimeError("websockets library not available")
 
 MAX_BACKOFF = 30.0
+
+#: Largest single frame we accept. ``start_listening`` returns every node in ONE
+#: frame (about 7.6 KB a node), and the library's 1 MiB default is only ~140
+#: nodes — past it the library closes with 1009 and the dump can never arrive
+#: (issue #396). 64 MiB is ~8,000 nodes; the buffer is only allocated for a frame
+#: that actually is that large, so the headroom costs nothing on a normal home.
+MAX_FRAME_BYTES = 64 * 1024 * 1024
+
+#: Close code the library uses when a peer's frame exceeds ``max_size``. Retrying
+#: is pointless: the peer will send the same oversized frame again.
+CLOSE_MESSAGE_TOO_BIG = 1009
 
 #: How much of a bad frame goes in the log line. Enough to recognise it, not
 #: enough to let a peer that is spraying megabytes fill the Indigo event log.
@@ -82,11 +93,12 @@ def pref_str(prefs: dict, key: str, default: str) -> str:
 
 
 class ClientHalted(Exception):
-    """Raised by :meth:`WsJsonClient._handshake` to stop reconnecting.
+    """Raised by :meth:`WsJsonClient._handshake` (or ``_listen``) to stop reconnecting.
 
     For failures that reconnecting cannot fix — protocol version skew being the
     one that actually happens (BRIDGE_PROTOCOL §2, skew fails closed) — a retry
-    loop is just a spinning error. The run loop exits and stays exited until
+    loop is just a spinning error (so is a frame over the size limit, which
+    ``_listen`` halts on). The run loop exits and stays exited until
     :meth:`WsJsonClient.resume` is called.
 
     ``reason`` is a short machine-readable tag (an error code, ``version_skew``)
@@ -140,6 +152,14 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
     #: a state where ``connected`` is False and no reconnect is ever attempted.
     HELLO_TIMEOUT = 5.0
 
+    #: What proves a connection was a working one, for resetting the reconnect
+    #: backoff and the repeated-failure streak. ``False`` (default): a completed
+    #: handshake — the peer may then legitimately stay silent for hours (the bridge
+    #: node, held open un-attached in recovery). ``True``: only a frame received
+    #: after the handshake, for a peer whose handshake does not wait for its first
+    #: real answer (see :class:`matter_client.MatterClient`).
+    WORKING_NEEDS_FRAME = False
+
     # The callbacks ARE the constructor's arity — same trade BridgeClient makes
     # for its own (larger) callback set.
     # pylint: disable=too-many-arguments
@@ -190,6 +210,11 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
         #: is the only place a broken supervisor is ever mentioned.
         self._outage_check_failed = False
         self._diag_fired = False
+        #: Set when the current connection delivered a frame after its handshake.
+        #: Set per connection in :meth:`_connect_once` — True from the start for a
+        #: client without :attr:`WORKING_NEEDS_FRAME`, which therefore never takes
+        #: the frame-too-big halt in :meth:`_listen`.
+        self._frame_seen = False
         self._sleep = sleep
         self._now = now
 
@@ -251,9 +276,18 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
             halted_here = False
             try:
                 await self._connect_once()
-                attempt = 0
-                self._diag_fired = False
-                await self._listen()
+                if not self.WORKING_NEEDS_FRAME:
+                    attempt = 0
+                    self._diag_fired = False
+                try:
+                    await self._listen()
+                finally:
+                    # For a WORKING_NEEDS_FRAME peer, backoff and the failure streak
+                    # restart only once it has actually spoken after the handshake
+                    # (issue #396); every other client reset above, as always.
+                    if self._frame_seen:
+                        attempt = 0
+                        self._diag_fired = False
             except asyncio.CancelledError:
                 raise
             except ClientHalted as exc:
@@ -261,7 +295,7 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
                 self.halted = True
                 self.halted_reason = exc.reason or None
                 halted_here = True
-                self.logger.error("%s handshake refused, not reconnecting: %s", self.PEER, exc)
+                self.logger.error("%s halted, not reconnecting: %s", self.PEER, exc)
             except HandshakeFailed as exc:
                 # The peer answered and said why; retry, but do not pretend this
                 # was a dropped socket and do not dump a traceback for it.
@@ -536,6 +570,7 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
 
     async def _connect_once(self) -> None:
         self.logger.debug("connecting to %s", self.uri)
+        self._frame_seen = not self.WORKING_NEEDS_FRAME
         self._ws = await self._connect(self.uri)
         # Both peers push a BARE object as the first frame (no event/message_id
         # wrapper): matter-server's server_info, the bridge node's hello.
@@ -557,8 +592,32 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
             self._reconcile_task.add_done_callback(self._on_reconcile_done)
 
     async def _listen(self) -> None:
-        async for raw in self._ws:
-            self._handle_raw(raw)
+        try:
+            async for raw in self._ws:
+                self._frame_seen = True
+                self._handle_raw(raw)
+        except WS_ERRORS as exc:
+            # Halt only for the one case a retry cannot help: WE refused (we SENT
+            # the 1009, `.sent.code`; `.rcvd` 1009 alone is the peer refusing a
+            # frame we sent, which a reconnect does not resend) and nothing had
+            # arrived yet, i.e. the node dump itself — matter-server's first frame
+            # after its handshake — is over the limit. A 1009 after frames have
+            # arrived is a one-off oversized frame; reconnecting fetches the dump
+            # fine, so that stays an ordinary retried drop. (Assumes the node dump is
+            # the first frame after matter-server's handshake; if the server ever
+            # pushed an event before it, a 1009 on the dump would be retried as an
+            # ordinary drop instead.) A client without
+            # WORKING_NEEDS_FRAME (the bridge) starts every connection with
+            # `_frame_seen` True, so it never takes this path.
+            too_big = getattr(getattr(exc, "sent", None), "code", None) == CLOSE_MESSAGE_TOO_BIG
+            if not too_big or self._frame_seen:
+                raise
+            raise ClientHalted(
+                f"the list of all Matter nodes from {self.PEER} ({self.uri}) was larger than the "
+                f"{MAX_FRAME_BYTES // (1024 * 1024)} MiB this plugin accepts, so it cannot be received "
+                f"and reconnecting would fail the same way. Restarting the plugin will fail the "
+                f"same way too, for as long as the device list stays this large",
+                reason="frame_too_big") from exc
 
     def _handle_raw(self, raw: Any) -> None:
         """Decode and dispatch ONE frame, containing anything it throws.
