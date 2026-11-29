@@ -608,6 +608,23 @@ class TestLifecycleWiring:
         plug._health_tick()
         plug.export_bridge.health_tick.assert_called_once_with()
 
+    def _tick_matter(self, plug, ticks, **matter):
+        plug.runtime = Mock(is_running=True)
+        plug.export_bridge = None
+        plug.matter = Mock(connected=False, **matter)
+        for _ in range(ticks):
+            plug._health_tick()
+        return " ".join(str(c) for c in plug.logger.warning.call_args_list)
+
+    def test_a_halted_matter_client_is_reported_as_halted_once_not_as_transient(self, plug):
+        said = self._tick_matter(plug, 6, halted=True, halted_reason="frame_too_big")
+        assert said.count("HALTED") == 1 and "frame_too_big" in said, said
+        assert "still not connected" not in said, "a permanent halt must not read as transient"
+
+    def test_an_unhalted_disconnected_matter_client_keeps_the_generic_warning(self, plug):
+        said = self._tick_matter(plug, 4, halted=False, halted_reason=None)
+        assert "still not connected after ~1 min" in said and "HALTED" not in said, said
+
     def test_the_watchdog_skips_a_bridge_that_does_not_exist(self, plug):
         plug.export_bridge = None
         plug.runtime = Mock(is_running=True)

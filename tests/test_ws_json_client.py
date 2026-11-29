@@ -18,7 +18,6 @@ import types
 
 import pytest
 
-import bridge_client as bridge_client_module
 import bridge_protocol
 import protocol
 from bridge_client import BridgeClient
@@ -1126,32 +1125,50 @@ class TestFirstFrameBeforeBackoffResets:
             _, delays, _ = await self._drive(mock_logger, socks, stop_after=5)
             return delays
         delays = run(scenario())
-        assert delays[:3] == [1, 2, 1], f"a good connection rewinds the grown backoff: {delays}"
+        # Full list: without the per-connection clear of `_frame_seen`, #396 returns
+        # after the first good session and this reads [1, 2, 1, 1, 1].
+        assert delays == [1, 2, 1, 2, 4], f"a good connection rewinds the grown backoff: {delays}"
+
+    def test_a_second_failure_streak_reports_again(self, mock_logger):
+        # Without re-arming `_diag_fired` on a good connection, the second outage
+        # would never be reported at all.
+        reports = []
+
+        async def scenario():
+            socks = [_EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped"), frames_first=1),
+                     _EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped"))]
+            _, delays, _ = await self._drive(mock_logger, socks, stop_after=5,
+                                             on_repeated_failure=reports.append)
+            return delays
+        delays = run(scenario())
+        assert delays == [1, 2, 1, 2, 4], delays
+        assert reports == [2, 2], f"both streaks must be reported: {reports}"
 
 
-class TestAnsweredInlineRequestCountsAsAWorkingConnection:
-    """A bridge that attached is a working connection even if it then says nothing.
+class TestBridgeHandshakeIsProofOfAWorkingConnection:
+    """`WORKING_NEEDS_FRAME` is False for the bridge: its reset rule is main's.
 
-    The attach answer is read inline by `_handshake_request`, never by `_listen`, and
-    a healthy bridge with nothing to report sends no frame afterwards — so without
-    this its eventual drop would be counted as a failed connection.
+    A bridge that handshook (and attached, or was held open in recovery) may say
+    nothing for hours; its eventual drop is not a failed connection and must not
+    grow the backoff or fire the repeated-failure report.
     """
 
     HELLO = {"protocolVersion": bridge_protocol.PROTOCOL_VERSION, "bridgeVersion": "1",
              "matterJsVersion": "1"}
     STATUS = {"commissioned": False, "fabrics": [], "endpointCount": 0, "endpoints": [], "drift": []}
 
-    def _socket(self, answer):
+    def _socket(self, error_code=None):
         def responder(frame):
-            if answer == "ok":
-                return [{"message_id": frame["message_id"], "result": self.STATUS}]
-            if answer == "error":
-                return [{"message_id": frame["message_id"], "error_code": "SOME_ATTACH_ERROR",
-                         "details": "nope"}]
-            return []  # "silent": the attach is never answered
+            if error_code is not None:
+                return [{"message_id": frame["message_id"], "error_code": error_code,
+                         "details": "held"}]
+            return [{"message_id": frame["message_id"], "result": self.STATUS}]
         return _EndsWith(ConnectionError("dropped"), handshake=self.HELLO, responder=responder)
 
-    def _drive(self, mock_logger, answer, stop_after):
+    def _drive(self, mock_logger, error_code=None, stop_after=3):
         delays = []
 
         def fatal_report(_n):
@@ -1164,103 +1181,112 @@ class TestAnsweredInlineRequestCountsAsAWorkingConnection:
                     await client.close()
                 await asyncio.sleep(0)
 
-            client = BridgeClient(mock_logger, {}, connect=lambda uri: returns(self._socket(answer)),
+            client = BridgeClient(mock_logger, {},
+                                  connect=lambda uri: returns(self._socket(error_code)),
                                   sleep=fake_sleep, on_repeated_failure=fatal_report)
             await asyncio.wait_for(client.run(), timeout=5)
-        run(scenario())
-        return delays
-
-    def test_an_attached_bridge_that_drops_silently_twice_stays_at_the_base_backoff(self, mock_logger):
-        # The report callback is fatal: if the second quiet drop is counted as a
-        # failure it raises, and the (absorbing) hook guard logs it — asserted below.
-        delays = self._drive(mock_logger, "ok", stop_after=3)
-        assert delays == [1, 1, 1], delays
+            return client
+        client = run(scenario())
         assert "on_repeated_failure hook raised" not in logged(mock_logger, "exception")
+        return client, delays
 
-    def test_an_error_response_to_the_attach_does_not_count_as_working(self, mock_logger):
-        delays = self._drive_expecting_failure(mock_logger, "error")
-        assert delays[:3] == [1, 2, 4], delays
+    def test_a_silent_attached_bridge_that_drops_repeatedly_stays_at_the_base_backoff(
+            self, mock_logger):
+        _, delays = self._drive(mock_logger)
+        assert delays == [1, 1, 1], delays
 
-    def test_an_unanswered_attach_does_not_count_as_working(self, mock_logger, monkeypatch):
-        monkeypatch.setattr(bridge_client_module, "attach_timeout_for", lambda _n: 0.02)
-        delays = self._drive_expecting_failure(mock_logger, "silent")
-        assert delays[:3] == [1, 2, 4], delays
+    def test_a_bridge_held_open_in_recovery_then_dropped_is_not_a_failure(self, mock_logger):
+        # endpoint_map_invalid: the client holds the connection open, un-attached,
+        # and says nothing afterwards (bridge_client._handle_attach_refused).
+        client, delays = self._drive(mock_logger, error_code=bridge_protocol.ERR_ENDPOINT_MAP_INVALID)
+        # Held open, not refused-and-retried: the refusal is logged and not halted.
+        assert "refused attach" in logged(mock_logger, "error")
+        assert not client.halted
+        assert delays == [1, 1, 1], delays
 
-    def _drive_expecting_failure(self, mock_logger, answer):
-        delays = []
-
-        async def scenario():
-            async def fake_sleep(delay):
-                delays.append(delay)
-                if len(delays) >= 3:
-                    await client.close()
-                await asyncio.sleep(0)
-
-            client = BridgeClient(mock_logger, {}, connect=lambda uri: returns(self._socket(answer)),
-                                  sleep=fake_sleep)
-            await asyncio.wait_for(client.run(), timeout=5)
-        run(scenario())
-        return delays
+    def test_only_the_matter_client_waits_for_a_frame(self):
+        assert MatterClient.WORKING_NEEDS_FRAME is True
+        assert BridgeClient.WORKING_NEEDS_FRAME is False
 
 
 class TestOversizedFrameHalts:
-    """Issue #396: a close with 1009 is permanent — retrying gets the same dump."""
+    """Issue #396: the node dump itself over the limit is permanent — halt.
 
-    def _run_too_big(self, mock_logger, error=None):
+    Only for the matter-server client, and only when WE refused (sent 1009) before
+    any frame had arrived. Everything else about a 1009 stays an ordinary retry.
+    """
+
+    HELLO = TestBridgeHandshakeIsProofOfAWorkingConnection.HELLO
+    STATUS = TestBridgeHandshakeIsProofOfAWorkingConnection.STATUS
+
+    def _drive(self, mock_logger, peer, error, frames_first=0, stop_after=2):
+        """One socket per connect, each ending in ``error``; stop after N backoff waits."""
+        delays, connects = [], []
+
+        def connect(_uri):
+            connects.append(1)
+            if peer == "bridge":
+                sock = _EndsWith(error, frames_first, handshake=self.HELLO, responder=lambda f: [
+                    {"message_id": f["message_id"], "result": self.STATUS}])
+            else:
+                sock = _EndsWith(error, frames_first)
+            return returns(sock)
+
         async def scenario():
-            delays, connects = [], []
-
-            def connect(_uri):
-                connects.append(1)
-                return returns(_EndsWith(error or _FrameTooBig()))
-
             async def fake_sleep(delay):
                 delays.append(delay)
-                if len(delays) >= 3:  # only reached if the loop wrongly retries
+                if len(delays) >= stop_after:
                     await client.close()
                 await asyncio.sleep(0)
 
-            client = MatterClient(Protocol(), mock_logger, {}, connect=connect, sleep=fake_sleep)
+            if peer == "bridge":
+                client = BridgeClient(mock_logger, {}, connect=connect, sleep=fake_sleep)
+            else:
+                client = MatterClient(Protocol(), mock_logger, {}, connect=connect, sleep=fake_sleep)
             await asyncio.wait_for(client.run(), timeout=5)
-            return client, delays, connects
-        return run(scenario())
+            return client
+        client = run(scenario())
+        return client, delays, connects
 
-    def test_a_1009_close_halts_instead_of_reconnecting_every_second(self, mock_logger):
-        client, delays, connects = self._run_too_big(mock_logger)
+    @pytest.mark.parametrize("sent,rcvd", [(1009, None), (1009, 1009)])
+    def test_matter_server_dump_over_the_limit_halts_instead_of_reconnecting(
+            self, mock_logger, sent, rcvd):
+        client, delays, connects = self._drive(mock_logger, "matter-server", _FrameTooBig(sent, rcvd))
         assert client.halted and client.halted_reason == "frame_too_big"
         assert not delays and len(connects) == 1, (
             f"must not retry: slept {delays}, connected {len(connects)}x")
 
-    def test_a_1009_echoed_back_by_the_peer_also_halts(self, mock_logger):
-        client, delays, connects = self._run_too_big(mock_logger, _FrameTooBig(None, 1009))
-        assert client.halted and client.halted_reason == "frame_too_big"
-        assert not delays and len(connects) == 1
-
-    def test_the_halt_names_the_cause_at_error_level(self, mock_logger):
-        self._run_too_big(mock_logger)
+    def test_the_halt_names_the_cause_and_is_honest_about_recovery(self, mock_logger):
+        self._drive(mock_logger, "matter-server", _FrameTooBig())
         said = logged(mock_logger, "error")
-        assert "larger than" in said and "node" in said and "not reconnecting" in said, said
+        assert "list of all Matter nodes" in said and "matter-server" in said and "ws://" in said, said
+        assert "64 MiB" in said and "not reconnecting" in said, said
+        assert "will fail the same way too" in said, said
         assert "connection lost" not in logged(mock_logger, "warning"), (
             "a 1009 must not be reported as a plain dropped connection")
 
+    def test_a_bridge_never_takes_the_halt_path(self, mock_logger):
+        # `_frame_seen` starts True for a client without WORKING_NEEDS_FRAME, so a
+        # sent 1009 is an ordinary retried drop there — exactly as on main.
+        client, delays, _ = self._drive(mock_logger, "bridge", _FrameTooBig())
+        assert delays and not client.halted
+
+    def test_a_1009_after_frames_have_arrived_is_retried_not_halted(self, mock_logger):
+        # A one-off oversized LATER frame: reconnecting fetches the dump fine, so
+        # halting would turn a blip into a permanent outage.
+        client, delays, _ = self._drive(mock_logger, "matter-server", _FrameTooBig(), frames_first=1)
+        assert delays and not client.halted
+
+    @pytest.mark.parametrize("peer", sorted(CLIENTS))
+    def test_a_1009_only_the_peer_sent_is_an_ordinary_retried_drop(self, mock_logger, peer):
+        # The PEER refused a frame WE sent; reconnecting does not resend it.
+        client, delays, _ = self._drive(mock_logger, peer, _FrameTooBig(None, 1009))
+        assert delays and not client.halted
+
+    @pytest.mark.parametrize("peer", sorted(CLIENTS))
     @pytest.mark.parametrize("sent,rcvd", [(1006, 1006), (None, None), (1000, None), (None, 1011)])
-    def test_other_or_absent_close_codes_are_still_retried(self, mock_logger, sent, rcvd):
-        # Only 1009 is permanent; anything else (including no close frame at all)
-        # stays on the retry path.
-        async def scenario():
-            delays = []
-
-            async def fake_sleep(delay):
-                delays.append(delay)
-                await client.close()
-                await asyncio.sleep(0)
-
-            err = _FrameTooBig(sent, rcvd)
-            client = MatterClient(Protocol(), mock_logger, {},
-                                  connect=lambda uri: returns(_EndsWith(err)), sleep=fake_sleep)
-            await asyncio.wait_for(client.run(), timeout=5)
-            return client, delays
-        client, delays = run(scenario())
+    def test_other_or_absent_close_codes_are_still_retried(self, mock_logger, peer, sent, rcvd):
+        client, delays, _ = self._drive(mock_logger, peer, _FrameTooBig(sent, rcvd))
         assert delays and not client.halted
 
 
