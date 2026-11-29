@@ -2296,7 +2296,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         a list for composite operations (the colour W slider is CT mode + level
         — two Matter commands); each is sent and acked individually so a
         failure surfaces on the device exactly as a single command's would. Every
-        command is sent; but a later success clears the flag an earlier failure set, so
+        command is sent; but a later success may clear the flag an earlier failure set, so
         if any command failed and the last one succeeded the device is flagged again
         ("cmd failed" - the failure's own "timeout" is not kept) (issue #390)."""
         if commands is None:
@@ -2626,7 +2626,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         attribute (captured live from 1.6.1). Three outcomes:
 
         * accepted: a non-empty list whose every entry is a dict with ``Status`` int 0 and
-          ``ClusterStatus`` absent or int 0 (a bool is not an int here);
+          ``ClusterStatus`` absent, null or int 0 (a bool is not an int here);
         * refused: ANY entry (or a bare dict) with a non-zero int status, or a status that is
           present but not an int or bool (a string, a dict: safer called refused than accepted);
           every entry is scanned, so a refusal after an OK entry is caught;
@@ -2642,7 +2642,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             if "Status" not in entry:
                 accepted = False
             for key in ("Status", "ClusterStatus"):
-                if key not in entry:
+                if key not in entry or (key == "ClusterStatus" and entry[key] is None):
                     continue
                 status = entry[key]
                 if isinstance(status, bool):

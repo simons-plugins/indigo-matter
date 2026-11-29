@@ -154,8 +154,8 @@ class SeqRuntime:
 def _tracking_dev(flag=""):
     """A device whose flag changes are recorded; ``cleared`` counts clears.
 
-    The device never raises: production clears inside its own broad ``try``, which
-    would swallow an assertion raised here, so the test asserts on the record instead.
+    The device never raises: an assertion raised inside a device call could be swallowed
+    by production's broad ``except`` clauses, so the test asserts on the record instead.
     """
     d = SimpleNamespace(name="Thermostat", errorState=flag, error=flag or None, cleared=0)
 
@@ -223,6 +223,23 @@ def test_mixed_write_result_is_a_failure_in_either_order(plug, result):
     assert "136" in _error_text(plug)
     assert dev.error == "cmd failed"
     assert dev.cleared == 0
+
+
+def test_null_cluster_status_counts_as_absent(plug):
+    """A future server may serialise a missing ClusterStatus as null; that is not a refusal."""
+    _write_plug(plug, [dict(OK_ENTRY, ClusterStatus=None)])
+    dev = _tracking_dev("cmd failed")
+    assert plug._send_matter_command(_write(), dev) is True
+    assert dev.cleared == 1
+    plug.logger.error.assert_not_called()
+    plug.logger.warning.assert_not_called()
+
+
+def test_null_cluster_status_does_not_hide_a_refusal(plug):
+    _write_plug(plug, [dict(REFUSED, ClusterStatus=None)])
+    dev = _tracking_dev()
+    assert plug._send_matter_command(_write(), dev) is False
+    assert dev.error == "cmd failed"
 
 
 def test_accepted_write_clears_stale_flag(plug):
@@ -318,6 +335,17 @@ def test_composite_first_fails_second_succeeds_both_sent_and_device_flagged(plug
     plug._send_built_commands(_two_commands(), dev)
     assert plug.matter.send_command.call_count == 2
     assert dev.error == "cmd failed"
+
+
+def test_composite_on_a_snapshot_device_ends_with_the_flag_set(plug):
+    """Real Indigo devices are snapshots: errorState never changes, so only the calls count."""
+    plug.runtime = SeqRuntime(FakeFuture(exc=ValueError("boom")), FakeFuture(value=None))
+    plug.matter = Mock()
+    calls = []
+    dev = SimpleNamespace(name="Lamp", errorState="", setErrorStateOnServer=calls.append)
+    plug._send_built_commands(_two_commands(), dev)
+    assert plug.matter.send_command.call_count == 2
+    assert calls and calls[-1] == "cmd failed"
 
 
 def test_composite_first_ok_second_fails_is_flagged(plug):
