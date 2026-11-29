@@ -2598,6 +2598,31 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             self.logger.error('refresh of "%s" failed: %s', dev.name, exc)
             dev.setErrorStateOnServer("cmd failed")
 
+    def _report_refused_write(self, action, dev, result) -> bool:
+        """True if matter-server says the device refused an attribute write (issue #395).
+
+        matter-server answers a refused write as a NORMAL result, a list of
+        ``{"Path": {...}, "Status": <int>, "ClusterStatus": <int, optional>}``
+        (ws-controller ``#handleWriteAttribute``), not as an error frame; non-zero is a
+        refusal. Any other shape (None for a groupcast, an unknown future form) is NOT
+        a refusal: it is treated as accepted and noted at debug. A refusal is logged at
+        ERROR naming the device, attribute and status, and flags the device.
+        """
+        if not isinstance(result, list):
+            self.logger.debug("write to %s: unrecognised result %r, treated as accepted", dev.name, result)
+            return False
+        for entry in result:
+            if not isinstance(entry, dict):
+                continue
+            for key in ("Status", "ClusterStatus"):
+                status = entry.get(key)
+                if isinstance(status, int) and not isinstance(status, bool) and status != 0:
+                    self.logger.error("Matter write of attribute %s/%s/%s to %s was refused by the device: %s %s",
+                                      action.endpoint, action.cluster, action.attribute, dev.name, key, status)
+                    dev.setErrorStateOnServer("cmd failed")
+                    return True
+        return False
+
     def _send_matter_command(self, action, dev) -> bool:
         if self.runtime is None or self.matter is None:
             self.logger.warning('Command to "%s" was not sent: the Matter connection is not started', dev.name)
@@ -2605,7 +2630,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         # An action is either a cluster-command invoke or an attribute write.
         coro = self.matter.write(action) if isinstance(action, MatterWrite) else self.matter.send_command(action)
         try:
-            self.runtime.submit(coro).result(timeout=COMMAND_TIMEOUT)
+            result = self.runtime.submit(coro).result(timeout=COMMAND_TIMEOUT)
+            if isinstance(action, MatterWrite) and self._report_refused_write(action, dev, result):
+                return False
             if getattr(dev, "errorState", ""):
                 dev.setErrorStateOnServer("")  # command succeeded — clear a stale error
             return True

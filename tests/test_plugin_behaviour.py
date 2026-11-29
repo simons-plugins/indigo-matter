@@ -139,6 +139,90 @@ def test_send_command_not_started_when_only_matter_missing_warns(plug):
     plug.logger.warning.assert_called_once()
 
 
+def _flagged_dev(flag="cmd failed"):
+    """A device already flagged; clearing the flag is FATAL, so a wrongful clear fails the test."""
+    d = SimpleNamespace(name="Thermostat", errorState=flag, error=flag)
+
+    def set_error(value):
+        if not value:
+            raise AssertionError("error flag was cleared")
+        d.error = value
+    d.setErrorStateOnServer = set_error
+    return d
+
+
+def _write_plug(plug, result):
+    plug.runtime = FakeRuntime(FakeFuture(value=result))
+    plug.matter = Mock()
+    return plug
+
+
+def _write():
+    from protocol import MatterWrite
+    return MatterWrite(1, 1, 0x0201, 0x001C, 4)
+
+
+OK_ENTRY = {"Path": {"EndpointId": 1, "ClusterId": 513, "AttributeId": 28}, "Status": 0}
+
+
+@pytest.mark.parametrize("entry, shown", [
+    ({"Path": {"EndpointId": 1, "ClusterId": 513, "AttributeId": 18}, "Status": 135}, "135"),
+    ({"Path": {"EndpointId": 1, "ClusterId": 513, "AttributeId": 18}, "Status": 0, "ClusterStatus": 77}, "77"),
+])
+def test_refused_write_is_logged_flagged_and_returns_false(plug, entry, shown):
+    """#395: matter-server reports a device-refused write as a NORMAL result."""
+    _write_plug(plug, [entry])
+    dev = _flagged_dev()  # an existing flag must survive (clearing it is fatal)
+    assert plug._send_matter_command(_write(), dev) is False
+    plug.logger.error.assert_called_once()
+    text = plug.logger.error.call_args[0][0] % plug.logger.error.call_args[0][1:]
+    assert "Thermostat" in text and shown in text and "1/513/28" in text
+    assert dev.error == "cmd failed"
+
+
+def test_refused_write_on_unflagged_device_sets_error(plug):
+    _write_plug(plug, [{"Path": {"AttributeId": 18}, "Status": 135}])
+    dev = _dev()
+    assert plug._send_matter_command(_write(), dev) is False
+    assert dev.error == "cmd failed"
+
+
+def test_mixed_write_result_is_a_failure(plug):
+    _write_plug(plug, [OK_ENTRY, {"Path": {"AttributeId": 18}, "Status": 135}])
+    assert plug._send_matter_command(_write(), _flagged_dev()) is False
+
+
+def test_accepted_write_clears_stale_flag(plug):
+    """No regression: a fully accepted write still clears an old flag."""
+    _write_plug(plug, [OK_ENTRY, dict(OK_ENTRY, ClusterStatus=0)])
+    dev = SimpleNamespace(name="T", errorState="cmd failed", error="cmd failed")
+    dev.setErrorStateOnServer = lambda v: setattr(dev, "error", v)
+    assert plug._send_matter_command(_write(), dev) is True
+    assert dev.error == ""
+
+
+@pytest.mark.parametrize("result", [
+    None, "ok", 5, {}, {"Status": 135}, [], ["junk"], [None], [{"Path": {}}],
+    [{"Status": "135"}], [{"Status": None}],
+])
+def test_unknown_write_result_shape_is_not_a_refusal(plug, result):
+    """An unrecognised shape is treated as success (logged at debug), never a refusal and never a crash."""
+    _write_plug(plug, result)
+    dev = SimpleNamespace(name="T", errorState="", error=None)
+    dev.setErrorStateOnServer = lambda v: setattr(dev, "error", v)
+    assert plug._send_matter_command(_write(), dev) is True
+    plug.logger.error.assert_not_called()
+    assert dev.error is None
+
+
+def test_cluster_command_result_is_never_inspected(plug):
+    """Only attribute writes carry a Status list; a command's result is left alone."""
+    from protocol import MatterCommand
+    plug.runtime = FakeRuntime(FakeFuture(value=[{"Status": 135}]))
+    plug.matter = Mock()
+    assert plug._send_matter_command(MatterCommand(1, 1, 6, "On", {}), _dev()) is True
+
+
 # ---------------------------------------------------------------------------
 # Universal actions (Request Status / Energy Update / Energy Reset / Beep)
 # ---------------------------------------------------------------------------
