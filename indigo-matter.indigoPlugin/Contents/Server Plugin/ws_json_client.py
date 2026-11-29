@@ -211,8 +211,9 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
         self._outage_check_failed = False
         self._diag_fired = False
         #: Set when the current connection delivered a frame after its handshake.
-        #: Starts True on a client without :attr:`WORKING_NEEDS_FRAME`, which
-        #: therefore never takes the frame-too-big halt in :meth:`_listen`.
+        #: Set per connection in :meth:`_connect_once` — True from the start for a
+        #: client without :attr:`WORKING_NEEDS_FRAME`, which therefore never takes
+        #: the frame-too-big halt in :meth:`_listen`.
         self._frame_seen = False
         self._sleep = sleep
         self._now = now
@@ -602,7 +603,10 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
             # arrived yet, i.e. the node dump itself — matter-server's first frame
             # after its handshake — is over the limit. A 1009 after frames have
             # arrived is a one-off oversized frame; reconnecting fetches the dump
-            # fine, so that stays an ordinary retried drop. A client without
+            # fine, so that stays an ordinary retried drop. (Assumes the node dump is
+            # the first frame after matter-server's handshake; if the server ever
+            # pushed an event before it, a 1009 on the dump would be retried as an
+            # ordinary drop instead.) A client without
             # WORKING_NEEDS_FRAME (the bridge) starts every connection with
             # `_frame_seen` True, so it never takes this path.
             too_big = getattr(getattr(exc, "sent", None), "code", None) == CLOSE_MESSAGE_TOO_BIG
