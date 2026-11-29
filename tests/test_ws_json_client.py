@@ -12,7 +12,9 @@ framework Python has no pytest-asyncio). ``§N`` refers to BRIDGE_PROTOCOL.md.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
+import types
 
 import pytest
 
@@ -1023,3 +1025,199 @@ class TestExpectedOutage:
         run(scenario())
         assert mock_logger.exception.call_args_list, (
             "an unexpected teardown must keep its traceback even mid-restart")
+
+
+class _FrameTooBig(ConnectionError):
+    """Stands in for ``websockets``' ``ConnectionClosedError`` after a 1009 close.
+
+    The real exception carries the close frame the peer-side library sent as
+    ``.rcvd`` / ``.sent``; the client only reads ``.rcvd.code`` (the library is
+    not importable in the test environment, so this mirrors its shape).
+    """
+
+    def __init__(self):
+        super().__init__("sent 1009 (message too big) frame exceeds limit of 1048576 bytes")
+        self.rcvd = types.SimpleNamespace(code=1009)
+
+
+class _EndsWith(FakeWebSocket):
+    """A socket that, once the handshake is done, raises ``error`` while listening.
+
+    ``frames_first`` frames are delivered before the raise — 0 is "dropped before
+    the node dump arrived", 1 is "dropped after the dump".
+    """
+
+    def __init__(self, error, frames_first: int = 0):
+        super().__init__()
+        self._error = error
+        self._frames_first = frames_first
+
+    async def __anext__(self):
+        if self._frames_first > 0:
+            self._frames_first -= 1
+            return json.dumps({"event": "node_updated", "data": {}})
+        raise self._error
+
+
+class TestFirstFrameBeforeBackoffResets:
+    """Issue #396: a socket that handshakes and then drops is NOT a good connection.
+
+    `_run_loop` used to reset the backoff the moment the handshake finished, so a
+    peer that accepted every connection and then killed it before sending the node
+    dump looked like a healthy one forever: backoff pinned at 1s, the
+    repeated-failure report (needs a second failure) never fired.
+    """
+
+    async def _drive(self, mock_logger, sockets, stop_after, **kw):
+        """Serve ``sockets`` in order (the last repeats), stop after N backoff waits."""
+        delays, connects = [], []
+
+        def connect(_uri):
+            connects.append(1)
+            return returns(sockets[min(len(connects), len(sockets)) - 1])
+
+        async def fake_sleep(delay):
+            delays.append(delay)
+            if len(delays) >= stop_after:
+                await client.close()
+            await asyncio.sleep(0)
+
+        client = MatterClient(Protocol(), mock_logger, {}, connect=connect, sleep=fake_sleep, **kw)
+        await asyncio.wait_for(client.run(), timeout=5)
+        return client, delays, connects
+
+    def test_repeated_drops_before_the_first_frame_grow_the_backoff_and_report(self, mock_logger):
+        # "When could this look like a healthy reconnect and be wrong?" — always.
+        reports = []
+
+        async def scenario():
+            fresh = [_EndsWith(ConnectionError("dropped")) for _ in range(6)]
+            _, delays, _ = await self._drive(mock_logger, fresh, stop_after=4,
+                                             on_repeated_failure=reports.append)
+            return delays
+        delays = run(scenario())
+        assert delays == [1, 2, 4, 8], f"backoff must grow across pre-frame drops: {delays}"
+        assert reports == [2], f"the repeated-failure report must fire once, on the 2nd failure: {reports}"
+
+    def test_a_drop_after_a_frame_still_resets_the_backoff(self, mock_logger):
+        # No-regression pin: a connection that delivered the node dump WAS good.
+        reports = []
+
+        async def scenario():
+            fresh = [_EndsWith(ConnectionError("dropped"), frames_first=1) for _ in range(6)]
+            _, delays, _ = await self._drive(mock_logger, fresh, stop_after=4,
+                                             on_repeated_failure=reports.append)
+            return delays
+        delays = run(scenario())
+        assert delays == [1, 1, 1, 1], delays
+        assert not reports, "post-dump drops never counted as a failure streak"
+
+    def test_a_frame_rewinds_a_backoff_that_pre_frame_drops_had_grown(self, mock_logger):
+        async def scenario():
+            socks = [_EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped"), frames_first=1),
+                     _EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped"))]
+            _, delays, _ = await self._drive(mock_logger, socks, stop_after=5)
+            return delays
+        delays = run(scenario())
+        assert delays[:3] == [1, 2, 1], f"a good connection rewinds the grown backoff: {delays}"
+
+
+class TestOversizedFrameHalts:
+    """Issue #396: a close with 1009 is permanent — retrying gets the same dump."""
+
+    def _run_too_big(self, mock_logger):
+        async def scenario():
+            delays, connects = [], []
+
+            def connect(_uri):
+                connects.append(1)
+                return returns(_EndsWith(_FrameTooBig()))
+
+            async def fake_sleep(delay):
+                delays.append(delay)
+                if len(delays) >= 3:  # only reached if the loop wrongly retries
+                    await client.close()
+                await asyncio.sleep(0)
+
+            client = MatterClient(Protocol(), mock_logger, {}, connect=connect, sleep=fake_sleep)
+            await asyncio.wait_for(client.run(), timeout=5)
+            return client, delays, connects
+        return run(scenario())
+
+    def test_a_1009_close_halts_instead_of_reconnecting_every_second(self, mock_logger):
+        client, delays, connects = self._run_too_big(mock_logger)
+        assert client.halted and client.halted_reason == "frame_too_big"
+        assert not delays and len(connects) == 1, (
+            f"must not retry: slept {delays}, connected {len(connects)}x")
+
+    def test_the_halt_names_the_cause_at_error_level(self, mock_logger):
+        self._run_too_big(mock_logger)
+        said = logged(mock_logger, "error")
+        assert "larger than" in said and "node" in said and "not reconnecting" in said, said
+        assert "connection lost" not in logged(mock_logger, "warning"), (
+            "a 1009 must not be reported as a plain dropped connection")
+
+    def test_other_close_codes_are_still_retried(self, mock_logger):
+        # Only 1009 is permanent; 1006/1011 etc. stay on the retry path.
+        async def scenario():
+            err = ConnectionError("dropped")
+            err.rcvd = types.SimpleNamespace(code=1006)
+            delays = []
+
+            async def fake_sleep(delay):
+                delays.append(delay)
+                await client.close()
+                await asyncio.sleep(0)
+
+            client = MatterClient(Protocol(), mock_logger, {},
+                                  connect=lambda uri: returns(_EndsWith(err)), sleep=fake_sleep)
+            await asyncio.wait_for(client.run(), timeout=5)
+            return client, delays
+        client, delays = run(scenario())
+        assert delays and not client.halted
+
+    def test_a_close_with_no_close_frame_is_not_mistaken_for_1009(self, mock_logger):
+        # websockets sets rcvd=None when the TCP connection died without a close frame.
+        async def scenario():
+            err = ConnectionError("dropped")
+            err.rcvd = None
+            delays = []
+
+            async def fake_sleep(delay):
+                delays.append(delay)
+                await client.close()
+                await asyncio.sleep(0)
+
+            client = MatterClient(Protocol(), mock_logger, {},
+                                  connect=lambda uri: returns(_EndsWith(err)), sleep=fake_sleep)
+            await asyncio.wait_for(client.run(), timeout=5)
+            return client, delays
+        client, delays = run(scenario())
+        assert delays and not client.halted
+
+
+class TestDefaultConnectFrameLimit:
+    """The default connect must allow a node dump well over the library's 1 MiB default."""
+
+    def test_connect_passes_an_explicit_max_size(self, monkeypatch):
+        import importlib.util
+        import pathlib
+        import sys
+
+        calls = {}
+        stub = types.ModuleType("websockets")
+        stub.connect = lambda uri, **kw: calls.update(uri=uri, **kw)
+        exc_mod = types.ModuleType("websockets.exceptions")
+        exc_mod.WebSocketException = type("WebSocketException", (Exception,), {})
+        monkeypatch.setitem(sys.modules, "websockets", stub)
+        monkeypatch.setitem(sys.modules, "websockets.exceptions", exc_mod)
+        path = pathlib.Path(WsJsonClient.__init__.__code__.co_filename)
+        spec = importlib.util.spec_from_file_location("ws_json_client_probe", path)
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+
+        probe._default_connect("ws://x/ws")  # pylint: disable=protected-access
+        assert calls["max_size"] >= 16 * 1024 * 1024, calls

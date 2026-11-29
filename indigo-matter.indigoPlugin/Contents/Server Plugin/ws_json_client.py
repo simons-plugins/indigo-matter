@@ -43,7 +43,7 @@ try:  # pragma: no cover - import guard
     WS_ERRORS: tuple = (OSError, ConnectionError, WebSocketException)
 
     def _default_connect(uri: str) -> Awaitable:
-        return websockets.connect(uri, open_timeout=10, ping_interval=20)
+        return websockets.connect(uri, open_timeout=10, ping_interval=20, max_size=MAX_FRAME_BYTES)
 except ImportError:  # pragma: no cover
     websockets = None
     WS_ERRORS = (OSError, ConnectionError)
@@ -52,6 +52,17 @@ except ImportError:  # pragma: no cover
         raise RuntimeError("websockets library not available")
 
 MAX_BACKOFF = 30.0
+
+#: Largest single frame we accept. ``start_listening`` returns every node in ONE
+#: frame (about 7.6 KB a node), and the library's 1 MiB default is only ~140
+#: nodes — past it the library closes with 1009 and the dump can never arrive
+#: (issue #396). 64 MiB is ~8,000 nodes; the buffer is only allocated for a frame
+#: that actually is that large, so the headroom costs nothing on a normal home.
+MAX_FRAME_BYTES = 64 * 1024 * 1024
+
+#: Close code the library uses when a peer's frame exceeds ``max_size``. Retrying
+#: is pointless: the peer will send the same oversized frame again.
+CLOSE_MESSAGE_TOO_BIG = 1009
 
 #: How much of a bad frame goes in the log line. Enough to recognise it, not
 #: enough to let a peer that is spraying megabytes fill the Indigo event log.
@@ -190,6 +201,9 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
         #: is the only place a broken supervisor is ever mentioned.
         self._outage_check_failed = False
         self._diag_fired = False
+        #: Set when the current connection delivered a frame after its handshake —
+        #: the proof it was a working connection, not merely an accepted socket.
+        self._frame_seen = False
         self._sleep = sleep
         self._now = now
 
@@ -251,9 +265,16 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
             halted_here = False
             try:
                 await self._connect_once()
-                attempt = 0
-                self._diag_fired = False
-                await self._listen()
+                try:
+                    await self._listen()
+                finally:
+                    # Backoff and the failure streak restart only once the peer has
+                    # actually spoken after the handshake. Resetting on the bare
+                    # handshake let a peer that accepts every socket and then drops
+                    # it before its first frame look healthy forever (issue #396).
+                    if self._frame_seen:
+                        attempt = 0
+                        self._diag_fired = False
             except asyncio.CancelledError:
                 raise
             except ClientHalted as exc:
@@ -261,7 +282,7 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
                 self.halted = True
                 self.halted_reason = exc.reason or None
                 halted_here = True
-                self.logger.error("%s handshake refused, not reconnecting: %s", self.PEER, exc)
+                self.logger.error("%s halted, not reconnecting: %s", self.PEER, exc)
             except HandshakeFailed as exc:
                 # The peer answered and said why; retry, but do not pretend this
                 # was a dropped socket and do not dump a traceback for it.
@@ -536,6 +557,7 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
 
     async def _connect_once(self) -> None:
         self.logger.debug("connecting to %s", self.uri)
+        self._frame_seen = False
         self._ws = await self._connect(self.uri)
         # Both peers push a BARE object as the first frame (no event/message_id
         # wrapper): matter-server's server_info, the bridge node's hello.
@@ -557,8 +579,19 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
             self._reconcile_task.add_done_callback(self._on_reconcile_done)
 
     async def _listen(self) -> None:
-        async for raw in self._ws:
-            self._handle_raw(raw)
+        try:
+            async for raw in self._ws:
+                self._frame_seen = True
+                self._handle_raw(raw)
+        except WS_ERRORS as exc:
+            close = getattr(exc, "rcvd", None)
+            if getattr(close, "code", None) != CLOSE_MESSAGE_TOO_BIG:
+                raise
+            raise ClientHalted(
+                f"a frame from {self.uri} was larger than the {MAX_FRAME_BYTES // (1024 * 1024)} MiB "
+                f"this plugin accepts (likely the list of all Matter nodes), so it cannot be received "
+                f"and retrying would fail the same way. Restart the plugin to try again",
+                reason="frame_too_big") from exc
 
     def _handle_raw(self, raw: Any) -> None:
         """Decode and dispatch ONE frame, containing anything it throws.
