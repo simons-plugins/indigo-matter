@@ -2310,13 +2310,21 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         """Send a handler's command(s). Handlers may return one MatterAction or
         a list for composite operations (the colour W slider is CT mode + level
         — two Matter commands); each is sent and acked individually so a
-        failure surfaces on the device exactly as a single command's would."""
+        failure surfaces on the device exactly as a single command's would. Every
+        command is sent; but a later success may clear the flag an earlier failure set, so
+        if any command failed and the last one succeeded the device is flagged again
+        ("cmd failed" - the failure's own "timeout" is not kept) (issue #390)."""
         if commands is None:
             return
         if not isinstance(commands, list):
             commands = [commands]
+        failed = False
+        succeeded = True
         for command in commands:
-            self._send_matter_command(command, dev)
+            succeeded = self._send_matter_command(command, dev)
+            failed = failed or not succeeded
+        if failed and succeeded:
+            dev.setErrorStateOnServer("cmd failed")
 
     def actionControlSensor(self, action, dev):  # noqa: N802
         self.logger.info('ignored "%s" — Matter sensor is read-only', dev.name)
@@ -2585,9 +2593,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
 
         NOTE: the interview ⇒ node_updated emission is matter-server behaviour,
         not guaranteed here — if it stops firing, a refresh becomes a no-op.
-        Mirrors _send_matter_command: visible error state on timeout/failure,
-        cleared on success, and a debug line on every silent skip so a button
-        that does nothing still leaves a trail."""
+        Like _send_matter_command: visible error state on timeout/failure, cleared
+        on success. Unlike it, a skip because the plugin is not fully started is only
+        a debug line here, where a dropped command logs a warning."""
         if self.runtime is None or self.matter is None:
             self.logger.debug('refresh skipped for "%s" — plugin not fully started', dev.name)
             return
@@ -2613,18 +2621,83 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             self.logger.error('refresh of "%s" failed: %s', dev.name, exc)
             dev.setErrorStateOnServer("cmd failed")
 
+    _WRITE_ACCEPTED, _WRITE_REFUSED, _WRITE_UNRECOGNISED = "accepted", "refused", "unrecognised"
+
+    @staticmethod
+    def _action_label(action) -> str:
+        """The action in a log line: ``write ep/cluster/attr`` or ``command Name (ep/cluster)``."""
+        if isinstance(action, MatterWrite):
+            return f"write {action.endpoint}/{action.cluster}/{action.attribute}"
+        return f"command {action.command} ({action.endpoint}/{action.cluster})"
+
+    @classmethod
+    def _classify_write_result(cls, result):
+        """Say what matter-server's answer to a write_attribute means (issue #395).
+
+        Returns ``(outcome, detail)``. matter-server answers a unicast write as a NORMAL
+        result, a list with one ``{"Path": {...}, "Status": <int>, "ClusterStatus": <int,
+        optional>}`` per path (ws-controller ``#handleWriteAttribute``; ``Status: status ?? 0``),
+        and a device refusal arrives the same way, e.g. ``Status: 136`` for a read-only
+        attribute (captured live from 1.6.1). Three outcomes:
+
+        * accepted: a non-empty list whose every entry is a dict with ``Status`` int 0 and
+          ``ClusterStatus`` absent, null or int 0 (a bool is not an int here);
+        * refused: ANY entry (or a bare dict) with a non-zero int status, or a status that is
+          present but not an int or bool (a string, a dict: safer called refused than accepted);
+          every entry is scanned, so a refusal after an OK entry is caught;
+        * unrecognised: anything else (None, [], entries with no Status, a bool status). We
+          cannot tell whether the write worked, so the caller warns and leaves the flag alone.
+        """
+        entries = result if isinstance(result, list) else [result] if isinstance(result, dict) else []
+        accepted = isinstance(result, list) and bool(result)
+        for entry in entries:
+            if not isinstance(entry, dict):
+                accepted = False
+                continue
+            if "Status" not in entry:
+                accepted = False
+            for key in ("Status", "ClusterStatus"):
+                if key not in entry or (key == "ClusterStatus" and entry[key] is None):
+                    continue
+                status = entry[key]
+                if isinstance(status, bool):
+                    accepted = False
+                elif not isinstance(status, int) or status != 0:
+                    return cls._WRITE_REFUSED, f"{key} {status!r}"
+        return (cls._WRITE_ACCEPTED if accepted else cls._WRITE_UNRECOGNISED), None
+
+    def _write_outcome(self, action, dev, result) -> str:
+        """Classify a write's answer and log it. A classifier bug is UNRECOGNISED, never a device failure."""
+        try:
+            outcome, detail = self._classify_write_result(result)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: a bug in our own classifier. It runs after the send has succeeded, so it
+            # must not be reported as "Matter command to X failed" and flag a device that worked.
+            self.logger.warning('Matter %s to "%s" was sent but its result could not be checked: %s',
+                                self._action_label(action), dev.name, exc)
+            return self._WRITE_UNRECOGNISED
+        if outcome == self._WRITE_REFUSED:
+            self.logger.error('Matter %s to "%s" was refused by the device: %s',
+                              self._action_label(action), dev.name, detail)
+        elif outcome == self._WRITE_UNRECOGNISED:
+            shown = repr(result)
+            if len(shown) > 200:
+                shown = shown[:200] + "..."
+            self.logger.warning('Matter %s to "%s": unrecognised result %s, so it is not known '
+                                "whether the device accepted it", self._action_label(action), dev.name, shown)
+        return outcome
+
     def _send_matter_command(self, action, dev) -> bool:
         if self.runtime is None or self.matter is None:
+            self.logger.warning('Command to "%s" was not sent: the Matter connection is not started', dev.name)
             return False
         # An action is either a cluster-command invoke or an attribute write.
         coro = self.matter.write(action) if isinstance(action, MatterWrite) else self.matter.send_command(action)
+        label = self._action_label(action)
         try:
-            self.runtime.submit(coro).result(timeout=COMMAND_TIMEOUT)
-            if getattr(dev, "errorState", ""):
-                dev.setErrorStateOnServer("")  # command succeeded — clear a stale error
-            return True
+            result = self.runtime.submit(coro).result(timeout=COMMAND_TIMEOUT)
         except FuturesTimeoutError:
-            self.logger.error("Matter command to %s timed out", dev.name)
+            self.logger.error("Matter command to %s (%s) timed out", dev.name, label)
             dev.setErrorStateOnServer("timeout")
             return False
         except Exception as exc:  # pylint: disable=broad-except
@@ -2634,9 +2707,21 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # are reported at ERROR with the device named and both leave a visible
             # errorState; a downed server also marks devices unreachable independently
             # via _on_disconnected, so the shared "cmd failed" state is short-lived.
-            self.logger.error("Matter command to %s failed: %s", dev.name, exc)
+            self.logger.error("Matter command to %s (%s) failed: %s", dev.name, label, exc)
             dev.setErrorStateOnServer("cmd failed")
             return False
+        # The send worked. What the device answered is judged OUTSIDE the try above, so a
+        # fault in that judgement can never be reported as a failed command.
+        if isinstance(action, MatterWrite):
+            outcome = self._write_outcome(action, dev, result)
+            if outcome == self._WRITE_REFUSED:
+                dev.setErrorStateOnServer("cmd failed")
+                return False
+            if outcome == self._WRITE_UNRECOGNISED:
+                return True  # may well have worked; keep any existing flag, set none
+        if getattr(dev, "errorState", ""):
+            dev.setErrorStateOnServer("")  # command succeeded — clear a stale error
+        return True
 
     # ------------------------------------------------------------------
     # asyncio → Indigo event bridge (called on the loop thread)

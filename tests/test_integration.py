@@ -20,6 +20,7 @@ from http_handlers import HttpApi
 
 from fakes import FakeWebSocket, returns, scripted_responder
 from test_handlers import RELAY_NODE
+from test_plugin_behaviour import FakeFuture, FakeRuntime, plug, plugin_mod  # noqa: F401  (fixtures)
 from indigo_fakes import FakeDev, FakeDeviceFactory, FakeDevices
 
 
@@ -189,3 +190,39 @@ def test_action_command_round_trip(env):
         await matter.close()
         task.cancel()
     asyncio.run(scenario())
+
+
+# REAL frame captured from matter-server 1.6.1 (matter.js 0.18.1): writing a read-only attribute.
+REFUSED_WRITE_RESULT = [{"Path": {"EndpointId": 1, "ClusterId": 6, "AttributeId": 0}, "Status": 136}]
+
+
+def test_refused_write_result_reaches_the_plugin_and_flags_the_device(env, plug):  # noqa: F811
+    """The result matter-server sends for a refused write arrives unchanged, and is judged a refusal."""
+    from protocol import MatterWrite
+
+    async def scenario():
+        def responder(frame):
+            if frame.get(protocol.KEY_COMMAND) != protocol.CMD_WRITE_ATTR:
+                return [{protocol.KEY_MESSAGE_ID: frame["message_id"], protocol.KEY_RESULT: None}]
+            assert frame["args"]["attribute_path"] == "1/6/0"
+            return [{protocol.KEY_MESSAGE_ID: frame["message_id"], protocol.KEY_RESULT: REFUSED_WRITE_RESULT}]
+
+        fake = FakeWebSocket(responder=responder)
+        matter = MatterClient(Protocol(), env.logger, {}, connect=lambda uri: returns(fake))
+        task = asyncio.create_task(matter.run())
+        await matter.wait_connected(timeout=2)
+        write = MatterWrite(42, 1, 6, 0, 1)
+        result = await matter.write(write)
+        await matter.close()
+        task.cancel()
+        return write, result
+
+    write, result = asyncio.run(scenario())
+    assert result == REFUSED_WRITE_RESULT
+
+    dev = SimpleNamespace(name="Plug", errorState="", error=None)
+    dev.setErrorStateOnServer = lambda v: setattr(dev, "error", v)
+    plug.runtime = FakeRuntime(FakeFuture(value=result))
+    plug.matter = SimpleNamespace(write=lambda w: None)
+    assert plug._send_matter_command(write, dev) is False
+    assert dev.error == "cmd failed"

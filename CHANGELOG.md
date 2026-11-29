@@ -3,6 +3,21 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.2 — Failed commands are no longer hidden
+
+- A command pressed while the plugin is still starting or shutting down used to vanish
+  without a trace. It now logs a warning naming the device and saying the Matter
+  connection is not started (issue #383).
+- When a thermostat or fan refuses a setting you send it (a setpoint outside its limits,
+  for example), the plugin used to log nothing, clear any error on the device and leave the
+  old value in place. It now logs an error naming the device and the attribute, and flags
+  the device (issue #395). If the Matter controller's answer to a setting is in a form the
+  plugin does not recognise, it now logs a warning with that answer and leaves the
+  device's error status as it was.
+- When a colour change needs two commands and the first fails, the second is still sent,
+  but a later success no longer clears the error the first one raised: the device stays
+  flagged (issue #390).
+
 ## 2026.39.1 — A very large Matter device list no longer causes a silent reconnect loop
 
 - If matter-server's list of devices was ever bigger than the plugin could receive in one
