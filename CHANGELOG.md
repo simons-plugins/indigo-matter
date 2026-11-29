@@ -8,12 +8,15 @@ current version is `Info.plist`'s `PluginVersion`.
 - A command pressed while the plugin is still starting or shutting down used to vanish
   without a trace. It now logs a warning naming the device and saying the Matter
   connection is not started (issue #383).
-- When a thermostat refuses a setting you send it (a setpoint outside its limits, for
-  example), the plugin used to log nothing, clear any error on the device and leave the
+- When a thermostat or fan refuses a setting you send it (a setpoint outside its limits,
+  for example), the plugin used to log nothing, clear any error on the device and leave the
   old value in place. It now logs an error naming the device and the attribute, and flags
-  the device (issue #395).
-- When a colour change needs two commands and the first fails, the second is no longer
-  sent, so its success cannot clear the error the first one raised (issue #390).
+  the device (issue #395). If the Matter controller's answer to a setting is in a form the
+  plugin does not recognise, it now logs a warning with that answer and leaves the
+  device's error status as it was.
+- When a colour change needs two commands and the first fails, the second is still sent,
+  but a later success no longer clears the error the first one raised: the device stays
+  flagged (issue #390).
 
 ## 2026.39.0 — The Matter controller moves to matter-server 1.6.1
 

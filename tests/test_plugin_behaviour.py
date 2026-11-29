@@ -97,7 +97,7 @@ def test_send_command_timeout_sets_timeout_error(plug):
     plug.runtime = FakeRuntime(FakeFuture(exc=FuturesTimeoutError()))
     plug.matter = Mock()
     dev = _dev()
-    plug._send_matter_command(MatterCommand(1, 1, 6, "On", {}), dev)
+    assert plug._send_matter_command(MatterCommand(1, 1, 6, "On", {}), dev) is False
     assert dev.error == "timeout"
     plug.logger.error.assert_called()
 
@@ -107,7 +107,7 @@ def test_send_command_failure_sets_cmd_failed(plug):
     plug.runtime = FakeRuntime(FakeFuture(exc=ValueError("boom")))
     plug.matter = Mock()
     dev = _dev()
-    plug._send_matter_command(MatterCommand(1, 1, 6, "On", {}), dev)
+    assert plug._send_matter_command(MatterCommand(1, 1, 6, "On", {}), dev) is False
     assert dev.error == "cmd failed"
 
 
@@ -139,14 +139,31 @@ def test_send_command_not_started_when_only_matter_missing_warns(plug):
     plug.logger.warning.assert_called_once()
 
 
-def _flagged_dev(flag="cmd failed"):
-    """A device already flagged; clearing the flag is FATAL, so a wrongful clear fails the test."""
-    d = SimpleNamespace(name="Thermostat", errorState=flag, error=flag)
+class SeqRuntime:
+    """Hands out one future per submit, in order, like successive commands."""
+
+    def __init__(self, *futures):
+        self._futures = list(futures)
+
+    def submit(self, coro):
+        if hasattr(coro, "close"):
+            coro.close()
+        return self._futures.pop(0)
+
+
+def _tracking_dev(flag=""):
+    """A device whose flag changes are recorded; ``cleared`` counts clears.
+
+    The device never raises: production clears inside its own broad ``try``, which
+    would swallow an assertion raised here, so the test asserts on the record instead.
+    """
+    d = SimpleNamespace(name="Thermostat", errorState=flag, error=flag or None, cleared=0)
 
     def set_error(value):
-        if not value:
-            raise AssertionError("error flag was cleared")
+        d.errorState = value or ""
         d.error = value
+        if not value:
+            d.cleared += 1
     d.setErrorStateOnServer = set_error
     return d
 
@@ -159,109 +176,174 @@ def _write_plug(plug, result):
 
 def _write():
     from protocol import MatterWrite
-    return MatterWrite(1, 1, 0x0201, 0x001C, 4)
+    return MatterWrite(1, 1, 6, 0, 1)
 
 
-OK_ENTRY = {"Path": {"EndpointId": 1, "ClusterId": 513, "AttributeId": 28}, "Status": 0}
+# REAL frame captured from matter-server 1.6.1 writing a read-only attribute.
+REFUSED = {"Path": {"EndpointId": 1, "ClusterId": 6, "AttributeId": 0}, "Status": 136}
+OK_ENTRY = {"Path": {"EndpointId": 1, "ClusterId": 6, "AttributeId": 0}, "Status": 0}
 
 
-@pytest.mark.parametrize("entry, shown", [
-    ({"Path": {"EndpointId": 1, "ClusterId": 513, "AttributeId": 18}, "Status": 135}, "135"),
-    ({"Path": {"EndpointId": 1, "ClusterId": 513, "AttributeId": 18}, "Status": 0, "ClusterStatus": 77}, "77"),
-])
-def test_refused_write_is_logged_flagged_and_returns_false(plug, entry, shown):
-    """#395: matter-server reports a device-refused write as a NORMAL result."""
-    _write_plug(plug, [entry])
-    dev = _flagged_dev()  # an existing flag must survive (clearing it is fatal)
-    assert plug._send_matter_command(_write(), dev) is False
+def _error_text(plug):
     plug.logger.error.assert_called_once()
-    text = plug.logger.error.call_args[0][0] % plug.logger.error.call_args[0][1:]
-    assert "Thermostat" in text and shown in text and "1/513/28" in text
-    assert dev.error == "cmd failed"
+    args = plug.logger.error.call_args[0]
+    return args[0] % args[1:]
 
 
-def test_refused_write_on_unflagged_device_sets_error(plug):
-    _write_plug(plug, [{"Path": {"AttributeId": 18}, "Status": 135}])
-    dev = _dev()
+def _warning_text(plug):
+    plug.logger.warning.assert_called_once()
+    args = plug.logger.warning.call_args[0]
+    return args[0] % args[1:]
+
+
+@pytest.mark.parametrize("result, shown", [
+    ([REFUSED], "136"),
+    ([{"Path": {}, "Status": 0, "ClusterStatus": 77}], "77"),
+    ([{"Path": {}, "Status": "ConstraintError"}], "ConstraintError"),
+    ([{"Path": {}, "Status": {"code": 135}}], "135"),
+    ([{"Path": {}, "Status": 0, "ClusterStatus": "bad"}], "bad"),
+    ({"Status": 135}, "135"),
+])
+def test_refused_write_is_logged_flagged_and_returns_false(plug, result, shown):
+    """#395: matter-server reports a device-refused write as a NORMAL result."""
+    _write_plug(plug, result)
+    dev = _tracking_dev("timeout")  # the assert below proves the REFUSAL wrote "cmd failed"
     assert plug._send_matter_command(_write(), dev) is False
+    text = _error_text(plug)
+    assert "Thermostat" in text and "refused" in text and shown in text and "1/6/0" in text
     assert dev.error == "cmd failed"
+    assert dev.cleared == 0
 
 
-def test_mixed_write_result_is_a_failure(plug):
-    _write_plug(plug, [OK_ENTRY, {"Path": {"AttributeId": 18}, "Status": 135}])
-    assert plug._send_matter_command(_write(), _flagged_dev()) is False
+@pytest.mark.parametrize("result", [[OK_ENTRY, REFUSED], [REFUSED, OK_ENTRY]])
+def test_mixed_write_result_is_a_failure_in_either_order(plug, result):
+    _write_plug(plug, result)
+    dev = _tracking_dev()
+    assert plug._send_matter_command(_write(), dev) is False
+    assert "136" in _error_text(plug)
+    assert dev.error == "cmd failed"
+    assert dev.cleared == 0
 
 
 def test_accepted_write_clears_stale_flag(plug):
     """No regression: a fully accepted write still clears an old flag."""
     _write_plug(plug, [OK_ENTRY, dict(OK_ENTRY, ClusterStatus=0)])
-    dev = SimpleNamespace(name="T", errorState="cmd failed", error="cmd failed")
-    dev.setErrorStateOnServer = lambda v: setattr(dev, "error", v)
+    dev = _tracking_dev("cmd failed")
     assert plug._send_matter_command(_write(), dev) is True
-    assert dev.error == ""
-
-
-@pytest.mark.parametrize("result", [
-    None, "ok", 5, {}, {"Status": 135}, [], ["junk"], [None], [{"Path": {}}],
-    [{"Status": "135"}], [{"Status": None}],
-])
-def test_unknown_write_result_shape_is_not_a_refusal(plug, result):
-    """An unrecognised shape is treated as success (logged at debug), never a refusal and never a crash."""
-    _write_plug(plug, result)
-    dev = SimpleNamespace(name="T", errorState="", error=None)
-    dev.setErrorStateOnServer = lambda v: setattr(dev, "error", v)
-    assert plug._send_matter_command(_write(), dev) is True
+    assert dev.error == "" and dev.cleared == 1
+    plug.logger.warning.assert_not_called()
     plug.logger.error.assert_not_called()
-    assert dev.error is None
+
+
+UNRECOGNISED = [
+    None, [], "ok", 5, {}, {"Status": 0}, ["junk"], [None], [{"Path": {}}],
+    [{"Status": True}], [OK_ENTRY, "junk"], [{"Status": 0, "ClusterStatus": True}],
+]
+
+
+@pytest.mark.parametrize("result", UNRECOGNISED)
+def test_unrecognised_write_result_warns_and_keeps_an_existing_flag(plug, result):
+    """We cannot tell: warn, do NOT clear a flag, return True (the write may have worked)."""
+    _write_plug(plug, result)
+    dev = _tracking_dev("cmd failed")
+    assert plug._send_matter_command(_write(), dev) is True
+    text = _warning_text(plug)
+    assert "Thermostat" in text and "1/6/0" in text and repr(result) in text
+    assert dev.error == "cmd failed" and dev.cleared == 0
+    plug.logger.error.assert_not_called()
+
+
+@pytest.mark.parametrize("result", UNRECOGNISED)
+def test_unrecognised_write_result_sets_no_new_flag(plug, result):
+    _write_plug(plug, result)
+    dev = _tracking_dev()
+    assert plug._send_matter_command(_write(), dev) is True
+    plug.logger.warning.assert_called_once()
+    assert dev.error is None and dev.cleared == 0
+
+
+def test_unrecognised_write_result_repr_is_truncated(plug):
+    _write_plug(plug, ["x" * 5000])
+    plug._send_matter_command(_write(), _tracking_dev())
+    assert len(_warning_text(plug)) < 600
+
+
+def test_classifier_failure_is_not_reported_as_a_device_failure(plug):
+    """A bug in the classifier must not flag a device whose write was sent fine."""
+    _write_plug(plug, [OK_ENTRY])
+    plug._classify_write_result = Mock(side_effect=RuntimeError("classifier bug"))
+    dev = _tracking_dev("cmd failed")
+    assert plug._send_matter_command(_write(), dev) is True
+    assert dev.error == "cmd failed" and dev.cleared == 0   # neither cleared nor re-flagged
+    plug.logger.error.assert_not_called()
+    assert "classifier bug" in _warning_text(plug)
+
+
+def test_write_timeout_sets_timeout_error(plug):
+    plug.runtime = FakeRuntime(FakeFuture(exc=FuturesTimeoutError()))
+    plug.matter = Mock()
+    dev = _tracking_dev()
+    assert plug._send_matter_command(_write(), dev) is False
+    assert dev.error == "timeout"
+
+
+def test_write_failure_sets_cmd_failed(plug):
+    plug.runtime = FakeRuntime(FakeFuture(exc=ValueError("boom")))
+    plug.matter = Mock()
+    dev = _tracking_dev()
+    assert plug._send_matter_command(_write(), dev) is False
+    assert dev.error == "cmd failed"
 
 
 def test_cluster_command_result_is_never_inspected(plug):
     """Only attribute writes carry a Status list; a command's result is left alone."""
     from protocol import MatterCommand
-    plug.runtime = FakeRuntime(FakeFuture(value=[{"Status": 135}]))
+    plug.runtime = FakeRuntime(FakeFuture(value=[REFUSED]))
     plug.matter = Mock()
     assert plug._send_matter_command(MatterCommand(1, 1, 6, "On", {}), _dev()) is True
+    plug.logger.warning.assert_not_called()
 
 
-def test_composite_first_fails_later_command_not_sent_and_flag_kept(plug):
-    """#390: a later success must not clear the flag a failed earlier command set."""
-    sent = []
+def _two_commands():
+    from protocol import MatterCommand
+    return [MatterCommand(1, 1, 768, "MoveToColorTemperature", {}), MatterCommand(1, 1, 8, "MoveToLevel", {})]
 
-    def fake_send(command, dev):
-        sent.append(command)
-        if command == "first":
-            dev.setErrorStateOnServer("cmd failed")
-            return False
-        dev.setErrorStateOnServer("")  # a success path clears the flag
-        return True
-    plug._send_matter_command = fake_send
-    dev = SimpleNamespace(name="Lamp", error=None)
-    dev.setErrorStateOnServer = lambda v: setattr(dev, "error", v)
-    plug._send_built_commands(["first", "second"], dev)
-    assert sent == ["first"]
+
+@pytest.mark.parametrize("first", [FakeFuture(exc=FuturesTimeoutError()), FakeFuture(exc=ValueError("boom"))])
+def test_composite_first_fails_second_succeeds_both_sent_and_device_flagged(plug, first):
+    """#390: every command is still sent, and a later success cannot clear the failure."""
+    plug.runtime = SeqRuntime(first, FakeFuture(value=None))
+    plug.matter = Mock()
+    dev = _tracking_dev()
+    plug._send_built_commands(_two_commands(), dev)
+    assert plug.matter.send_command.call_count == 2
     assert dev.error == "cmd failed"
 
 
-def test_composite_stops_after_a_later_failure(plug):
-    sent = []
-
-    def fake_send(command, dev):
-        sent.append(command)
-        return command == "a"
-    plug._send_matter_command = fake_send
-    plug._send_built_commands(["a", "b", "c"], SimpleNamespace(name="Lamp"))
-    assert sent == ["a", "b"]
+def test_composite_first_ok_second_fails_is_flagged(plug):
+    plug.runtime = SeqRuntime(FakeFuture(value=None), FakeFuture(exc=FuturesTimeoutError()))
+    plug.matter = Mock()
+    dev = _tracking_dev()
+    plug._send_built_commands(_two_commands(), dev)
+    assert plug.matter.send_command.call_count == 2
+    assert dev.error == "timeout"
 
 
-def test_composite_all_succeed_sends_all_and_clears_flag(plug):
+def test_composite_all_succeed_sends_both_and_clears_flag(plug):
     """No regression: every command is sent and the real success path still clears the flag."""
-    _write_plug(plug, None)
-    dev = SimpleNamespace(name="Lamp", errorState="cmd failed", error="cmd failed")
-    dev.setErrorStateOnServer = lambda v: setattr(dev, "error", v)
-    from protocol import MatterCommand
-    plug._send_built_commands(
-        [MatterCommand(1, 1, 6, "On", {}), MatterCommand(1, 1, 8, "MoveToLevel", {})], dev)
+    plug.runtime = SeqRuntime(FakeFuture(value=None), FakeFuture(value=None))
+    plug.matter = Mock()
+    dev = _tracking_dev("cmd failed")
+    plug._send_built_commands(_two_commands(), dev)
+    assert plug.matter.send_command.call_count == 2
     assert dev.error == ""
+
+
+def test_composite_not_started_sends_nothing_and_does_not_reflag(plug):
+    plug.runtime = None
+    dev = _tracking_dev()
+    plug._send_built_commands(_two_commands(), dev)
+    assert dev.error is None
 
 
 # ---------------------------------------------------------------------------
