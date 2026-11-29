@@ -1030,14 +1030,17 @@ class TestExpectedOutage:
 class _FrameTooBig(ConnectionError):
     """Stands in for ``websockets``' ``ConnectionClosedError`` after a 1009 close.
 
-    The real exception carries the close frame the peer-side library sent as
-    ``.rcvd`` / ``.sent``; the client only reads ``.rcvd.code`` (the library is
-    not importable in the test environment, so this mirrors its shape).
+    Shape probed against real websockets 15.0.1: the CLIENT refuses the oversized
+    frame, so it is the side that SENDS 1009 — ``sent.code == 1009`` and
+    ``rcvd is None``. ``rcvd_code`` models a peer that echoes the code back.
+    (The library is not importable in the test environment.)
     """
 
-    def __init__(self):
-        super().__init__("sent 1009 (message too big) frame exceeds limit of 1048576 bytes")
-        self.rcvd = types.SimpleNamespace(code=1009)
+    def __init__(self, sent_code=1009, rcvd_code=None):
+        super().__init__("sent 1009 (message too big) frame exceeds limit of 1048576 bytes; "
+                         "no close frame received")
+        self.sent = types.SimpleNamespace(code=sent_code) if sent_code is not None else None
+        self.rcvd = types.SimpleNamespace(code=rcvd_code) if rcvd_code is not None else None
 
 
 class _EndsWith(FakeWebSocket):
@@ -1128,13 +1131,13 @@ class TestFirstFrameBeforeBackoffResets:
 class TestOversizedFrameHalts:
     """Issue #396: a close with 1009 is permanent — retrying gets the same dump."""
 
-    def _run_too_big(self, mock_logger):
+    def _run_too_big(self, mock_logger, error=None):
         async def scenario():
             delays, connects = [], []
 
             def connect(_uri):
                 connects.append(1)
-                return returns(_EndsWith(_FrameTooBig()))
+                return returns(_EndsWith(error or _FrameTooBig()))
 
             async def fake_sleep(delay):
                 delays.append(delay)
@@ -1153,6 +1156,11 @@ class TestOversizedFrameHalts:
         assert not delays and len(connects) == 1, (
             f"must not retry: slept {delays}, connected {len(connects)}x")
 
+    def test_a_1009_echoed_back_by_the_peer_also_halts(self, mock_logger):
+        client, delays, connects = self._run_too_big(mock_logger, _FrameTooBig(None, 1009))
+        assert client.halted and client.halted_reason == "frame_too_big"
+        assert not delays and len(connects) == 1
+
     def test_the_halt_names_the_cause_at_error_level(self, mock_logger):
         self._run_too_big(mock_logger)
         said = logged(mock_logger, "error")
@@ -1160,11 +1168,11 @@ class TestOversizedFrameHalts:
         assert "connection lost" not in logged(mock_logger, "warning"), (
             "a 1009 must not be reported as a plain dropped connection")
 
-    def test_other_close_codes_are_still_retried(self, mock_logger):
-        # Only 1009 is permanent; 1006/1011 etc. stay on the retry path.
+    @pytest.mark.parametrize("sent,rcvd", [(1006, 1006), (None, None), (1000, None), (None, 1011)])
+    def test_other_or_absent_close_codes_are_still_retried(self, mock_logger, sent, rcvd):
+        # Only 1009 is permanent; anything else (including no close frame at all)
+        # stays on the retry path.
         async def scenario():
-            err = ConnectionError("dropped")
-            err.rcvd = types.SimpleNamespace(code=1006)
             delays = []
 
             async def fake_sleep(delay):
@@ -1172,25 +1180,7 @@ class TestOversizedFrameHalts:
                 await client.close()
                 await asyncio.sleep(0)
 
-            client = MatterClient(Protocol(), mock_logger, {},
-                                  connect=lambda uri: returns(_EndsWith(err)), sleep=fake_sleep)
-            await asyncio.wait_for(client.run(), timeout=5)
-            return client, delays
-        client, delays = run(scenario())
-        assert delays and not client.halted
-
-    def test_a_close_with_no_close_frame_is_not_mistaken_for_1009(self, mock_logger):
-        # websockets sets rcvd=None when the TCP connection died without a close frame.
-        async def scenario():
-            err = ConnectionError("dropped")
-            err.rcvd = None
-            delays = []
-
-            async def fake_sleep(delay):
-                delays.append(delay)
-                await client.close()
-                await asyncio.sleep(0)
-
+            err = _FrameTooBig(sent, rcvd)
             client = MatterClient(Protocol(), mock_logger, {},
                                   connect=lambda uri: returns(_EndsWith(err)), sleep=fake_sleep)
             await asyncio.wait_for(client.run(), timeout=5)

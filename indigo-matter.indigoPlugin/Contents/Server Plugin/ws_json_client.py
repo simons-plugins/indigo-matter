@@ -584,8 +584,11 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
                 self._frame_seen = True
                 self._handle_raw(raw)
         except WS_ERRORS as exc:
-            close = getattr(exc, "rcvd", None)
-            if getattr(close, "code", None) != CLOSE_MESSAGE_TOO_BIG:
+            # The side that refuses an oversized frame SENDS the 1009 (so a real
+            # `ConnectionClosedError` has `.sent.code == 1009` and `.rcvd is None`);
+            # a peer that echoes it back shows up as `.rcvd` instead. Either counts.
+            codes = {getattr(getattr(exc, side, None), "code", None) for side in ("sent", "rcvd")}
+            if CLOSE_MESSAGE_TOO_BIG not in codes:
                 raise
             raise ClientHalted(
                 f"a frame from {self.uri} was larger than the {MAX_FRAME_BYTES // (1024 * 1024)} MiB "
