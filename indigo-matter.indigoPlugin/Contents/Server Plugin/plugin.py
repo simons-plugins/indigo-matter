@@ -1655,9 +1655,11 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         Caught and logged rather than left to escape into
         ``RemovedStateLog._persist``, which is deliberately silent for the same
         reason ``SurveyLog._persist`` is (issue #308: the caller supplies the
-        save hook and logs there). A failure here is cosmetic — the affected
-        device(s) simply reprint their removed-state INFO once more on the
-        next rebuild — which is why WARNING rather than anything louder.
+        save hook and logs there). A failure here is minor — the affected
+        device(s) reprint their removed-state INFO once more on the next
+        rebuild and, since issue #402, may re-create a state removed last run
+        (moving ``lastSuccessfulComm``) at the next restart — which is why
+        WARNING rather than anything louder.
         """
         try:
             self.pluginPrefs[REMOVED_STATE_LOG_PREF] = blob
@@ -1666,7 +1668,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # bookkeeping must never sink a device rebuild
             self.logger.warning(
                 "Matter: could not save the removed-state log (%s) — the affected "
-                "device(s) will reprint their state-removal notice on the next rebuild.", exc)
+                "device(s) will reprint their state-removal notice on the next rebuild and may "
+                "re-create a removed state at the next restart.", exc)
 
     def getDeviceStateList(self, dev):  # noqa: N802
         """Build this device's states from what the DEVICE says it implements.
@@ -1700,17 +1703,17 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
           follows the re-declare moves ``lastSuccessfulComm``. This never
           withdraws a state the device holds; the first reconcile settles the
           answer from real evidence. Once every answer is known and nothing is
-          removed the device's log entry is dropped, so a unit that later gains
-          the attribute is not suppressed.
+          removed the device's log entry is dropped: carrying already requires
+          the device not to hold the state, so a stale entry could suppress a
+          state for at most one cold-start window, and dropping it is housekeeping.
         * Anything unexpected keeps the whole list. A device that fails to build
           its states is far worse than a spurious 0.
         """
         states = super().getDeviceStateList(dev)
         try:
-            absent = device_settings.unimplemented_states(
-                dev.deviceTypeId,
-                self._setting_attribute_list_lookup(dict(dev.pluginProps)))
-            unknown = device_settings.undetermined_states(
+            # ONE read for both answers: the cache is lock-free, and two reads
+            # could straddle a reconcile and disagree.
+            absent, unknown = device_settings.classify_states(
                 dev.deviceTypeId,
                 self._setting_attribute_list_lookup(dict(dev.pluginProps)))
         except Exception as exc:  # pylint: disable=broad-except
@@ -1830,8 +1833,10 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
     def _forget_stale_removals(self, dev) -> None:
         """Every answer is known and nothing is removed: drop the device's entry (#402).
 
-        Otherwise a unit that later gains the attribute (firmware update) would
-        have the state suppressed at every start for ever.
+        Housekeeping. Carrying requires the device not to hold the state, so a
+        stale entry (a unit that later gains the attribute, e.g. a firmware
+        update) could suppress a state for at most one cold-start window; this
+        keeps the entry from outliving its evidence.
         """
         try:
             log = getattr(self, "removed_state_log", None)
@@ -2327,7 +2332,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         except Exception as exc:  # pylint: disable=broad-except
             # cosmetic, must not break device start
             #
-            # Absorbing: any failure of the placeholder write itself. Safe —
+            # Absorbing: a refused state write is caught and logged at WARNING inside
+            # _write_keeping_error (clear_error=False), so only a lookup or
+            # bookkeeping failure reaches here. Safe —
             # and note this is the ONE half of this method that is genuinely
             # cosmetic. The guard above is not: its failure can destroy a real
             # reading, which is why it no longer swallows (2026.29.7). Here the
@@ -2364,6 +2371,10 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 clear_error=False)
         except Exception as exc:  # pylint: disable=broad-except
             # cosmetic, must not break device start
+            #
+            # Absorbing: a refused state write is caught and logged at WARNING inside
+            # _write_keeping_error (clear_error=False), so only a lookup or
+            # bookkeeping failure reaches here.
             self.logger.debug("could not flag retired onTime state for %s: %s", dev.id, exc)
 
     def deviceStopComm(self, dev):  # noqa: N802

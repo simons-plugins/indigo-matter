@@ -2845,6 +2845,49 @@ def test_a_fresh_removal_alongside_a_carried_key_keeps_the_carried_key_recorded(
     assert plugin.removed_state_log.last_removed(11) == {"holdTime", "sensitivityLevel"}
 
 
+def test_an_unknown_unheld_setting_the_log_does_not_name_is_still_declared(
+        plugin_cls, mock_indigo_base, mock_logger):
+    """Cold cache, two settings, the log names only holdTime: sensitivityLevel is declared."""
+    plugin = _state_list_plugin(plugin_cls, mock_indigo_base, mock_logger, {})
+    plugin.removed_state_log.record(
+        11, device_settings.RemovedStateLog.fingerprint(["holdTime"]))
+    keys = [s["Key"] for s in plugin.getDeviceStateList(
+        _held(_motion_dev(), "onOffState", "batteryLevel"))]
+    assert "sensitivityLevel" in keys
+    assert "holdTime" not in keys
+
+
+def test_a_reconcile_between_two_reads_cannot_make_the_answers_disagree(
+        plugin_cls, mock_indigo_base, mock_logger):
+    """The cache answers cold on its first read and a positive NO afterwards (a reconcile
+    landing between two reads). Two reads would see 'not unknown' on the second and
+    re-create the state; one read is consistent and the state stays carried."""
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger)
+    calls = []
+
+    def lookup(_node, _ep, cluster):
+        calls.append(cluster)
+        return None if len(calls) == 1 else _PLAIN_PLUG_LISTS[0x0006]
+
+    plugin.device_sync.attribute_list.side_effect = lookup
+    keys = [s["Key"] for s in plugin.getDeviceStateList(_held(_relay_dev(), "onOffState"))]
+    assert keys == ["onOffState"]
+    assert len(calls) == 1
+    assert plugin.removed_state_log.last_removed(7) == {"startUpOnOff"}
+
+
+def test_a_raising_forget_does_not_break_the_state_list(
+        plugin_cls, mock_indigo_base, mock_logger):
+    plugin = _state_list_plugin(plugin_cls, mock_indigo_base, mock_logger, _LIGHTING_PLUG_LISTS)
+
+    def boom(_dev_id):
+        raise RuntimeError("forget failed")
+
+    plugin.removed_state_log.forget = boom
+    keys = [s["Key"] for s in plugin.getDeviceStateList(_held(_relay_dev(), "onOffState"))]
+    assert keys == ["onOffState", "startUpOnOff"]
+
+
 def test_carrying_a_removal_never_mutates_the_parents_list(
         plugin_cls, mock_indigo_base, mock_logger):
     plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger)

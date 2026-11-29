@@ -3,9 +3,10 @@
 Measured on Indigo 2026.1: ANY state write moves ``lastSuccessfulComm`` /
 ``lastChanged`` (even for an unchanged value, even with ``clearErrorState=False``),
 and a batch ``updateStatesOnServer`` always clears the device error flag. So a
-start-up placeholder, a reachability write or an optimistic colour echo that
-re-states what the device already holds must not be written at all, and must never
-clear an "unreachable" flag. Writes are made FATAL (they raise) where the test is
+start-up placeholder or a reachability write that re-states what the device already
+holds must not be written at all, and neither those nor an optimistic colour echo may
+clear an "unreachable" flag (the echo has no no-change check; it only stops clearing
+the error flag). Writes are made FATAL (they raise) where the test is
 asserting one did not happen.
 """
 from __future__ import annotations
@@ -79,6 +80,30 @@ def test_no_ui_value_and_none_held_is_skipped(ds):
     assert dev.attempts == []
 
 
+def test_a_duplicate_key_in_one_kvlist_is_not_skipped_against_the_snapshot(ds):
+    """``dev.states`` is a snapshot: after [X=A] is written it still reads H, so the
+    second X=H (which equals the snapshot) must still be written or the device ends at A."""
+    dev = _relay(states={"X": "H", "X.ui": "h"})
+    calls = []
+    dev.updateStateOnServer = lambda key, value=None, **kw: calls.append((key, value))
+    ds._write_keeping_error(dev, [{"key": "X", "value": "A", "uiValue": "a"},
+                                  {"key": "X", "value": "H", "uiValue": "h"}])
+    assert calls == [("X", "A"), ("X", "H")]
+
+
+def test_apply_states_with_default_clear_error_still_writes_a_held_value(ds, indigo_env):
+    """The skip is limited to clear_error=False: a fresh reading from a reachable device
+    must keep moving the timestamp."""
+    _indigo, devices = indigo_env
+    dev = _relay(5, {"onTime": 0, "onTime.ui": "<unused>"})
+    devices.add(dev)
+    batches = []
+    real = dev.updateStatesOnServer
+    dev.updateStatesOnServer = lambda kvlist: (batches.append(kvlist), real(kvlist))[1]
+    ds.apply_states(5, [{"key": "onTime", "value": 0, "uiValue": "<unused>"}])
+    assert len(batches) == 1 and batches[0][0]["key"] == "onTime"
+
+
 def test_a_state_the_device_does_not_hold_is_written(ds):
     dev = _relay()
     ds._write_keeping_error(dev, [{"key": "brandNew", "value": 0, "uiValue": "x"}])
@@ -146,7 +171,7 @@ def test_relay_restart_with_placeholder_in_place_writes_nothing(plugin_cls, ds, 
     _indigo, devices = indigo_env
     # startUpOnOff.ui: the "unknown" display a restart would otherwise re-write
     dev = _relay(5, {"onOffState": False, "onTime": 0, "onTime.ui": "<unused>",
-                     "startUpOnOff.ui": "unknown"})
+                     "startUpOnOff": 0, "startUpOnOff.ui": "unknown"})
     devices.add(dev)
     _unreachable(dev)
     _fatal(dev)
@@ -290,13 +315,16 @@ def test_optimistic_echo_keeps_the_error_flag_and_never_uses_the_batch(mock_indi
 def test_one_failing_echo_channel_does_not_stop_the_others(mock_indigo_base):
     dev = _color({"whiteTemperature": 4000})
     seen = []
+    real = dev.updateStateOnServer
 
     def _single(key, value=None, **kwargs):
         seen.append(key)
-        if key == "whiteLevel":
+        if len(seen) == 1:                 # the FIRST channel written is refused
             raise _Boom("refused")
+        real(key, value=value, **kwargs)
 
     dev.updateStateOnServer = _single
     commands = _set_white(dev, mock_indigo_base)   # must not raise
     assert len(commands) == 2
-    assert "whiteLevel" in seen and len(seen) == 4
+    assert len(seen) == 4                  # every channel was attempted
+    assert [c["key"] for c in dev.single_key_calls] == seen[1:]   # the later ones were written

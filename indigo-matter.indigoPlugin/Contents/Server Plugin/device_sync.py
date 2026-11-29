@@ -3995,12 +3995,12 @@ class DeviceSync:
     def _write_node_reachable(self, node_id: Any, reachable: bool) -> None:
         """Write matterNode's own ``reachable`` state directly (issue #204).
 
-        Deliberately NOT routed through :meth:`apply_states`: that helper
-        clears any existing ``errorState`` on every call, which for the
-        ``reachable=False`` branch would immediately undo the "unreachable"
-        marking :meth:`mark_unreachable`/:meth:`_safe_unreachable` just made a
-        moment earlier in :meth:`_apply_reachability`. Same direct-call idiom
-        as ``_safe_unreachable``/``_clear_error`` for exactly that reason.
+        A direct, single-purpose write through :meth:`_write_keeping_error`
+        rather than :meth:`apply_states`: it keeps the device's error flag (so
+        the ``reachable=False`` branch cannot undo the "unreachable" marking
+        :meth:`mark_unreachable`/:meth:`_safe_unreachable` just made in
+        :meth:`_apply_reachability`) and skips a write that would change
+        nothing (issue #402).
 
         A silent no-op when the node has no ``matterNode`` device yet (most
         nodes, most of the time) — this is not a diagnostic path.
@@ -4348,19 +4348,23 @@ class DeviceSync:
         """Write states one key at a time WITHOUT clearing the device's error state.
 
         The single-key ``updateStateOnServer(key, value, decimalPlaces=-1, triggerEvents=True,
-        clearErrorState=True, uiValue=None)``, called by keyword; the batch
-        ``updateStatesOnServer`` is not documented as taking ``clearErrorState``. One
+        clearErrorState=True, uiValue=None)``, called by keyword. The batch
+        ``updateStatesOnServer`` cannot be used: measured on Indigo 2026.1, it always
+        clears the error flag and ignores a per-item ``clearErrorState``. One
         key failing must not abort the rest, so each is isolated and logged; the keys
         that failed are returned (and are not counted as read by the caller).
 
         A key whose write would change nothing (see :meth:`_write_changes_nothing`) is
         skipped, because even that write moves the device's last-communication time
         (issue #402). A skipped key is not a failed one: it is not returned, so the
-        caller still counts it as read.
+        caller still counts it as read. The comparison is against ``dev.states`` as it was
+        before this call, so a key already written earlier in the SAME kvlist is never
+        skipped (``[X=A, X=H]`` with H held must still write the second).
         """
         failed: set = set()
+        written: set = set()
         for kv in kvlist:
-            if self._write_changes_nothing(dev, kv):
+            if kv["key"] not in written and self._write_changes_nothing(dev, kv):
                 continue
             # KEYWORDS ONLY past ``value``. The real signature (Indigo 2026.1) is
             # updateStateOnServer(key, value, decimalPlaces=-1, triggerEvents=True,
@@ -4374,6 +4378,7 @@ class DeviceSync:
                 kwargs["triggerEvents"] = False
             try:
                 dev.updateStateOnServer(kv["key"], value=kv["value"], **kwargs)
+                written.add(kv["key"])
             except Exception as exc:  # pylint: disable=broad-except
                 # one refused state write must not stop the others; named and counted
                 failed.add(kv["key"])

@@ -7,8 +7,9 @@ current version is `Info.plist`'s `PluginVersion`.
 
 - After a plugin restart, the devices of a Matter node that was still unreachable showed a
   fresh "last successful communication" time, and a relay's "unreachable" flag was cleared
-  by a placeholder write (issue #402). The plugin no longer writes a state that already
-  holds the value, and its placeholder writes no longer clear a device's error flag.
+  by a placeholder write (issue #402). The plugin's placeholder and reachability
+  writes (on a relay and on a node device) are skipped when the device already shows that
+  value, and no longer clear a device's error flag.
 - A colour or white-level command no longer clears a device's error flag (issue #390).
 - A state a device does not implement is no longer re-created and removed again at every plugin start, which also moved its "last successful communication" time (issue #402).
 

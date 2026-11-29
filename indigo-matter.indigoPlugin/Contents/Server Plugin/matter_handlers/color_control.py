@@ -19,6 +19,7 @@ MoveToHueAndSaturation or MoveToColor accordingly.
 from __future__ import annotations
 
 import colorsys
+import logging
 from typing import Any, Optional
 
 from mired_units import kelvin_to_mireds, mireds_to_kelvin
@@ -234,14 +235,17 @@ class ColorControlHandler(LevelControlHandler):
         for key, value in states.items():
             try:
                 updater(key, value=value, clearErrorState=False)
-            except Exception:  # pylint: disable=broad-except
+            except Exception as exc:  # pylint: disable=broad-except
                 # cosmetic echo only
                 #
                 # Absorbing: any failure of one channel's UI echo, isolated so it cannot
                 # stop the others. Safe because every conversion happens BEFORE the try
                 # and the Matter command has already been issued - a failure here yields
                 # an ABSENT echo (the pre-#60 slider snap-back), never a fabricated value.
-                pass
+                # Logged at debug so a systematic failure is findable.
+                logging.getLogger("Plugin").debug(
+                    'optimistic echo of "%s" failed on device %s (%s): %s',
+                    key, getattr(indigo_dev, "id", "?"), getattr(indigo_dev, "name", "?"), exc)
 
     def _set_color(self, indigo_dev: Any, values: dict):
         node_id, endpoint_id = node_endpoint(indigo_dev)
