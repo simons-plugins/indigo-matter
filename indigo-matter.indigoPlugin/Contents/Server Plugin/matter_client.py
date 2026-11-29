@@ -97,6 +97,12 @@ class MatterClient(WsJsonClient):
         self._on_event = on_event
         self.server_info: Optional[dict] = None
 
+    #: The handshake only SENDS start_listening; the node dump answering it arrives
+    #: afterwards through the listen loop. A socket that is accepted and then
+    #: dropped before that dump must not count as a working connection, or the
+    #: backoff never grows and the failure report never fires (issue #396).
+    WORKING_NEEDS_FRAME = True
+
     # ------------------------------------------------------------------
     # Handshake + frame vocabulary (the WsJsonClient hooks)
     # ------------------------------------------------------------------

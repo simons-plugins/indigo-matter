@@ -12,7 +12,9 @@ framework Python has no pytest-asyncio). ``§N`` refers to BRIDGE_PROTOCOL.md.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
+import types
 
 import pytest
 
@@ -1023,3 +1025,290 @@ class TestExpectedOutage:
         run(scenario())
         assert mock_logger.exception.call_args_list, (
             "an unexpected teardown must keep its traceback even mid-restart")
+
+
+class _FrameTooBig(ConnectionError):
+    """Stands in for ``websockets``' ``ConnectionClosedError`` after a 1009 close.
+
+    Shape probed against real websockets 15.0.1: the CLIENT refuses the oversized
+    frame, so it is the side that SENDS 1009 — ``sent.code == 1009`` and
+    ``rcvd is None``. ``rcvd_code`` models a peer that echoes the code back.
+    (The library is not importable in the test environment.)
+    """
+
+    def __init__(self, sent_code=1009, rcvd_code=None):
+        super().__init__("sent 1009 (message too big) frame exceeds limit of 1048576 bytes; "
+                         "no close frame received")
+        self.sent = types.SimpleNamespace(code=sent_code) if sent_code is not None else None
+        self.rcvd = types.SimpleNamespace(code=rcvd_code) if rcvd_code is not None else None
+
+
+class _EndsWith(FakeWebSocket):
+    """A socket that, once the handshake is done, raises ``error`` while listening.
+
+    ``frames_first`` frames are delivered before the raise — 0 is "dropped before
+    the node dump arrived", 1 is "dropped after the dump".
+    """
+
+    def __init__(self, error, frames_first: int = 0, **kw):
+        super().__init__(**kw)
+        self._error = error
+        self._frames_first = frames_first
+
+    async def __anext__(self):
+        if self._frames_first > 0:
+            self._frames_first -= 1
+            return json.dumps({"event": "node_updated", "data": {}})
+        raise self._error
+
+
+class TestFirstFrameBeforeBackoffResets:
+    """Issue #396: a socket that handshakes and then drops is NOT a good connection.
+
+    `_run_loop` used to reset the backoff the moment the handshake finished, so a
+    peer that accepted every connection and then killed it before sending the node
+    dump looked like a healthy one forever: backoff pinned at 1s, the
+    repeated-failure report (needs a second failure) never fired.
+    """
+
+    async def _drive(self, mock_logger, sockets, stop_after, **kw):
+        """Serve ``sockets`` in order (the last repeats), stop after N backoff waits."""
+        delays, connects = [], []
+
+        def connect(_uri):
+            connects.append(1)
+            return returns(sockets[min(len(connects), len(sockets)) - 1])
+
+        async def fake_sleep(delay):
+            delays.append(delay)
+            if len(delays) >= stop_after:
+                await client.close()
+            await asyncio.sleep(0)
+
+        client = MatterClient(Protocol(), mock_logger, {}, connect=connect, sleep=fake_sleep, **kw)
+        await asyncio.wait_for(client.run(), timeout=5)
+        return client, delays, connects
+
+    def test_repeated_drops_before_the_first_frame_grow_the_backoff_and_report(self, mock_logger):
+        # "When could this look like a healthy reconnect and be wrong?" — always.
+        reports = []
+
+        async def scenario():
+            fresh = [_EndsWith(ConnectionError("dropped")) for _ in range(6)]
+            _, delays, _ = await self._drive(mock_logger, fresh, stop_after=4,
+                                             on_repeated_failure=reports.append)
+            return delays
+        delays = run(scenario())
+        assert delays == [1, 2, 4, 8], f"backoff must grow across pre-frame drops: {delays}"
+        assert reports == [2], f"the repeated-failure report must fire once, on the 2nd failure: {reports}"
+
+    def test_a_drop_after_a_frame_still_resets_the_backoff(self, mock_logger):
+        # No-regression pin: a connection that delivered the node dump WAS good.
+        reports = []
+
+        async def scenario():
+            fresh = [_EndsWith(ConnectionError("dropped"), frames_first=1) for _ in range(6)]
+            _, delays, _ = await self._drive(mock_logger, fresh, stop_after=4,
+                                             on_repeated_failure=reports.append)
+            return delays
+        delays = run(scenario())
+        assert delays == [1, 1, 1, 1], delays
+        assert not reports, "post-dump drops never counted as a failure streak"
+
+    def test_a_frame_rewinds_a_backoff_that_pre_frame_drops_had_grown(self, mock_logger):
+        async def scenario():
+            socks = [_EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped"), frames_first=1),
+                     _EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped"))]
+            _, delays, _ = await self._drive(mock_logger, socks, stop_after=5)
+            return delays
+        delays = run(scenario())
+        # Full list: without the per-connection clear of `_frame_seen`, #396 returns
+        # after the first good session and this reads [1, 2, 1, 1, 1].
+        assert delays == [1, 2, 1, 2, 4], f"a good connection rewinds the grown backoff: {delays}"
+
+    def test_a_second_failure_streak_reports_again(self, mock_logger):
+        # Without re-arming `_diag_fired` on a good connection, the second outage
+        # would never be reported at all.
+        reports = []
+
+        async def scenario():
+            socks = [_EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped"), frames_first=1),
+                     _EndsWith(ConnectionError("dropped")),
+                     _EndsWith(ConnectionError("dropped"))]
+            _, delays, _ = await self._drive(mock_logger, socks, stop_after=5,
+                                             on_repeated_failure=reports.append)
+            return delays
+        delays = run(scenario())
+        assert delays == [1, 2, 1, 2, 4], delays
+        assert reports == [2, 2], f"both streaks must be reported: {reports}"
+
+
+class TestBridgeHandshakeIsProofOfAWorkingConnection:
+    """`WORKING_NEEDS_FRAME` is False for the bridge: its reset rule is main's.
+
+    A bridge that handshook (and attached, or was held open in recovery) may say
+    nothing for hours; its eventual drop is not a failed connection and must not
+    grow the backoff or fire the repeated-failure report.
+    """
+
+    HELLO = {"protocolVersion": bridge_protocol.PROTOCOL_VERSION, "bridgeVersion": "1",
+             "matterJsVersion": "1"}
+    STATUS = {"commissioned": False, "fabrics": [], "endpointCount": 0, "endpoints": [], "drift": []}
+
+    def _socket(self, error_code=None):
+        def responder(frame):
+            if error_code is not None:
+                return [{"message_id": frame["message_id"], "error_code": error_code,
+                         "details": "held"}]
+            return [{"message_id": frame["message_id"], "result": self.STATUS}]
+        return _EndsWith(ConnectionError("dropped"), handshake=self.HELLO, responder=responder)
+
+    def _drive(self, mock_logger, error_code=None, stop_after=3):
+        delays = []
+
+        def fatal_report(_n):
+            raise AssertionError("repeated-failure report fired for a working connection")
+
+        async def scenario():
+            async def fake_sleep(delay):
+                delays.append(delay)
+                if len(delays) >= stop_after:
+                    await client.close()
+                await asyncio.sleep(0)
+
+            client = BridgeClient(mock_logger, {},
+                                  connect=lambda uri: returns(self._socket(error_code)),
+                                  sleep=fake_sleep, on_repeated_failure=fatal_report)
+            await asyncio.wait_for(client.run(), timeout=5)
+            return client
+        client = run(scenario())
+        assert "on_repeated_failure hook raised" not in logged(mock_logger, "exception")
+        return client, delays
+
+    def test_a_silent_attached_bridge_that_drops_repeatedly_stays_at_the_base_backoff(
+            self, mock_logger):
+        _, delays = self._drive(mock_logger)
+        assert delays == [1, 1, 1], delays
+
+    def test_a_bridge_held_open_in_recovery_then_dropped_is_not_a_failure(self, mock_logger):
+        # endpoint_map_invalid: the client holds the connection open, un-attached,
+        # and says nothing afterwards (bridge_client._handle_attach_refused).
+        client, delays = self._drive(mock_logger, error_code=bridge_protocol.ERR_ENDPOINT_MAP_INVALID)
+        # Held open, not refused-and-retried: the refusal is logged and not halted.
+        assert "refused attach" in logged(mock_logger, "error")
+        assert not client.halted
+        assert delays == [1, 1, 1], delays
+
+    def test_only_the_matter_client_waits_for_a_frame(self):
+        assert MatterClient.WORKING_NEEDS_FRAME is True
+        assert BridgeClient.WORKING_NEEDS_FRAME is False
+
+
+class TestOversizedFrameHalts:
+    """Issue #396: the node dump itself over the limit is permanent — halt.
+
+    Only for the matter-server client, and only when WE refused (sent 1009) before
+    any frame had arrived. Everything else about a 1009 stays an ordinary retry.
+    """
+
+    HELLO = TestBridgeHandshakeIsProofOfAWorkingConnection.HELLO
+    STATUS = TestBridgeHandshakeIsProofOfAWorkingConnection.STATUS
+
+    def _drive(self, mock_logger, peer, error, frames_first=0, stop_after=2):
+        """One socket per connect, each ending in ``error``; stop after N backoff waits."""
+        delays, connects = [], []
+
+        def connect(_uri):
+            connects.append(1)
+            if peer == "bridge":
+                sock = _EndsWith(error, frames_first, handshake=self.HELLO, responder=lambda f: [
+                    {"message_id": f["message_id"], "result": self.STATUS}])
+            else:
+                sock = _EndsWith(error, frames_first)
+            return returns(sock)
+
+        async def scenario():
+            async def fake_sleep(delay):
+                delays.append(delay)
+                if len(delays) >= stop_after:
+                    await client.close()
+                await asyncio.sleep(0)
+
+            if peer == "bridge":
+                client = BridgeClient(mock_logger, {}, connect=connect, sleep=fake_sleep)
+            else:
+                client = MatterClient(Protocol(), mock_logger, {}, connect=connect, sleep=fake_sleep)
+            await asyncio.wait_for(client.run(), timeout=5)
+            return client
+        client = run(scenario())
+        return client, delays, connects
+
+    @pytest.mark.parametrize("sent,rcvd", [(1009, None), (1009, 1009)])
+    def test_matter_server_dump_over_the_limit_halts_instead_of_reconnecting(
+            self, mock_logger, sent, rcvd):
+        client, delays, connects = self._drive(mock_logger, "matter-server", _FrameTooBig(sent, rcvd))
+        assert client.halted and client.halted_reason == "frame_too_big"
+        assert not delays and len(connects) == 1, (
+            f"must not retry: slept {delays}, connected {len(connects)}x")
+
+    def test_the_halt_names_the_cause_and_is_honest_about_recovery(self, mock_logger):
+        self._drive(mock_logger, "matter-server", _FrameTooBig())
+        said = logged(mock_logger, "error")
+        assert "list of all Matter nodes" in said and "matter-server" in said and "ws://" in said, said
+        assert "64 MiB" in said and "not reconnecting" in said, said
+        assert "will fail the same way too" in said, said
+        assert "connection lost" not in logged(mock_logger, "warning"), (
+            "a 1009 must not be reported as a plain dropped connection")
+
+    def test_a_bridge_never_takes_the_halt_path(self, mock_logger):
+        # `_frame_seen` starts True for a client without WORKING_NEEDS_FRAME, so a
+        # sent 1009 is an ordinary retried drop there — exactly as on main.
+        client, delays, _ = self._drive(mock_logger, "bridge", _FrameTooBig())
+        assert delays and not client.halted
+
+    def test_a_1009_after_frames_have_arrived_is_retried_not_halted(self, mock_logger):
+        # A one-off oversized LATER frame: reconnecting fetches the dump fine, so
+        # halting would turn a blip into a permanent outage.
+        client, delays, _ = self._drive(mock_logger, "matter-server", _FrameTooBig(), frames_first=1)
+        assert delays and not client.halted
+
+    @pytest.mark.parametrize("peer", sorted(CLIENTS))
+    def test_a_1009_only_the_peer_sent_is_an_ordinary_retried_drop(self, mock_logger, peer):
+        # The PEER refused a frame WE sent; reconnecting does not resend it.
+        client, delays, _ = self._drive(mock_logger, peer, _FrameTooBig(None, 1009))
+        assert delays and not client.halted
+
+    @pytest.mark.parametrize("peer", sorted(CLIENTS))
+    @pytest.mark.parametrize("sent,rcvd", [(1006, 1006), (None, None), (1000, None), (None, 1011)])
+    def test_other_or_absent_close_codes_are_still_retried(self, mock_logger, peer, sent, rcvd):
+        client, delays, _ = self._drive(mock_logger, peer, _FrameTooBig(sent, rcvd))
+        assert delays and not client.halted
+
+
+class TestDefaultConnectFrameLimit:
+    """The default connect must allow a node dump well over the library's 1 MiB default."""
+
+    def test_connect_passes_an_explicit_max_size(self, monkeypatch):
+        import importlib.util
+        import pathlib
+        import sys
+
+        calls = {}
+        stub = types.ModuleType("websockets")
+        stub.connect = lambda uri, **kw: calls.update(uri=uri, **kw)
+        exc_mod = types.ModuleType("websockets.exceptions")
+        exc_mod.WebSocketException = type("WebSocketException", (Exception,), {})
+        monkeypatch.setitem(sys.modules, "websockets", stub)
+        monkeypatch.setitem(sys.modules, "websockets.exceptions", exc_mod)
+        path = pathlib.Path(WsJsonClient.__init__.__code__.co_filename)
+        spec = importlib.util.spec_from_file_location("ws_json_client_probe", path)
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+
+        probe._default_connect("ws://x/ws")  # pylint: disable=protected-access
+        assert calls["max_size"] >= 16 * 1024 * 1024, calls

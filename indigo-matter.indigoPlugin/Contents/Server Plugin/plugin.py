@@ -360,6 +360,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         #: How many watchdog ticks have passed with a subscription and no
         #: ``deviceUpdated``, and how many times we have re-issued it.
         self._no_update_ticks = 0
+        # Latch: the watchdog has already said the matter-server client is halted.
+        self._matter_halted_reported = False
         self._resubscribe_attempts = 0
         #: Set once the watchdog has said out loud that it is giving up, so the
         #: one line naming the consequence is said once and not every 15s.
@@ -1067,12 +1069,25 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             self._disconnect_ticks = ticks
             # debug each ~15s tick, but warn once it's been down ~1 min so a
             # never-connecting matter-server is visible in the log, not buried.
-            if ticks == 4:
-                self.logger.warning("matter-server still not connected after ~1 min")
+            if self.matter.halted:
+                # A halt is permanent (the client will not retry on its own), so the
+                # "still not connected" text below would read as transient. Said once
+                # per halt, whatever the tick count: the counter keeps running while
+                # disconnected, so the halt can land at any tick.
+                if not self._matter_halted_reported:
+                    self._matter_halted_reported = True
+                    self.logger.warning(
+                        "matter-server connection is HALTED (%s) and will not retry on its own; "
+                        "see the earlier error", self.matter.halted_reason or "no reason recorded")
             else:
-                self.logger.debug("matter-server not currently connected")
+                self._matter_halted_reported = False
+                if ticks == 4:
+                    self.logger.warning("matter-server still not connected after ~1 min")
+                else:
+                    self.logger.debug("matter-server not currently connected")
         else:
             self._disconnect_ticks = 0
+            self._matter_halted_reported = False
         # The export side keeps its OWN counter (E1 audit note): the two clients
         # talk to different processes and fail independently, so a shared streak
         # counter would let a healthy bridge silence a dead matter-server, or
