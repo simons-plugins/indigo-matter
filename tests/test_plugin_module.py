@@ -556,7 +556,7 @@ def test_prime_retired_on_time_state_writes_zero_and_unused_uivalue(plugin_cls):
     dev = SimpleNamespace(id=42)
     plugin_cls._prime_retired_on_time_state(stub, dev)
     stub.device_sync.apply_states.assert_called_once_with(
-        42, [{"key": "onTime", "value": 0, "uiValue": "<unused>"}])
+        42, [{"key": "onTime", "value": 0, "uiValue": "<unused>"}], clear_error=False)
 
 
 def test_prime_retired_on_time_state_never_raises(plugin_cls):
@@ -617,15 +617,16 @@ def test_prime_absent_node_energy_state_writes_zero_and_no_meter_uivalue(
     plugin_cls._prime_absent_node_energy_state(stub, dev)
     stub.device_sync.apply_states.assert_called_once_with(
         42, [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
-             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}])
+             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+        clear_error=False)
 
 
 def test_prime_absent_node_energy_state_reprimes_an_already_flagged_device(
         plugin_cls, mock_indigo_base):
     """A device already carrying the '<no meter>' placeholder is exactly the
     'no real reading yet' case the evidence check must still pass through —
-    re-priming it is harmless/idempotent (same value, same uiValue) and must
-    not itself be mistaken for a real reading."""
+    re-priming it is a no-op in device_sync (issue #402: unchanged, so not written)
+    and must not itself be mistaken for a real reading."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
     mock_indigo_base.devices = {
@@ -636,7 +637,8 @@ def test_prime_absent_node_energy_state_reprimes_an_already_flagged_device(
     plugin_cls._prime_absent_node_energy_state(stub, dev)
     stub.device_sync.apply_states.assert_called_once_with(
         42, [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
-             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}])
+             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+        clear_error=False)
 
 
 def test_prime_absent_node_energy_state_skips_a_device_with_a_real_reading(
@@ -687,7 +689,8 @@ def test_prime_absent_node_energy_state_primes_when_the_evidence_read_fails(
     plugin_cls._prime_absent_node_energy_state(stub, dev)
     stub.device_sync.apply_states.assert_called_once_with(
         42, [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
-             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}])
+             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+        clear_error=False)
 
 
 def test_prime_absent_node_energy_state_is_overwritten_by_a_real_reading(
@@ -705,7 +708,7 @@ def test_prime_absent_node_energy_state_is_overwritten_by_a_real_reading(
     states: dict = {}
 
     class _RecordingDeviceSync:
-        def apply_states(self, dev_id, kv):
+        def apply_states(self, dev_id, kv, **_kwargs):
             for item in kv:
                 states[item["key"]] = item["value"]
 

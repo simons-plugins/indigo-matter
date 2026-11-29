@@ -2254,7 +2254,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             self.device_sync.apply_states(
                 dev.id,
                 [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
-                 {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}])
+                 {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+                # a placeholder is not evidence the node is reachable (issue #402)
+                clear_error=False)
         except Exception as exc:  # pylint: disable=broad-except
             # cosmetic, must not break device start
             #
@@ -2289,7 +2291,10 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         """
         try:
             self.device_sync.apply_states(
-                dev.id, [{"key": "onTime", "value": 0, "uiValue": "<unused>"}])
+                dev.id, [{"key": "onTime", "value": 0, "uiValue": "<unused>"}],
+                # a placeholder is not evidence the device is reachable, and once
+                # it is in place this writes nothing (issue #402)
+                clear_error=False)
         except Exception as exc:  # pylint: disable=broad-except
             # cosmetic, must not break device start
             self.logger.debug("could not flag retired onTime state for %s: %s", dev.id, exc)

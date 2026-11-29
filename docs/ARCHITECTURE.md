@@ -15,7 +15,7 @@ here it is read when it is actually needed.
 Two async subsystems run on a **single asyncio event loop** on a dedicated
 background thread (`async_runtime.py`); Indigo's `runConcurrentThread` is a non-I/O
 watchdog. Indigo→loop bridges via `runtime.submit(coro).result(timeout)`;
-loop→Indigo writes go straight through `device_sync.apply_states` (thread-safe IPC).
+loop→Indigo writes go straight through `device_sync.apply_states` (thread-safe IPC). A write that would change nothing is skipped there (`_write_keeping_error`, `clear_error=False` path), because on Indigo 2026.1 any state write moves `lastSuccessfulComm` (#402).
 
 | Module | Role |
 |---|---|

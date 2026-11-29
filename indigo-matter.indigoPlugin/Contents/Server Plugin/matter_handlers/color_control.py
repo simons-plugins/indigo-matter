@@ -225,20 +225,23 @@ class ColorControlHandler(LevelControlHandler):
         slider doesn't snap back. Cosmetic only: a failure here must never
         block the command (the real state echo arrives from the device for
         everything that has a Matter attribute)."""
-        updater = getattr(indigo_dev, "updateStatesOnServer", None)
+        updater = getattr(indigo_dev, "updateStateOnServer", None)
         if updater is None:
             return
-        try:
-            updater([{"key": key, "value": value} for key, value in states.items()])
-        except Exception:  # pylint: disable=broad-except
-            # cosmetic echo only
-            #
-            # Absorbing: any updateStatesOnServer failure on a UI echo for
-            # channels no device report will ever correct. Safe because every
-            # conversion happens BEFORE the try and the Matter command has
-            # already been issued — a failure here yields an ABSENT echo (the
-            # pre-#60 slider snap-back), never a fabricated value.
-            pass
+        # One single-key call per channel, clearErrorState=False BY KEYWORD: the batch
+        # updateStatesOnServer always clears the device's error flag, and an echo of what
+        # the user asked for is no evidence the device is reachable (issue #390).
+        for key, value in states.items():
+            try:
+                updater(key, value=value, clearErrorState=False)
+            except Exception:  # pylint: disable=broad-except
+                # cosmetic echo only
+                #
+                # Absorbing: any failure of one channel's UI echo, isolated so it cannot
+                # stop the others. Safe because every conversion happens BEFORE the try
+                # and the Matter command has already been issued - a failure here yields
+                # an ABSENT echo (the pre-#60 slider snap-back), never a fabricated value.
+                pass
 
     def _set_color(self, indigo_dev: Any, values: dict):
         node_id, endpoint_id = node_endpoint(indigo_dev)

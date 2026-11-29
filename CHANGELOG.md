@@ -3,6 +3,14 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.3 — An unreachable device no longer looks freshly heard from
+
+- After a plugin restart, the devices of a Matter node that was still unreachable showed a
+  fresh "last successful communication" time, and a relay's "unreachable" flag was cleared
+  by a placeholder write (issue #402). The plugin no longer writes a state that already
+  holds the value, and its placeholder writes no longer clear a device's error flag.
+- A colour or white-level command no longer clears a device's error flag (issue #390).
+
 ## 2026.39.2 — Failed commands are no longer hidden
 
 - A command pressed while the plugin is still starting or shutting down used to vanish
