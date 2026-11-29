@@ -119,6 +119,26 @@ def test_send_command_noop_when_runtime_missing(plug):
     assert dev.error is None
 
 
+def test_send_command_not_started_warns_naming_device(plug):
+    """#383: a command pressed before the Matter connection is up must leave a trail."""
+    from protocol import MatterCommand
+    plug.runtime = None
+    plug.matter = None
+    dev = _dev()
+    assert plug._send_matter_command(MatterCommand(1, 1, 6, "On", {}), dev) is False
+    plug.logger.warning.assert_called_once()
+    text = plug.logger.warning.call_args[0][0] % plug.logger.warning.call_args[0][1:]
+    assert "Plug" in text and "not sent" in text and "not started" in text
+
+
+def test_send_command_not_started_when_only_matter_missing_warns(plug):
+    from protocol import MatterCommand
+    plug.runtime = FakeRuntime(FakeFuture(value=None))
+    plug.matter = None
+    assert plug._send_matter_command(MatterCommand(1, 1, 6, "On", {}), _dev()) is False
+    plug.logger.warning.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # Universal actions (Request Status / Energy Update / Energy Reset / Beep)
 # ---------------------------------------------------------------------------

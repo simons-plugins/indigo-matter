@@ -2600,6 +2600,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
 
     def _send_matter_command(self, action, dev) -> bool:
         if self.runtime is None or self.matter is None:
+            self.logger.warning('Command to "%s" was not sent: the Matter connection is not started', dev.name)
             return False
         # An action is either a cluster-command invoke or an attribute write.
         coro = self.matter.write(action) if isinstance(action, MatterWrite) else self.matter.send_command(action)
