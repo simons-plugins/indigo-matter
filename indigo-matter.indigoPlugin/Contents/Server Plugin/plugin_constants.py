@@ -4,6 +4,7 @@ the four mixin modules it composes. See issue #146.
 from __future__ import annotations
 
 import functools
+import ipaddress
 
 PLUGIN_NAME = "indigo-matter"
 COMMAND_TIMEOUT = 5.0
@@ -198,19 +199,89 @@ def server_location(prefs: dict) -> str:
     return "local"
 
 
+def _split_host(raw: str) -> tuple[str, str, str]:
+    """Split a pasted host into ``(before, host, after)``.
+
+    ``before`` is a leading ``scheme://``; ``after`` is a trailing ``:port`` and/or
+    ``/path``. :func:`sanitize_host` returns the middle piece and
+    :func:`removed_from_host` names the outer two, so they can never disagree
+    about what was cut (a host that also occurs inside the scheme, as in
+    ``http://tt:80``, is located by position, not by search).
+    """
+    text = str(raw or "").strip()
+    before = ""
+    rest = text
+    if "://" in rest:
+        cut = rest.index("://") + 3
+        before, rest = rest[:cut], rest[cut:]
+    after = ""
+    slash = rest.find("/")
+    if slash >= 0:
+        after, rest = rest[slash:], rest[:slash]
+    if rest.startswith("[") and "]" in rest:
+        end = rest.index("]") + 1  # whatever follows the literal is a :port
+        after, rest = rest[end:] + after, rest[:end]
+    elif rest.count(":") == 1 and rest.rsplit(":", 1)[1].isdigit():
+        # an embedded :PORT (host:1234); IPv6 literals (many colons) are preserved
+        head, port = rest.rsplit(":", 1)
+        after, rest = ":" + port + after, head
+    return before, rest, after
+
+
 def sanitize_host(raw: str) -> str:
     """Reduce a user-entered host to a bare hostname / IP.
 
     Users paste full URLs into the host field (e.g. ``http://jobs2.local:8176``);
     a scheme, an embedded port, and any path all corrupt ``ws://{host}:{port}{path}``.
     Strip them so the separate port field stays authoritative. IPv6 literals
-    (multiple colons) are left untouched.
+    (multiple colons) are left untouched, bracketed or not; a ``:port`` after a
+    bracketed literal (``[fd57::1]:8176``) is stripped.
     """
-    host = str(raw or "").strip()
-    if "://" in host:
-        host = host.split("://", 1)[1]
-    host = host.split("/", 1)[0]  # drop any /path
-    # strip an embedded :PORT (host:1234) but preserve IPv6 literals (many colons)
-    if host.count(":") == 1 and host.rsplit(":", 1)[1].isdigit():
-        host = host.rsplit(":", 1)[0]
+    return _split_host(raw)[1]
+
+
+def removed_from_host(raw: str) -> str:
+    """What :func:`sanitize_host` took out of ``raw``, for an error message.
+
+    Returns ``""`` when nothing was removed (surrounding whitespace is not
+    counted). The pieces are the text before and after the kept host, e.g.
+    ``'"http://" and ":8176"'``.
+    """
+    before, host, after = _split_host(raw)
+    if not host:
+        return ""
+    return " and ".join(f'"{piece}"' for piece in (before, after) if piece)
+
+
+def host_problem(host: str) -> str:
+    """Why an already-sanitised host can never connect, or ``""`` if it can.
+
+    Rejects (never rewrites): whitespace, ``@`` (credentials are not supported),
+    an unbracketed host with ``:`` that is not an IPv6 literal (``host:abc``,
+    ``host:``, ``a:1:``), and a bracketed host whose inside is not IPv6. An
+    IPv6 zone id (``fe80::1%en0``) is allowed.
+    """
+    if any(ch.isspace() for ch in host):
+        return "it contains a space"
+    if "@" in host:
+        return "it contains \"@\" (a username or password is not supported)"
+    if host.startswith("["):
+        if not host.endswith("]") or not _is_ipv6(host[1:-1]):
+            return "the text in [ ] is not a valid IPv6 address"
+    elif ":" in host and not _is_ipv6(host):
+        return "it contains \":\" but is not an IPv6 address (the port goes in the port field)"
+    return ""
+
+
+def _is_ipv6(text: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(text.split("%")[0]), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def bracket_ipv6(host: str) -> str:
+    """Wrap an IPv6 literal in ``[...]`` so it can sit in a URL before ``:port``."""
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
     return host

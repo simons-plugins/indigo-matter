@@ -24,6 +24,9 @@ from test_dimmer_color import COLOR_NODE, DIMMER_NODE
 from test_handlers import RELAY_NODE
 from indigo_fakes import FakeDev, FakeDeviceFactory, FakeDevices
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 ON_OFF_CLUSTER = 0x0006
 
 # Every Indigo device type whose Toggle used to be (or is) a bare Matter Toggle.

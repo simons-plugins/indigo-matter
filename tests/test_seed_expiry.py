@@ -7,6 +7,10 @@ from unittest.mock import MagicMock
 
 from test_device_sync import indigo_env, ds, plugin_cls  # noqa: F401
 from test_unread_settings import _stub, _open, _lock
+import pytest
+
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
 
 CONNECTED = SimpleNamespace(connected=True)
 LIMIT = 600.0

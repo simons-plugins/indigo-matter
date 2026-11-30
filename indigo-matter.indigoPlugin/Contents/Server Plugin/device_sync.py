@@ -502,6 +502,10 @@ class DeviceSync:
         # replay clears). NOT self._lock, which apply_states-adjacent code takes.
         self._error_edit_lock = threading.RLock()
         self._missing_error_state_told: set[int] = set()
+        # (device id, setting key) pairs whose settingsError CLEAR was refused by Indigo and
+        # already warned about this run (#392): the retry on every matching report is kept,
+        # the repeated warning is not. Guarded by _error_edit_lock.
+        self._clear_failure_warned: set[tuple[int, str]] = set()
         # Every node id matter-server has told us about this session, whether or
         # not it produced any Indigo device. `_index` cannot serve this purpose:
         # it is keyed by endpoints that HAVE an Indigo device (however the entry
@@ -1144,6 +1148,7 @@ class DeviceSync:
                         # The new node's readings are the ones to trust, not whatever
                         # this device read from the node it is leaving.
                         self._forget_settings_read(dev)
+                        self._forget_handler_knowledge(dev)
                         dev.replacePluginPropsOnServer(rebound_props(
                             dict(dev.pluginProps), new_node,
                             software_version=software_version if old.type_id == "matterNode" else None))
@@ -4292,7 +4297,8 @@ class DeviceSync:
 
     def apply_states(self, dev_id: int, kvlist: list, *, clear_error: bool = True,
                      count_as_read: bool = True, skip_read: bool = False,
-                     trigger_events: Optional[bool] = None) -> set:
+                     trigger_events: Optional[bool] = None,
+                     warn_once_key: Optional[tuple] = None) -> set:
         """The single asyncio→Indigo write seam (see module docstring).
 
         ``clear_error=False`` is for a write that is NOT evidence the device is
@@ -4305,7 +4311,9 @@ class DeviceSync:
         that must not mark a setting as read (and does not fire triggers).
         ``skip_read=True`` drops a setting state that has been read since the caller
         decided to write it, checked immediately before the write, so a replay of an
-        older value can never overwrite a newer one.
+        older value can never overwrite a newer one. ``warn_once_key`` (only with
+        ``clear_error=False``) makes a refused write warn the first time that key is
+        seen this run and log at debug afterwards (see :meth:`_write_keeping_error`).
         """
         try:
             dev = indigo.devices[dev_id]
@@ -4333,7 +4341,8 @@ class DeviceSync:
             dev.updateStatesOnServer(kvlist)
         else:
             failed = self._write_keeping_error(
-                dev, kvlist, trigger_events=count_as_read if trigger_events is None else trigger_events)
+                dev, kvlist, trigger_events=count_as_read if trigger_events is None else trigger_events,
+                warn_once_key=warn_once_key)
         if count_as_read:
             # A key whose write failed was NOT read onto the device.
             written = [kv for kv in kvlist if kv.get("key") not in failed]
@@ -4344,7 +4353,8 @@ class DeviceSync:
             dev.setErrorStateOnServer("")
         return failed
 
-    def _write_keeping_error(self, dev: Any, kvlist: list, trigger_events: bool = True) -> set:
+    def _write_keeping_error(self, dev: Any, kvlist: list, trigger_events: bool = True,
+                             warn_once_key: Optional[tuple] = None) -> set:
         """Write states one key at a time WITHOUT clearing the device's error state.
 
         The single-key ``updateStateOnServer(key, value, decimalPlaces=-1, triggerEvents=True,
@@ -4360,6 +4370,13 @@ class DeviceSync:
         caller still counts it as read. The comparison is against ``dev.states`` as it was
         before this call, so a key already written earlier in the SAME kvlist is never
         skipped (``[X=A, X=H]`` with H held must still write the second).
+
+        ``warn_once_key``: a refusal is a WARNING the first time this key is seen this run
+        and a DEBUG line after that (#392), for a caller that retries the same write on
+        every report. The key is still returned as failed every time. The key is
+        ``(device id, setting key)`` and the message names that setting; callers without
+        a key get the generic message. The caller forgets the key once a clear succeeds
+        (:meth:`clear_setting_failure`), so a later refusal warns again.
         """
         failed: set = set()
         written: set = set()
@@ -4382,8 +4399,16 @@ class DeviceSync:
             except Exception as exc:  # pylint: disable=broad-except
                 # one refused state write must not stop the others; named and counted
                 failed.add(kv["key"])
-                self.logger.warning("%s: could not write state %r: %s",
-                                    device_log_name(getattr(dev, "id", "?")), kv["key"], exc)
+                if warn_once_key is None:
+                    self.logger.warning("%s: could not write state %r: %s",
+                                        device_log_name(getattr(dev, "id", "?")), kv["key"], exc)
+                    continue
+                log = self.logger.debug if warn_once_key in self._clear_failure_warned else self.logger.warning
+                self._clear_failure_warned.add(warn_once_key)
+                log("%s: could not write state %r while clearing the failure text of setting %r: %s; "
+                    "the clear is retried on each matching report, and further refusals are logged "
+                    "at debug", device_log_name(getattr(dev, "id", "?")), kv["key"],
+                    warn_once_key[-1], exc)
         return failed
 
     @staticmethod
@@ -4483,10 +4508,14 @@ class DeviceSync:
 
         The remembered request is dropped only AFTER the text was cleared: if the write of
         the empty text fails, the memory must survive so the next reading of the requested
-        value tries again.
+        value tries again. If Indigo keeps refusing the clear, that is warned about once
+        per device and setting per run (#392); the retries stay, quietly.
         """
+        warn_key = (int(dev_id), setting.key)
         with self._error_edit_lock:
-            if self._edit_settings_error(dev_id, setting, None):
+            if self._edit_settings_error(dev_id, setting, None, warn_once_key=warn_key):
+                # a later, unrelated refusal is a new episode and warns again
+                self._clear_failure_warned.discard(warn_key)
                 with self._lock:
                     self._failed_requests.pop((int(dev_id), setting.key), None)
 
@@ -4517,12 +4546,14 @@ class DeviceSync:
             if requested is not None and kv.get("value") == requested:
                 self.clear_setting_failure(dev.id, setting)
 
-    def _edit_settings_error(self, dev_id: Any, setting: Any, sentence: Optional[str]) -> bool:
+    def _edit_settings_error(self, dev_id: Any, setting: Any, sentence: Optional[str],
+                             warn_once_key: Optional[tuple] = None) -> bool:
         """Edit one setting's sentence; True unless Indigo refused the write."""
         with self._error_edit_lock:
-            return self._edit_settings_error_locked(dev_id, setting, sentence)
+            return self._edit_settings_error_locked(dev_id, setting, sentence, warn_once_key)
 
-    def _edit_settings_error_locked(self, dev_id: Any, setting: Any, sentence: Optional[str]) -> bool:
+    def _edit_settings_error_locked(self, dev_id: Any, setting: Any, sentence: Optional[str],
+                                    warn_once_key: Optional[tuple] = None) -> bool:
         try:
             dev = indigo.devices[int(dev_id)]       # fresh, inside the lock: never a stale read
         except KeyError:
@@ -4549,7 +4580,8 @@ class DeviceSync:
         # user can be told. A refusal by Indigo is logged inside _write_keeping_error.
         failed = self.apply_states(int(dev_id), [{"key": self.ERROR_STATE, "value": text,
                                                   "uiValue": text or "none"}],
-                                   clear_error=False, count_as_read=False, trigger_events=True)
+                                   clear_error=False, count_as_read=False, trigger_events=True,
+                                   warn_once_key=warn_once_key)
         return not failed
 
     def _note_settings_primed(self, dev: Any, kvlist: list) -> None:
@@ -4606,15 +4638,28 @@ class DeviceSync:
             self.logger.debug("no display label for %s=%r", setting.key, value, exc_info=True)
         return str(value)
 
+    def _forget_handler_knowledge(self, dev: Any) -> None:
+        """Make the device's handler drop anything it remembers per device (a lock's
+        RequirePin status, #389): the new node may not report it. Never raises, so it
+        cannot break a node replace."""
+        try:
+            forget = getattr(self.registry.handler_for_device(dev), "forget", None)
+            if forget is not None:
+                forget(dev.id)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: a stale remembered value is a missing hint at worst, never a reason
+            # to leave the device on its old node.
+            self.logger.debug("could not clear handler knowledge for device %s: %s", getattr(dev, "id", "?"), exc)
+
     def _forget_settings_read(self, dev: Any) -> None:
         """Drop every "read this run" entry of *dev* (it is about to change node)."""
         keys = self._setting_keys(dev)
         with self._lock:
             self._settings_primed -= {(int(dev.id), key) for key in keys}
-            for key in keys:
-                self._failed_requests.pop((int(dev.id), key), None)
         # The text names a failure on the node the device is leaving; nothing would ever
-        # clear it on the new one.
+        # clear it on the new one. The remembered requests are NOT dropped here:
+        # clear_setting_failure drops each one only once its text is cleared, so a clear
+        # Indigo refused is retried by the next matching reading (#392).
         for setting in settings_for_type(getattr(dev, "deviceTypeId", "") or ""):
             self.clear_setting_failure(dev.id, setting)
 
@@ -4631,8 +4676,11 @@ class DeviceSync:
     def mark_setting_unread(self, dev_id: Any, key: str) -> None:
         """Make a setting not-primed again and flag its display as unknown.
 
-        For a write whose read-back got no answer: the state still holds the old
-        value, which must not read as confirmed.
+        For a setting whose state can no longer be vouched for: the state still holds an
+        older value, which must not read as confirmed. Callers: a write whose read-back
+        got no answer, an ``apply_setting`` call that crashed (what the device holds is
+        unknown), and a good write whose Indigo state write then failed (plugin.py's
+        setting-apply path).
         """
         try:
             dev = indigo.devices[int(dev_id)]

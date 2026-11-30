@@ -171,3 +171,20 @@ def mock_indigo_base(monkeypatch):
     for name in _PLUGIN_MODULES:
         monkeypatch.delitem(sys.modules, name, raising=False)
     return indigo
+
+
+@pytest.fixture
+def strict_device_states(monkeypatch):
+    """Make ``FakeDev`` refuse writes to states Devices.xml does not declare (issue #391).
+
+    Opt a whole module in with ``pytestmark = pytest.mark.usefixtures("strict_device_states")``.
+    A refusal is also recorded, because device_sync logs-and-continues over a refused
+    single-key write: teardown fails the test if any refusal happened and was not cleared
+    by the test (``FakeDev.strict_violations.clear()`` after provoking one on purpose).
+    """
+    from indigo_fakes import FakeDev
+    monkeypatch.setattr(FakeDev, "strict_states", True)
+    monkeypatch.setattr(FakeDev, "strict_violations", [])
+    yield
+    leftover = list(FakeDev.strict_violations)
+    assert not leftover, f"writes to undeclared states: {leftover}"

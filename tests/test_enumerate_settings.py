@@ -550,3 +550,98 @@ def test_model_version_is_unknown_without_a_package_json():
     say what produced it. Refusing to emit would be the wrong trade, so this
     is the one field allowed to say "unknown"."""
     assert es.model_version(Path("/nonexistent/standard/elements")) == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# classify_constraint — one row per branch (#206)
+# ---------------------------------------------------------------------------
+# Order matters in the source (struct before two-attrs, count before static), so the rows
+# include the inputs that would be misread if a branch were reordered. "other" is the
+# honest answer for a grammar nobody has seen: it must never be folded into "none".
+
+@pytest.mark.parametrize("constraint, strategy", [
+    (None, "none"),                                    # no constraint declared
+    ("", "none"),
+    (42, "none"),                                      # not a string at all
+    ("Limits.min to Limits.max", "limits-struct"),     # also matches the two-attrs shape
+    ("  Limits.min to Limits.max  ", "limits-struct"), # surrounding space is ignored
+    ("max NumberOfPresets - 1", "count"),              # also looks like "max <x>"
+    ("1 to 5", "static"),
+    ("max 100", "static"),
+    ("min 3", "static"),
+    ("MinLevel to MaxLevel", "two-attrs"),
+    ("desc", "none"),                                  # the spec says the device defines it
+    ("all", "none"),
+    ("between 1 and 5", "other"),                      # an unseen grammar
+])
+def test_classify_constraint_picks_the_strategy_for_each_grammar(constraint, strategy):
+    assert es.classify_constraint(constraint)[0] == strategy
+
+
+@pytest.mark.parametrize("constraint, fragment", [
+    ("Limits.min to Limits.max", "Limits"),
+    ("max NumberOfPresets - 1", "NumberOfPresets"),
+    ("MinLevel to MaxLevel", "MinLevel and MaxLevel"),
+    ("between 1 and 5", "between 1 and 5"),            # an unparsed one must name itself
+])
+def test_classify_constraint_note_names_what_it_found(constraint, fragment):
+    assert fragment in es.classify_constraint(constraint)[1]
+
+
+# ---------------------------------------------------------------------------
+# declared_settings / handled_clusters — parity with the real tree (#206)
+# ---------------------------------------------------------------------------
+# Both generator helpers TEXT-parse checked-in source, so they can silently match nothing
+# after a layout change and still look clean. These read the real tree (no @matter/model
+# needed, so CI runs them) and compare with what the plugin itself says; an empty result
+# is a failure, never a pass.
+
+PLUGIN_DIR = (Path(__file__).parent.parent / "indigo-matter.indigoPlugin" / "Contents" / "Server Plugin")
+
+
+def test_declared_settings_matches_the_settings_registry():
+    sys.path.insert(0, str(PLUGIN_DIR))
+    from matter_handlers import settings
+    expected = {(s.cluster, s.attribute) for s in settings.SETTINGS}
+    found = es.declared_settings()
+    assert expected, "the registry itself is empty: the parity below would prove nothing"
+    assert found, "declared_settings() matched nothing: its regexes no longer fit settings.py"
+    assert found == expected
+
+
+def test_handled_clusters_covers_every_registered_handler(mock_indigo_base):
+    sys.path.insert(0, str(PLUGIN_DIR))
+    from matter_handlers import registry
+    expected = {handler.cluster_id for handler in registry.default_handlers()}
+    found = es.handled_clusters()
+    assert expected, "no registered handlers: the parity below would prove nothing"
+    assert found, "handled_clusters() matched nothing: its regexes no longer fit the handler files"
+    assert expected <= set(found), f"clusters with a handler the generator cannot see: {expected - set(found)}"
+    assert all(name.endswith(".py") for name in found.values())
+
+
+def test_the_generator_helpers_yield_empty_for_a_missing_tree(monkeypatch, tmp_path):
+    # Not a parity test: documents that a missing directory yields EMPTY, which is why the two
+    # tests above assert non-empty rather than trusting "no difference".
+    monkeypatch.setattr(es, "HANDLER_DIR", tmp_path / "gone")
+    assert es.handled_clusters() == {} and es.declared_settings() == set()
+
+
+def test_handled_clusters_resolves_a_cluster_id_constant_defined_outside_the_handler_dir(
+        monkeypatch, tmp_path):
+    """ThreadNetworkDiagnostics' handler says ``cluster_id = CLUSTER_THREAD_DIAG``, imported
+    from a sibling module; the real-tree parity test found the generator missing it."""
+    handlers = tmp_path / "matter_handlers"
+    handlers.mkdir()
+    (handlers / "diag.py").write_text("class H:\n    cluster_id = CLUSTER_THREAD_DIAG\n", encoding="utf-8")
+    (tmp_path / "mesh.py").write_text("CLUSTER_THREAD_DIAG = 0x0035\n", encoding="utf-8")
+    monkeypatch.setattr(es, "HANDLER_DIR", handlers)
+    assert es.handled_clusters() == {0x35: "diag.py"}
+
+
+def test_handled_clusters_ignores_an_unresolvable_cluster_id_name(monkeypatch, tmp_path):
+    handlers = tmp_path / "matter_handlers"
+    handlers.mkdir()
+    (handlers / "diag.py").write_text("class H:\n    cluster_id = CLUSTER_NOWHERE\n", encoding="utf-8")
+    monkeypatch.setattr(es, "HANDLER_DIR", handlers)
+    assert es.handled_clusters() == {}

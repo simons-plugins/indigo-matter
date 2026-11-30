@@ -56,6 +56,7 @@ from http_handlers import HttpApi
 from launch_agent import (RESPAWN_LOOP_PHRASE, RESPAWN_UNDECIDED, STARTUP_GRACE_SECONDS, VERDICT_CONFLICT_FREE,
                           VERDICT_DEAD, VERDICT_RESPAWNING)
 from matter_client import MatterClient
+from matter_handlers.door_lock import PIN_FAILURE_NOTE
 from matter_handlers.registry import HandlerRegistry
 from node_replace_menu_mixin import NodeReplaceMenuMixin
 from matter_handlers.settings import implements, settings_for_type
@@ -70,7 +71,7 @@ from ws_json_client import MIN_HEALTHY_UPTIME
 from plugin_constants import (
     COMMAND_TIMEOUT, MAX_RESUBSCRIBE_ATTEMPTS, NODE_TOMBSTONES_PREF, ON_TIME_RETIRED_PREF,
     PLUGIN_NAME, PORT_CONFLICT_CHECK_INTERVAL, REMOVED_STATE_LOG_PREF, RESUBSCRIBE_TICKS, RETIRED_NODES_PREF,
-    SURVEY_LOG_PREF, sanitize_host, server_location,
+    SURVEY_LOG_PREF, host_problem, removed_from_host, sanitize_host, server_location,
 )
 import settings_report
 
@@ -184,6 +185,20 @@ def _submit_setting_write(plugin, node_id, endpoint_id, dev_id, plan) -> None:
                                 _device_log_name(dev_id), plan.setting.label, exc)
 
     add(log_escape)
+
+
+def _shown_setting_value(dev_id, key):
+    """What Indigo's state ``key`` holds now, or a sentinel that equals nothing.
+
+    Lets ``_apply_setting`` tell "the state write never happened" from "it happened
+    and a later step failed". Any failure to look reads as "not shown": the
+    conservative answer is to mark the setting unread.
+    """
+    try:
+        return indigo.devices[dev_id].states[key]
+    except Exception:  # pylint: disable=broad-except
+        # Absorbing: an unreadable state is treated as not written (marks unread).
+        return object()
 
 
 def _record_setting_outcome(plugin, dev_id, plan, cause) -> None:
@@ -1256,17 +1271,41 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
     # Config
     # ------------------------------------------------------------------
     def validatePrefsConfigUi(self, valuesDict):  # noqa: N802
-        """Sanitise the remote host and require it when connecting off-Mac."""
+        """Check the remote matter-server host, port and path (remote mode only).
+
+        Nothing is dropped silently (#77): if cleaning the host removed a pasted
+        scheme, port or path, the cleaned host goes back into the field and the
+        save is refused with a message naming what was removed, so the user
+        checks the port field themselves. Local mode ignores all three fields,
+        so it is never validated.
+        """
         location = str(valuesDict.get("serverLocation", "local")).strip().lower()
-        if location == "remote":
-            host = sanitize_host(valuesDict.get("matterServerHost", ""))
-            valuesDict["matterServerHost"] = host  # strip pasted scheme/port/path
-            if not host:
-                errors = indigo.Dict()
-                errors["matterServerHost"] = (
-                    "Enter the hostname or IP of the computer running matter-server."
-                )
-                return (False, valuesDict, errors)
+        if location != "remote":
+            return (True, valuesDict)
+        errors = indigo.Dict()
+        raw_host = str(valuesDict.get("matterServerHost", "") or "")
+        host = sanitize_host(raw_host)
+        valuesDict["matterServerHost"] = host
+        removed = removed_from_host(raw_host)
+        problem = host_problem(host) if host else ""
+        if not host:
+            errors["matterServerHost"] = "Enter the hostname or IP of the computer running matter-server."
+        elif problem:
+            errors["matterServerHost"] = (
+                f'The host "{host}" cannot work: {problem}. Enter only the hostname or IP.')
+        elif removed:
+            errors["matterServerHost"] = (
+                f"The host field takes only a hostname or IP. Removed {removed}; check the port "
+                "and path fields below, then save again.")
+        port = str(valuesDict.get("matterServerPort", "") or "").strip()
+        # Blank means the 5580 default (pref_str), so only a non-blank port is checked.
+        if port and not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+            errors["matterServerPort"] = "The port must be a whole number from 1 to 65535."
+        path = str(valuesDict.get("matterServerPath", "") or "").strip()
+        if path and not path.startswith("/"):
+            valuesDict["matterServerPath"] = "/" + path
+        if len(errors):
+            return (False, valuesDict, errors)
         return (True, valuesDict)
 
     def getPrefsConfigUiValues(self):  # noqa: N802
@@ -2150,10 +2189,30 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 self.device_sync.apply_states(dev_id, [{"key": plan.setting.key,
                                                         "value": plan.value}])
             except Exception as exc:  # pylint: disable=broad-except
-                # the write succeeded on the DEVICE; only Indigo's state could not follow
-                self.logger.error(
-                    '%s: "%s" took the value on the device, but Indigo\'s state could not be '
-                    "updated (%s) - it will correct itself at the next report", who, label, exc)
+                # The write succeeded on the DEVICE. apply_states can raise after the state
+                # was written and primed (e.g. clearing the error flag at its end), so ask
+                # what Indigo's state holds now rather than assuming (#392).
+                if _shown_setting_value(dev_id, plan.setting.key) == plan.value:
+                    self.logger.error(
+                        '%s: "%s" took the value on the device and Indigo\'s state shows it, but a '
+                        "later step of the state update failed (%s); the setting was not marked as "
+                        "not read", who, label, exc)
+                else:
+                    # Subscriptions report on change, so a value that already matches may
+                    # never be reported again: the state is NOT promised to correct itself.
+                    # Mark the setting unread so it is shown as not read (the dialog will not
+                    # offer the old value as current) until the device next reports it
+                    # (ADR-0020).
+                    self.logger.error(
+                        '%s: "%s" took the value on the device, but Indigo\'s state could not be '
+                        "updated (%s); the setting is shown as not read (the dialog will not offer the "
+                        "old value as current) until the device next reports it, for example after a "
+                        "reconnect or a plugin restart", who, label, exc)
+                    try:
+                        self.device_sync.mark_setting_unread(dev_id, plan.setting.key)
+                    except Exception as inner:  # pylint: disable=broad-except
+                        # bookkeeping after a failed state write must not itself escape
+                        self.logger.warning("%s: could not mark %s unread (%s)", who, label, inner)
             # the device holds the value, so an older failure sentence is out of date
             _record_setting_outcome(self, dev_id, plan, None)
             return
@@ -2791,6 +2850,26 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                                 "whether the device accepted it", self._action_label(action), dev.name, shown)
         return outcome
 
+    def _pin_hint(self, dev) -> str:
+        """A leading space plus the PIN note when *dev* is a lock known to require a PIN, else "".
+
+        Added to EVERY non-timeout failure for such a lock, whatever the actual error, so the
+        note is worded as a standing fact, not the cause. Never raises: it only decorates a
+        failure line, which must be logged whatever happens here (issue #389)."""
+        try:
+            if getattr(dev, "deviceTypeId", None) != "matterLock":
+                return ""
+            handler = self.registry.handler_for_device(dev)
+            if handler is not None and handler.requires_pin(dev):
+                return " " + PIN_FAILURE_NOTE
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: a lookup failure must not replace the real error line; the
+            # worst outcome is the failure line without the extra explanation. The debug
+            # call cannot raise: logging swallows handler errors and %s of an exception
+            # is str(exc).
+            self.logger.debug("PIN note lookup for %s failed: %s", getattr(dev, "name", "?"), exc)
+        return ""
+
     def _send_matter_command(self, action, dev) -> bool:
         if self.runtime is None or self.matter is None:
             self.logger.warning('Command to "%s" was not sent: the Matter connection is not started', dev.name)
@@ -2811,7 +2890,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # are reported at ERROR with the device named and both leave a visible
             # errorState; a downed server also marks devices unreachable independently
             # via _on_disconnected, so the shared "cmd failed" state is short-lived.
-            self.logger.error("Matter command to %s (%s) failed: %s", dev.name, label, exc)
+            hint = self._pin_hint(dev)
+            self.logger.error("Matter command to %s (%s) failed: %s%s", dev.name, label, exc, hint)
             dev.setErrorStateOnServer("cmd failed")
             return False
         # The send worked. What the device answered is judged OUTSIDE the try above, so a

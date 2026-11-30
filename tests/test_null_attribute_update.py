@@ -19,6 +19,9 @@ from indigo_fakes import FakeDeviceFactory, FakeDevices, FakeFolderFactory
 from matter_handlers.base import ClusterHandler
 from test_device_sync import _with_node_evidence
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 
 @pytest.fixture
 def indigo_env(mock_indigo_base):

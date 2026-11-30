@@ -30,6 +30,9 @@ from test_device_sync import (  # noqa: F401  (fixtures and node fixtures)
 from test_review_pass3 import _Matter, _run_apply, _seed_dialog  # noqa: F401
 from test_unread_settings import _stub, _start, _open, _rows
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 NULL_ROW = ("255", "Previous state (device default; cannot be chosen from Indigo)")
 UNREAD_ROW = (device_settings.UNREAD_OPTION_ID, device_settings.UNREAD_OPTION_LABEL)
 SUS = {t: next(s for s in settings_for_type(t) if s.key == "startUpOnOff")
