@@ -23,7 +23,7 @@ import protocol
 from bridge_client import BridgeClient
 from matter_client import MatterClient
 from protocol import Protocol
-from ws_json_client import HandshakeFailed, WsJsonClient
+from ws_json_client import MAX_BACKOFF, MIN_HEALTHY_UPTIME, HandshakeFailed, WsJsonClient
 
 from fakes import NO_HANDSHAKE, FakeWebSocket, returns
 
@@ -1043,40 +1043,70 @@ class _FrameTooBig(ConnectionError):
         self.rcvd = types.SimpleNamespace(code=rcvd_code) if rcvd_code is not None else None
 
 
+class _Clock:
+    """A hand-wound monotonic clock: injected as ``now`` so no real time passes."""
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class _Fatal(BaseException):
+    """Raised by a seam that must never be reached. BaseException on purpose: the run
+    loop's own catch-all swallows ``Exception``, which would hide the very thing a
+    "did not happen" test is asserting."""
+
+
 class _EndsWith(FakeWebSocket):
     """A socket that, once the handshake is done, raises ``error`` while listening.
 
     ``frames_first`` frames are delivered before the raise — 0 is "dropped before
-    the node dump arrived", 1 is "dropped after the dump".
+    the node dump arrived", 1 is "dropped after the dump". ``lifetime`` seconds of
+    ``clock`` pass between the handshake and the raise: how long the connection
+    stayed up.
     """
 
-    def __init__(self, error, frames_first: int = 0, **kw):
+    def __init__(self, error, frames_first: int = 0, clock=None, lifetime: float = 0.0, **kw):
         super().__init__(**kw)
         self._error = error
         self._frames_first = frames_first
+        self._clock = clock
+        self._lifetime = lifetime
 
     async def __anext__(self):
         if self._frames_first > 0:
             self._frames_first -= 1
             return json.dumps({"event": "node_updated", "data": {}})
+        if self._clock is not None:
+            self._clock.t += self._lifetime
         raise self._error
 
 
-class TestFirstFrameBeforeBackoffResets:
-    """Issue #396: a socket that handshakes and then drops is NOT a good connection.
+class TestUptimeBeforeBackoffResets:
+    """Issue #403: a connection is healthy only once it has STAYED up.
 
-    `_run_loop` used to reset the backoff the moment the handshake finished, so a
-    peer that accepted every connection and then killed it before sending the node
-    dump looked like a healthy one forever: backoff pinned at 1s, the
-    repeated-failure report (needs a second failure) never fired.
+    Since #396 one frame after the handshake reset the backoff, so a server that
+    sends its node list and then dies reconnected every second forever with the
+    repeated-failure report never firing. Uptime, not frames, now decides.
     """
 
-    async def _drive(self, mock_logger, sockets, stop_after, **kw):
-        """Serve ``sockets`` in order (the last repeats), stop after N backoff waits."""
+    MIN = MIN_HEALTHY_UPTIME
+
+    def _sock(self, clock, lifetime, frames_first=1, error=None):
+        return _EndsWith(error or ConnectionError("dropped"), frames_first=frames_first,
+                         clock=clock, lifetime=lifetime)
+
+    async def _drive(self, mock_logger, clock, sockets, stop_after, factory=None, **kw):
+        """Serve ``sockets`` in order (the last repeats; or call it for a fresh one each
+        time), stop after N backoff waits."""
         delays, connects = [], []
 
         def connect(_uri):
             connects.append(1)
+            if callable(sockets):
+                return returns(sockets())
             return returns(sockets[min(len(connects), len(sockets)) - 1])
 
         async def fake_sleep(delay):
@@ -1085,91 +1115,188 @@ class TestFirstFrameBeforeBackoffResets:
                 await client.close()
             await asyncio.sleep(0)
 
-        client = MatterClient(Protocol(), mock_logger, {}, connect=connect, sleep=fake_sleep, **kw)
+        make = factory or (lambda **k: MatterClient(Protocol(), mock_logger, {}, **k))
+        client = make(connect=connect, sleep=fake_sleep, now=clock, **kw)
         await asyncio.wait_for(client.run(), timeout=5)
         return client, delays, connects
 
-    def test_repeated_drops_before_the_first_frame_grow_the_backoff_and_report(self, mock_logger):
-        # "When could this look like a healthy reconnect and be wrong?" — always.
-        reports = []
+    def test_one_frame_then_a_drop_keeps_growing_the_backoff_and_reports(self, mock_logger):
+        # The #403 scenario: node list arrives, server dies at once, every cycle.
+        clock, reports = _Clock(), []
 
         async def scenario():
-            fresh = [_EndsWith(ConnectionError("dropped")) for _ in range(6)]
-            _, delays, _ = await self._drive(mock_logger, fresh, stop_after=4,
-                                             on_repeated_failure=reports.append)
-            return delays
-        delays = run(scenario())
-        assert delays == [1, 2, 4, 8], f"backoff must grow across pre-frame drops: {delays}"
-        assert reports == [2], f"the repeated-failure report must fire once, on the 2nd failure: {reports}"
+            socks = lambda: self._sock(clock, 0.5)
+            return await self._drive(mock_logger, clock, socks, 4, on_repeated_failure=reports.append)
+        _, delays, _ = run(scenario())
+        assert delays == [1, 2, 4, 8], f"a quick drop after a frame must not reset: {delays}"
+        assert reports == [2], f"the repeated-failure report must fire once: {reports}"
 
-    def test_a_drop_after_a_frame_still_resets_the_backoff(self, mock_logger):
-        # No-regression pin: a connection that delivered the node dump WAS good.
-        reports = []
+    def test_many_frames_alone_do_not_reset_the_backoff(self, mock_logger):
+        clock = _Clock()
 
         async def scenario():
-            fresh = [_EndsWith(ConnectionError("dropped"), frames_first=1) for _ in range(6)]
-            _, delays, _ = await self._drive(mock_logger, fresh, stop_after=4,
-                                             on_repeated_failure=reports.append)
-            return delays
-        delays = run(scenario())
-        assert delays == [1, 1, 1, 1], delays
-        assert not reports, "post-dump drops never counted as a failure streak"
+            return await self._drive(mock_logger, clock, lambda: self._sock(clock, 1.0, frames_first=50), 4)
+        _, delays, _ = run(scenario())
+        assert delays == [1, 2, 4, 8], delays
 
-    def test_a_frame_rewinds_a_backoff_that_pre_frame_drops_had_grown(self, mock_logger):
-        async def scenario():
-            socks = [_EndsWith(ConnectionError("dropped")),
-                     _EndsWith(ConnectionError("dropped")),
-                     _EndsWith(ConnectionError("dropped"), frames_first=1),
-                     _EndsWith(ConnectionError("dropped")),
-                     _EndsWith(ConnectionError("dropped"))]
-            _, delays, _ = await self._drive(mock_logger, socks, stop_after=5)
-            return delays
-        delays = run(scenario())
-        # Full list: without the per-connection clear of `_frame_seen`, #396 returns
-        # after the first good session and this reads [1, 2, 1, 1, 1].
-        assert delays == [1, 2, 1, 2, 4], f"a good connection rewinds the grown backoff: {delays}"
-
-    def test_a_second_failure_streak_reports_again(self, mock_logger):
-        # Without re-arming `_diag_fired` on a good connection, the second outage
-        # would never be reported at all.
-        reports = []
+    def test_a_connection_that_lasted_the_minimum_resets_as_before(self, mock_logger):
+        clock, reports = _Clock(), []
 
         async def scenario():
-            socks = [_EndsWith(ConnectionError("dropped")),
-                     _EndsWith(ConnectionError("dropped")),
-                     _EndsWith(ConnectionError("dropped"), frames_first=1),
-                     _EndsWith(ConnectionError("dropped")),
-                     _EndsWith(ConnectionError("dropped"))]
-            _, delays, _ = await self._drive(mock_logger, socks, stop_after=5,
-                                             on_repeated_failure=reports.append)
-            return delays
-        delays = run(scenario())
+            return await self._drive(mock_logger, clock, lambda: self._sock(clock, self.MIN), 4,
+                                     on_repeated_failure=reports.append)
+        _, delays, _ = run(scenario())
+        assert delays == [1, 1, 1, 1], f"exactly the minimum counts as healthy: {delays}"
+        assert not reports
+
+    def test_just_under_the_minimum_is_not_healthy(self, mock_logger):
+        clock = _Clock()
+
+        async def scenario():
+            return await self._drive(mock_logger, clock, lambda: self._sock(clock, self.MIN - 0.001), 3)
+        _, delays, _ = run(scenario())
+        assert delays == [1, 2, 4], delays
+
+    def test_a_long_connection_that_never_spoke_is_still_not_working(self, mock_logger):
+        # WORKING_NEEDS_FRAME peers must ALSO have delivered a frame.
+        clock = _Clock()
+
+        async def scenario():
+            return await self._drive(mock_logger, clock,
+                                     lambda: self._sock(clock, self.MIN * 10, frames_first=0), 3)
+        _, delays, _ = run(scenario())
+        assert delays == [1, 2, 4], delays
+
+    def test_a_healthy_drop_is_one_connection_lost_and_one_disconnect(self, mock_logger):
+        # "Exactly as today": one warning, one on_disconnect, backoff back to base.
+        clock, downs = _Clock(), []
+
+        async def scenario():
+            return await self._drive(mock_logger, clock, lambda: self._sock(clock, self.MIN), 1,
+                                     on_disconnect=lambda: downs.append(1))
+        _, delays, connects = run(scenario())
+        assert delays == [1] and len(connects) == 1 and downs == [1]
+        assert logged(mock_logger, "warning").count("connection lost") == 1
+
+    def test_a_healthy_connection_rewinds_a_grown_backoff_and_rearms_the_report(self, mock_logger):
+        clock, reports = _Clock(), []
+
+        async def scenario():
+            socks = [self._sock(clock, 0.5), self._sock(clock, 0.5), self._sock(clock, self.MIN),
+                     self._sock(clock, 0.5), self._sock(clock, 0.5)]
+            return await self._drive(mock_logger, clock, socks, 5, on_repeated_failure=reports.append)
+        _, delays, _ = run(scenario())
         assert delays == [1, 2, 1, 2, 4], delays
         assert reports == [2, 2], f"both streaks must be reported: {reports}"
 
+    def test_a_clean_close_too_soon_counts_as_a_failure(self, mock_logger):
+        # No exception reaches the handlers for a polite close; it must still count.
+        clock, reports = _Clock(), []
+
+        async def scenario():
+            return await self._drive(mock_logger, clock,
+                                     lambda: self._sock(clock, 0.5, error=StopAsyncIteration()), 3,
+                                     on_repeated_failure=reports.append)
+        _, delays, _ = run(scenario())
+        assert delays == [1, 2, 4], delays
+        assert reports == [2], reports
+
+    def test_a_clean_close_after_the_minimum_is_not_a_failure(self, mock_logger):
+        clock = _Clock()
+
+        def fatal_report(_n):
+            raise _Fatal("repeated-failure report fired for a healthy connection")
+
+        async def scenario():
+            return await self._drive(mock_logger, clock,
+                                     lambda: self._sock(clock, self.MIN, error=StopAsyncIteration()), 3,
+                                     on_repeated_failure=fatal_report)
+        _, delays, _ = run(scenario())
+        assert delays == [1, 1, 1], delays
+
+    def test_closing_the_client_is_not_reported_as_a_failed_connection(self, mock_logger):
+        # A deliberate close ends the listen loop cleanly and quickly. With one
+        # failure already behind it (attempt == 1, report not yet fired) that must
+        # not be mistaken for a second one on the way out.
+        clock = _Clock()
+
+        def fatal_report(_n):
+            raise _Fatal("reported a deliberate close")
+
+        async def scenario():
+            fake, connects = FakeWebSocket(), []
+
+            def connect(_uri):
+                connects.append(1)
+                if len(connects) == 1:
+                    async def refused():
+                        raise ConnectionError("refused")
+                    return refused()
+                return returns(fake)
+
+            async def quick_sleep(_delay):
+                await asyncio.sleep(0)
+
+            client = MatterClient(Protocol(), mock_logger, {}, connect=connect, sleep=quick_sleep,
+                                  on_repeated_failure=fatal_report, now=clock)
+            task = asyncio.create_task(client.run())
+            await client.wait_connected(timeout=2)
+            await client.close()
+            await asyncio.wait_for(task, timeout=2)
+        run(scenario())
+
+    def test_the_bridge_shares_the_rule(self, mock_logger):
+        # A bridge that attaches and then dies at once cycled at the base delay
+        # before #403 too (the issue says so); it now backs off and reports.
+        clock, reports = _Clock(), []
+        hello = TestBridgeHandshakeIsProofOfAWorkingConnection.HELLO
+        status = TestBridgeHandshakeIsProofOfAWorkingConnection.STATUS
+
+        def sock(lifetime):
+            return _EndsWith(ConnectionError("dropped"), clock=clock, lifetime=lifetime, handshake=hello,
+                             responder=lambda f: [{"message_id": f["message_id"], "result": status}])
+
+        async def scenario(lifetime):
+            return await self._drive(
+                mock_logger, clock, lambda: sock(lifetime), 3,
+                factory=lambda **k: BridgeClient(mock_logger, {}, **k),
+                on_repeated_failure=reports.append)
+        _, delays, _ = run(scenario(0.5))
+        assert delays == [1, 2, 4] and reports == [2], (delays, reports)
+        reports.clear()
+        _, delays, _ = run(scenario(self.MIN))
+        assert delays == [1, 1, 1] and not reports, (delays, reports)
+
+    def test_the_minimum_is_not_below_the_longest_wait(self):
+        # The justification for the value: a peer must outlast the worst backoff.
+        assert MIN_HEALTHY_UPTIME >= MAX_BACKOFF
+
 
 class TestBridgeHandshakeIsProofOfAWorkingConnection:
-    """`WORKING_NEEDS_FRAME` is False for the bridge: its reset rule is main's.
+    """`WORKING_NEEDS_FRAME` is False for the bridge: silence is not a failure.
 
     A bridge that handshook (and attached, or was held open in recovery) may say
-    nothing for hours; its eventual drop is not a failed connection and must not
-    grow the backoff or fire the repeated-failure report.
+    nothing for hours; its eventual drop after a healthy stretch is not a failed
+    connection and must not grow the backoff or fire the repeated-failure report.
+    A drop soon after connecting IS one (issue #403): see TestUptimeBeforeBackoffResets.
     """
 
     HELLO = {"protocolVersion": bridge_protocol.PROTOCOL_VERSION, "bridgeVersion": "1",
              "matterJsVersion": "1"}
     STATUS = {"commissioned": False, "fabrics": [], "endpointCount": 0, "endpoints": [], "drift": []}
 
-    def _socket(self, error_code=None):
+    def _socket(self, clock, error_code=None):
         def responder(frame):
             if error_code is not None:
                 return [{"message_id": frame["message_id"], "error_code": error_code,
                          "details": "held"}]
             return [{"message_id": frame["message_id"], "result": self.STATUS}]
-        return _EndsWith(ConnectionError("dropped"), handshake=self.HELLO, responder=responder)
+        return _EndsWith(ConnectionError("dropped"), handshake=self.HELLO, responder=responder,
+                         clock=clock, lifetime=MIN_HEALTHY_UPTIME)
 
     def _drive(self, mock_logger, error_code=None, stop_after=3):
         delays = []
+        clock = _Clock()
 
         def fatal_report(_n):
             raise AssertionError("repeated-failure report fired for a working connection")
@@ -1182,15 +1309,15 @@ class TestBridgeHandshakeIsProofOfAWorkingConnection:
                 await asyncio.sleep(0)
 
             client = BridgeClient(mock_logger, {},
-                                  connect=lambda uri: returns(self._socket(error_code)),
-                                  sleep=fake_sleep, on_repeated_failure=fatal_report)
+                                  connect=lambda uri: returns(self._socket(clock, error_code)),
+                                  sleep=fake_sleep, on_repeated_failure=fatal_report, now=clock)
             await asyncio.wait_for(client.run(), timeout=5)
             return client
         client = run(scenario())
         assert "on_repeated_failure hook raised" not in logged(mock_logger, "exception")
         return client, delays
 
-    def test_a_silent_attached_bridge_that_drops_repeatedly_stays_at_the_base_backoff(
+    def test_a_silent_attached_bridge_that_drops_after_a_healthy_stretch_stays_at_the_base_backoff(
             self, mock_logger):
         _, delays = self._drive(mock_logger)
         assert delays == [1, 1, 1], delays
@@ -1288,6 +1415,149 @@ class TestOversizedFrameHalts:
     def test_other_or_absent_close_codes_are_still_retried(self, mock_logger, peer, sent, rcvd):
         client, delays, _ = self._drive(mock_logger, peer, _FrameTooBig(sent, rcvd))
         assert delays and not client.halted
+
+
+class _RecvRaises(FakeWebSocket):
+    """A socket whose Nth ``recv`` raises ``error`` — N=1 is the peer's opening frame,
+    N=2 (bridge) is the answer to its attach request. That is the HANDSHAKE path."""
+
+    def __init__(self, error, raise_on: int, **kw):
+        super().__init__(**kw)
+        self._error = error
+        self._raise_on = raise_on
+        self._recvs = 0
+
+    async def recv(self):
+        self._recvs += 1
+        if self._recvs == self._raise_on:
+            raise self._error
+        return await super().recv()
+
+
+class TestOversizedHandshakeFrameHalts:
+    """Issue #403: a frame over the limit DURING the handshake is as permanent as one in
+    the listen loop — the peer will send the same frame on every reconnect."""
+
+    HELLO = TestBridgeHandshakeIsProofOfAWorkingConnection.HELLO
+    STATUS = TestBridgeHandshakeIsProofOfAWorkingConnection.STATUS
+
+    #: (peer, which recv blows up): matter's opening frame; the bridge's attach answer.
+    CASES = [("matter-server", 1), ("bridge", 2)]
+
+    def _make(self, mock_logger, peer, error, raise_on, connects, **kw):
+        def connect(_uri):
+            connects.append(1)
+            if len(connects) > 1:
+                raise _Fatal("reconnected after a halt")
+            if peer == "bridge":
+                sock = _RecvRaises(error, raise_on, handshake=self.HELLO, responder=lambda f: [
+                    {"message_id": f["message_id"], "result": self.STATUS}])
+            else:
+                sock = _RecvRaises(error, raise_on)
+            return returns(sock)
+
+        async def fatal_sleep(_delay):
+            raise _Fatal("slept for a retry after a halt")
+
+        if peer == "bridge":
+            return BridgeClient(mock_logger, {}, connect=connect, sleep=fatal_sleep, **kw)
+        return MatterClient(Protocol(), mock_logger, {}, connect=connect, sleep=fatal_sleep, **kw)
+
+    @pytest.mark.parametrize("peer,raise_on", CASES)
+    def test_an_oversized_handshake_frame_halts_and_is_not_retried(self, mock_logger, peer, raise_on):
+        connects = []
+        client = self._make(mock_logger, peer, _FrameTooBig(), raise_on, connects)
+        run(asyncio.wait_for(client.run(), timeout=5))   # a retry would raise _Fatal
+        assert client.halted and client.halted_reason == "frame_too_big"
+        assert len(connects) == 1
+        said = logged(mock_logger, "error")
+        assert "handshake frame" in said and "64 MiB" in said and "not reconnecting" in said, said
+        assert "ws://" in said and "will fail the same way too" in said, said
+        assert "connection lost" not in logged(mock_logger, "warning")
+
+    @pytest.mark.parametrize("peer,raise_on", CASES)
+    def test_a_1009_the_peer_sent_during_the_handshake_is_still_retried(self, mock_logger, peer, raise_on):
+        # Same discrimination as the listen loop: only a close WE sent is permanent.
+        connects, delays = [], []
+        client = self._make(mock_logger, peer, _FrameTooBig(None, 1009), raise_on, connects)
+
+        async def sleep(delay):
+            delays.append(delay)
+            await client.close()
+        client._sleep = sleep
+        run(asyncio.wait_for(client.run(), timeout=5))
+        assert delays and not client.halted
+
+    def test_both_paths_share_one_check(self):
+        # The listen loop and the handshake must not carry separate copies.
+        assert hasattr(WsJsonClient, "_frame_too_big_halt")
+
+
+class TestResumeAfterHalt:
+    """Issue #403: ``resume()`` alone only clears the latch; ``resume_and_run`` is the way back."""
+
+    def _halting_then_good(self, mock_logger, connects):
+        def connect(_uri):
+            connects.append(1)
+            if len(connects) == 1:
+                return returns(_RecvRaises(_FrameTooBig(), 1))
+            return returns(FakeWebSocket())
+        return MatterClient(Protocol(), mock_logger, {}, connect=connect)
+
+    def test_resume_and_run_reconnects_a_halted_client(self, mock_logger):
+        async def scenario():
+            connects = []
+            client = self._halting_then_good(mock_logger, connects)
+            await asyncio.wait_for(client.run(), timeout=5)
+            assert client.halted and len(connects) == 1
+            task = asyncio.create_task(client.resume_and_run())
+            await client.wait_connected(timeout=2)
+            assert client.connected and not client.halted and client.halted_reason is None
+            assert len(connects) == 2
+            await client.close()
+            assert await asyncio.wait_for(task, timeout=2) is True
+        run(scenario())
+
+    def test_resume_and_run_on_a_client_that_is_not_halted_does_nothing(self, mock_logger):
+        async def scenario():
+            connects = []
+
+            def connect(_uri):
+                connects.append(1)
+                if len(connects) > 1:
+                    raise _Fatal("a second connection was made")
+                return returns(FakeWebSocket())
+            client = MatterClient(Protocol(), mock_logger, {}, connect=connect)
+            task = asyncio.create_task(client.run())
+            await client.wait_connected(timeout=2)
+            assert await asyncio.wait_for(client.resume_and_run(), timeout=1) is False
+            assert client.connected and len(connects) == 1
+            await client.close()
+            await asyncio.wait_for(task, timeout=2)
+        run(scenario())
+
+    def test_a_closed_client_is_not_revived(self, mock_logger):
+        async def scenario():
+            connects = []
+            client = self._halting_then_good(mock_logger, connects)
+            await asyncio.wait_for(client.run(), timeout=5)
+            await client.close()
+            assert await asyncio.wait_for(client.resume_and_run(), timeout=1) is False
+            assert len(connects) == 1 and client.halted
+        run(scenario())
+
+    def test_a_second_halt_is_a_fresh_halt(self, mock_logger):
+        async def scenario():
+            connects = []
+
+            def connect(_uri):
+                connects.append(1)
+                return returns(_RecvRaises(_FrameTooBig(), 1))
+            client = MatterClient(Protocol(), mock_logger, {}, connect=connect)
+            await asyncio.wait_for(client.run(), timeout=5)
+            assert await asyncio.wait_for(client.resume_and_run(), timeout=5) is True
+            assert client.halted and len(connects) == 2   # tried once more, halted again
+        run(scenario())
 
 
 class TestDefaultConnectFrameLimit:
