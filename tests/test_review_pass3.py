@@ -254,9 +254,9 @@ def test_a_large_non_setting_integer_state_is_still_written(ds, indigo_env):
     _i, devices = indigo_env
     ds.create_from_raw(LOCK_SETTINGS_NODE, "Side Gate")
     dev = devices[ds.lookup(0x39, 1)]
-    dev.states["someCounter"] = 0
-    ds.apply_states(dev.id, [{"key": "someCounter", "value": 2**32 - 1}])
-    assert dev.states["someCounter"] == 2**32 - 1
+    dev.states["lockState"] = 0
+    ds.apply_states(dev.id, [{"key": "lockState", "value": 2**32 - 1}])
+    assert dev.states["lockState"] == 2**32 - 1
 
 
 # --- 6. an unavailable node never reverts a read setting; stale heading ----

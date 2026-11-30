@@ -1,9 +1,10 @@
 """Stateful fake Indigo devices/device-command-namespace for INBOUND tests.
 
-Used by test_device_sync.py, test_generic_switch.py, test_power_source.py,
-and test_integration.py to stand in for ``indigo.devices``/``indigo.device``
-when exercising device_sync's reconciliation and event-routing paths without
-a live Indigo server.
+Used by the inbound suites (test_device_sync.py, test_generic_switch.py,
+test_power_source.py, test_integration.py and the other modules that import
+``FakeDev``/``FakeDevices``; ``grep -l indigo_fakes tests`` lists them all) to
+stand in for ``indigo.devices``/``indigo.device`` when exercising device_sync's
+reconciliation and event-routing paths without a live Indigo server.
 
 These fakes are deliberately STATEFUL — a ``states`` dict that mutates on
 ``updateStatesOnServer``, ``stateListOrDisplayStateIdChanged`` call counting,
@@ -75,18 +76,27 @@ _STATIC_DEVICE_TYPE_STATES = {
 # ``FakeDev.strict_states`` (OFF by default) makes the stand-in refuse such a write too.
 # A test module opts in with ``pytestmark = pytest.mark.usefixtures("strict_device_states")``.
 #
-# What counts as declared for a device:
+# What counts as declared for a device (and nothing else does: a state the device merely
+# HOLDS, whether seeded by a test, by this module's own hand-kept lists, or set later with
+# ``dev.states[...] = ...``, is not thereby declared):
 #   1. the ``<State id=...>`` entries of its type in the REAL Devices.xml;
-#   2. the states Indigo gives a device natively by its ``type`` attribute (below);
-#   3. any state the device already holds (the Supports*-derived built-ins seeded at
-#      creation, and whatever a test seeded through ``initial_states``).
+#   2. the states Indigo gives a device natively by its ``type`` attribute (below), the
+#      sensor ones only while their Supports* prop is set;
+#   3. the Supports*-derived built-ins (``_SUPPORTS_TO_STATE``) and colour states, while
+#      their prop is set; the built-ins stay writable once derived (Indigo caches them at
+#      creation), which is the only way a held state counts.
+# Every hand-kept seed (``_STATIC_DEVICE_TYPE_STATES``, ``_SETTINGS_ERROR_TYPES``) and every
+# ``initial_states`` key is checked against that at construction, so a state removed from
+# Devices.xml fails loudly instead of being quietly re-seeded.
 #
 # NOT modelled: the plugin's ``getDeviceStateList`` filter, which REMOVES a declared state
 # from a unit whose AttributeList says it lacks the attribute. A write to such a removed
 # state is rejected by real Indigo but accepted here. The filter never ADDS a state, so
 # there is nothing to model on that side. Also unmodelled: the exact exception type real
-# Indigo raises (unverified; ValueError here), and whether a batch write that contains one
-# bad key applies the good ones first (here none is applied).
+# Indigo raises (unverified; ValueError here), whether a batch write that contains one
+# bad key applies the good ones first (here none is applied), and the thermostat extras
+# (``humidityInput1`` and friends are allowed on a thermostat with zero humidity inputs,
+# where Indigo would not have them).
 _DEVICES_XML = (Path(__file__).resolve().parent.parent / "indigo-matter.indigoPlugin" / "Contents"
                 / "Server Plugin" / "Devices.xml")
 
@@ -94,11 +104,17 @@ _DEVICES_XML = (Path(__file__).resolve().parent.parent / "indigo-matter.indigoPl
 _NATIVE_STATES = {
     "relay": {"onOffState"},
     "dimmer": {"onOffState", "brightnessLevel"},
-    "sensor": {"onOffState", "sensorValue"},
+    "sensor": set(),            # onOffState / sensorValue: see _NATIVE_STATES_BY_PROP
     "thermostat": {"temperatureInput1", "temperatureInputsAll", "humidityInput1", "humidityInputsAll",
                    "setpointHeat", "setpointCool", "hvacOperationMode", "hvacFanMode",
                    "hvacHeaterIsOn", "hvacCoolerIsOn", "hvacFanIsOn"},
     "custom": set(),
+}
+
+#: Built-in states a sensor has only while its Supports* prop is set.
+_SENSOR_STATES_BY_PROP = {
+    "SupportsOnState": {"onOffState"},
+    "SupportsSensorValue": {"sensorValue"},
 }
 
 #: Built-in states Indigo adds to a device when a Supports* prop is set (colour dimmers).
@@ -121,6 +137,35 @@ def declared_state_ids(device_type_id):
     return _DECLARED_CACHE.get(device_type_id)
 
 
+def allowed_state_ids(device_type_id, props):
+    """Every state id a device of this type and these props may be written, or ``None`` for
+    a type that is not in Devices.xml. ``.ui`` display keys are handled by the caller."""
+    declared = declared_state_ids(device_type_id)
+    if declared is None:
+        return None
+    kind, ids = declared
+    allowed = set(ids) | _NATIVE_STATES.get(kind, set())
+    by_prop = [_COLOR_STATES_BY_PROP, {k: {v} for k, v in _SUPPORTS_TO_STATE.items()}]
+    if kind == "sensor":
+        by_prop.append(_SENSOR_STATES_BY_PROP)
+    for table in by_prop:
+        for prop, state_ids in table.items():
+            if props.get(prop):
+                allowed |= state_ids
+    return allowed
+
+
+def undeclared_keys(device_type_id, props, keys, derived=()):
+    """The ``keys`` not writable on this device; ``X.ui`` is only exempt when ``X`` is allowed.
+
+    ``derived``: built-ins Indigo derived from Supports* props at creation (cached)."""
+    allowed = allowed_state_ids(device_type_id, props)
+    if allowed is None:
+        return list(keys)
+    allowed |= set(derived)
+    return [k for k in keys if not (k in allowed or (k.endswith(".ui") and k[:-3] in allowed))]
+
+
 #: Device types whose Devices.xml declares the String state ``settingsError`` (#388).
 _SETTINGS_ERROR_TYPES = {"matterRelay", "matterDimmer", "matterColorDimmer", "matterMotionSensor",
                          "matterContactSensor", "matterLock"}
@@ -141,9 +186,15 @@ class FakeDev:
         self.deviceTypeId = device_type_id
         self.pluginProps = props
         self.states = {}
+        # Built-ins Indigo derived from Supports* props at CREATION or props replace. Real
+        # Indigo caches them, so they stay writable after the prop is later dropped
+        # (a pre-#56 device rewound by a test); this is the ONLY thing a device "holds" that
+        # counts as declared.
+        self._derived: set = set()
         for prop_key, state_key in _SUPPORTS_TO_STATE.items():
             if props.get(prop_key):
                 self.states[state_key] = 0  # Indigo-style initial value
+                self._derived.add(state_key)
         for state_key in _STATIC_DEVICE_TYPE_STATES.get(device_type_id, ()):
             self.states.setdefault(state_key, 0)
         # String states start empty in real Indigo (not 0). #388: every type that
@@ -153,6 +204,8 @@ class FakeDev:
         # Callers that need states Devices.xml wouldn't auto-derive here (e.g.
         # matterButton's lastButtonEvent/pressCount) seed them explicitly.
         self.states.update(dict(initial_states or {}))
+        if FakeDev.strict_states:
+            self._check_seeds(props, dict(initial_states or {}))
         self.error = None
         self.errorState = ""
         self.single_key_calls = []
@@ -225,18 +278,23 @@ class FakeDev:
             self.error = None
             self.errorState = ""
 
+    def _check_seeds(self, props, initial_states):
+        """Strict mode: every seeded state (hand-kept lists and ``initial_states``) must be one
+        the type declares, so the lists cannot hide a state removed from Devices.xml."""
+        if declared_state_ids(self.deviceTypeId) is None:
+            return                  # reported on the first write, as before
+        bad = undeclared_keys(self.deviceTypeId, props, self.states, self._derived)
+        if bad:
+            raise ValueError(f"{self.name}: seeded state(s) {bad} are not declared for "
+                             f"{self.deviceTypeId!r} in Devices.xml (stale seed list or initial_states?)")
+
     def _check_declared(self, keys):
         if not FakeDev.strict_states:
             return
-        declared = declared_state_ids(self.deviceTypeId)
-        if declared is None:
+        if declared_state_ids(self.deviceTypeId) is None:
             problem = f"device type {self.deviceTypeId!r} is not in Devices.xml"
         else:
-            allowed = declared[1] | _NATIVE_STATES.get(declared[0], set()) | set(self.states)
-            for prop, state_ids in _COLOR_STATES_BY_PROP.items():
-                if self.pluginProps.get(prop):
-                    allowed |= state_ids
-            undeclared = [k for k in keys if k not in allowed and not k.endswith(".ui")]
+            undeclared = undeclared_keys(self.deviceTypeId, self.pluginProps, keys, self._derived)
             if not undeclared:
                 return
             problem = f"state(s) {undeclared} are not declared for {self.deviceTypeId!r} in Devices.xml"
@@ -284,8 +342,10 @@ class FakeDev:
         self.replaced_props = True
         # Simulate Indigo auto-creating states for Supports* props.
         for prop_key, state_key in _SUPPORTS_TO_STATE.items():
-            if new_props.get(prop_key) and state_key not in self.states:
-                self.states[state_key] = 0  # Indigo-style initial value
+            if new_props.get(prop_key):
+                self._derived.add(state_key)
+                if state_key not in self.states:
+                    self.states[state_key] = 0  # Indigo-style initial value
 
 
 class FakeFolder:
