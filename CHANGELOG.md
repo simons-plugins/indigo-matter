@@ -3,6 +3,24 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.5 — Toggle and settings checks tightened
+
+- Toggle on a lock, fan or valve now reads the on/off state Indigo shows only when it is a real
+  on/off value. If it is not (it is missing or unreadable), a lock is sent Lock rather than
+  guessed at, a fan is switched on, a valve is left alone, and the plugin logs one warning per
+  device (issue #384).
+- In remote mode the plugin settings now check the matter-server port (a whole number from 1 to
+  65535), add a missing leading "/" to the WebSocket path, and, when a pasted address such as
+  `http://host:8176` had to be cleaned, refuse the save and say what was removed instead of
+  dropping it silently. An IPv6 address is now written correctly in the connection URL
+  (issue #77).
+- If Indigo keeps refusing to clear a device's settings error text, the plugin warns once per
+  device and setting instead of on every report (issue #392). When a setting was changed on the
+  device but Indigo's state could not be updated, the setting is now shown as not read, and the
+  log no longer promises the state will correct itself (issue #392).
+- Test-suite and generator work only (issues #391, #206): the test stand-in for Indigo devices
+  can now reject writes to undeclared states, and three settings-generator helpers have tests.
+
 ## 2026.39.3 — An unreachable device no longer looks freshly heard from
 
 - After a plugin restart, the devices of a Matter node that was still unreachable showed a
