@@ -731,7 +731,9 @@ def test_action_control_device_sends_each_command_of_a_list(plugin_cls):
     stub._send_built_commands = lambda commands, dev: plugin_cls._send_built_commands(stub, commands, dev)
     pair = ["cmd-a", "cmd-b"]
     stub.device_sync.build_command.return_value = pair
-    plugin_cls.actionControlDevice(stub, action=SimpleNamespace(), dev="dev")
+    dev = SimpleNamespace(name="dev", pluginProps={"nodeId": "5", "endpointId": "1"})
+    stub.logger = MagicMock()
+    plugin_cls.actionControlDevice(stub, action=SimpleNamespace(), dev=dev)
     sent = [c[0][0] for c in stub._send_matter_command.call_args_list]
     assert sent == pair
 

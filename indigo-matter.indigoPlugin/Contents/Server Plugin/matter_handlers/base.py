@@ -274,6 +274,8 @@ class ClusterHandler(ABC):
     @abstractmethod
     def handle_indigo_action(self, indigo_dev: Any, action: Any) -> Optional[Union[MatterAction, list]]:
         """Translate an Indigo device action to a Matter command or attribute
-        write (or None). May return a LIST of actions for composite operations
-        (e.g. the colour W slider = colour-temperature mode + level); the
-        plugin sends them sequentially, each individually acked."""
+        write. ``None`` or ``[]`` mean "no command for this action": the plugin logs that. A
+        handler that sends nothing AND has already told the user why returns
+        :class:`NothingSentLogged` so no second line is added. May return a LIST of
+        actions for composite operations (e.g. the colour W slider = colour-temperature
+        mode + level); the plugin sends them sequentially, each individually acked."""

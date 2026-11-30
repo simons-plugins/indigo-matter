@@ -17,6 +17,8 @@ import pytest
 from conftest import _IndigoDict
 import protocol
 from protocol import ProtocolError
+from matter_handlers import base
+from matter_handlers.base import NothingSentLogged
 
 
 @pytest.fixture
@@ -37,8 +39,10 @@ def plug(plugin_mod):
     return p
 
 
-def _dev(name="Garden Valve"):
+def _dev(name="Garden Valve", type_id=None):
     d = SimpleNamespace(name=name, id=3, pluginProps={"nodeId": "5", "endpointId": "1"}, errorState="")
+    if type_id:
+        d.deviceTypeId = type_id
     d.error = None
     d.setErrorStateOnServer = lambda v: setattr(d, "error", v)
     return d
@@ -52,40 +56,80 @@ def _action(mock_indigo_base, device_action="Toggle", thermostat_action=None):
         actionValue=None)
 
 
+def _named(name):
+    """An action enum value as Indigo 2026.1 shows it: ``.name`` and ``str()`` both give ``TurnOn``."""
+    return SimpleNamespace(name=name)
+
+
 def _fatal_send(plug):
     """Sending is fatal: a path that must not reach Matter proves it by not raising."""
     plug._send_matter_command = Mock(side_effect=AssertionError("a command was sent"))
+
+
+def _fatal_build(plug):
+    plug.device_sync.build_command.side_effect = AssertionError("build_command was called")
 
 
 def _logged(plug, level):
     return [c.args[0] % c.args[1:] if len(c.args) > 1 else c.args[0] for c in getattr(plug.logger, level).call_args_list]
 
 
+@pytest.fixture
+def toggle_memory():
+    """The valve's once-per-device warning memory, cleaned even when an assert fails."""
+    base.TOGGLE_FALLBACK_WARNED.clear()
+    yield
+    base.TOGGLE_FALLBACK_WARNED.clear()
+
+
+@pytest.fixture
+def real_sync(plugin_mod):
+    """A REAL DeviceSync with the real handler registry, wired into the plugin."""
+    from matter_handlers.registry import HandlerRegistry
+    return plugin_mod.DeviceSync(HandlerRegistry(), Mock())
+
+
 # ---------------------------------------------------------------------------
 # 1. an action nothing handled is said out loud, once
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("answer", [None, []])
-def test_unhandled_action_warns_once_and_sends_nothing(plug, mock_indigo_base, answer):
+def test_unhandled_action_warns_once_and_sends_nothing(plug, answer):
     plug.device_sync.build_command.return_value = answer
     _fatal_send(plug)
     dev = _dev()
-    plug.actionControlDevice(_action(mock_indigo_base, "SetColorLevels"), dev)
-    warnings = _logged(plug, "warning")
-    assert len(warnings) == 1
-    assert warnings[0].startswith('"Garden Valve" does not support ')
-    assert warnings[0].endswith("; nothing was sent")
-    assert "SetColorLevels" in warnings[0]
+    plug.actionControlDevice(SimpleNamespace(deviceAction=_named("SetColorLevels")), dev)
+    assert _logged(plug, "warning") == [
+        '"Garden Valve": the Matter plugin has no command for SetColorLevels on this device; nothing was sent']
     assert dev.error is None
     plug.logger.error.assert_not_called()
 
 
-def test_thermostat_unhandled_action_names_the_thermostat_action(plug, mock_indigo_base):
-    plug.device_sync.build_command.return_value = None
+@pytest.mark.parametrize("answer", [None, []])
+def test_thermostat_unhandled_action_names_the_thermostat_action(plug, answer):
+    plug.device_sync.build_command.return_value = answer
     _fatal_send(plug)
     plug.actionControlThermostat(
-        _action(mock_indigo_base, "Toggle", thermostat_action="SetFanMode"), _dev("Hall Stat"))
+        SimpleNamespace(thermostatAction=_named("SetFanMode"), deviceAction=None), _dev("Hall Stat"))
+    assert _logged(plug, "warning") == [
+        '"Hall Stat": the Matter plugin has no command for SetFanMode on this device; nothing was sent']
+
+
+def test_action_name_falls_back_to_str_when_the_value_has_no_name(plug):
+    class Bare:
+        def __str__(self):
+            return "Toggle"
+    plug.device_sync.build_command.return_value = None
+    plug.actionControlDevice(SimpleNamespace(deviceAction=Bare()), _dev())
     (line,) = _logged(plug, "warning")
-    assert line.startswith('"Hall Stat" does not support ') and "SetFanMode" in line
+    assert "no command for Toggle on" in line
+
+
+def test_action_name_without_any_action_attribute_is_not_the_word_none(plug):
+    plug.device_sync.build_command.return_value = None
+    plug.actionControlDevice(SimpleNamespace(), _dev())
+    (line,) = _logged(plug, "warning")
+    assert line == ('"Garden Valve": the Matter plugin has no command for that action on this '
+                    "device; nothing was sent")
 
 
 def test_a_sent_command_adds_no_unsupported_line(plug, mock_indigo_base):
@@ -96,11 +140,19 @@ def test_a_sent_command_adds_no_unsupported_line(plug, mock_indigo_base):
     plug.logger.warning.assert_not_called()
 
 
-def test_valve_toggle_with_unknown_state_gives_exactly_one_line(plug, mock_indigo_base, caplog):
+def test_real_handler_with_no_command_for_the_action_warns(plug, real_sync, mock_indigo_base):
+    """The real relay handler answers None for a colour action: the real path says so."""
+    plug.device_sync = real_sync
+    _fatal_send(plug)
+    plug.actionControlDevice(SimpleNamespace(deviceAction=_named("SetColorLevels")),
+                             _dev("Plain Switch", "matterRelay"))
+    (line,) = _logged(plug, "warning")
+    assert "no command for SetColorLevels" in line
+
+
+def test_valve_toggle_with_unknown_state_gives_exactly_one_line(plug, mock_indigo_base, caplog, toggle_memory):
     """The valve already says why it sent nothing; the generic line must not repeat it."""
-    from matter_handlers import base
     from matter_handlers.valve import ValveHandler
-    base.TOGGLE_FALLBACK_WARNED.clear()
     plug.logger = logging.getLogger("Plugin")
     handler = ValveHandler()
     plug.device_sync.build_command.side_effect = lambda dev, action: handler.handle_indigo_action(dev, action)
@@ -111,15 +163,13 @@ def test_valve_toggle_with_unknown_state_gives_exactly_one_line(plug, mock_indig
         plug.actionControlDevice(_action(mock_indigo_base, "Toggle"), dev)
     loud = [r for r in caplog.records if r.levelno >= logging.INFO]
     assert len(loud) == 1
-    assert "does not support" not in loud[0].getMessage()
+    assert "the Matter plugin has no command" not in loud[0].getMessage()
     assert "no usable on/off state" in loud[0].getMessage()
-    base.TOGGLE_FALLBACK_WARNED.clear()
+    assert dev.error is None
 
 
-def test_valve_repeat_press_still_one_line(plug, mock_indigo_base, caplog):
-    from matter_handlers import base
+def test_valve_repeat_press_still_one_line(plug, mock_indigo_base, caplog, toggle_memory):
     from matter_handlers.valve import ValveHandler
-    base.TOGGLE_FALLBACK_WARNED.clear()
     plug.logger = logging.getLogger("Plugin")
     handler = ValveHandler()
     plug.device_sync.build_command.side_effect = lambda dev, action: handler.handle_indigo_action(dev, action)
@@ -131,47 +181,118 @@ def test_valve_repeat_press_still_one_line(plug, mock_indigo_base, caplog):
         caplog.clear()
         plug.actionControlDevice(_action(mock_indigo_base, "Toggle"), dev)
     loud = [r for r in caplog.records if r.levelno >= logging.INFO]
-    assert len(loud) == 1 and "does not support" not in loud[0].getMessage()
-    base.TOGGLE_FALLBACK_WARNED.clear()
+    assert len(loud) == 1 and "the Matter plugin has no command" not in loud[0].getMessage()
 
 
 # ---------------------------------------------------------------------------
-# 2. a command that cannot be built is reported, not thrown at Indigo
+# 2. a device that is not set up yet: checked BEFORE building, whatever its props look like
 # ---------------------------------------------------------------------------
 CALLBACKS = ["actionControlDevice", "actionControlThermostat"]
+NOT_SET_UP = pytest.param({}, id="missing"), pytest.param({"nodeId": "", "endpointId": "1"}, id="empty-nodeId"), \
+    pytest.param({"nodeId": "5", "endpointId": ""}, id="empty-endpointId"), \
+    pytest.param({"nodeId": "5"}, id="no-endpointId"), pytest.param({"nodeId": None, "endpointId": "1"}, id="none")
 
 
 @pytest.mark.parametrize("callback", CALLBACKS)
-@pytest.mark.parametrize("missing", ["nodeId", "endpointId"])
-def test_unreconciled_device_is_a_plain_error_not_a_traceback(plug, mock_indigo_base, callback, missing):
-    plug.device_sync.build_command.side_effect = KeyError(missing)
+@pytest.mark.parametrize("props", NOT_SET_UP)
+def test_unreconciled_device_is_a_plain_error_and_never_reaches_build_command(plug, callback, props):
+    _fatal_build(plug)
     _fatal_send(plug)
     dev = _dev("New Lamp")
-    getattr(plug, callback)(_action(mock_indigo_base, "TurnOn"), dev)   # must not raise
+    dev.pluginProps = props
+    action = SimpleNamespace(deviceAction=_named("TurnOn"), thermostatAction=_named("SetFanMode"))
+    getattr(plug, callback)(action, dev)   # must not raise
     (line,) = _logged(plug, "error")
-    assert line.startswith('"New Lamp"') and "no Matter node/endpoint yet" in line
-    assert "TurnOn" in line
-    assert "exc_info" not in plug.logger.error.call_args.kwargs or not plug.logger.error.call_args.kwargs["exc_info"]
+    expected_action = "SetFanMode" if callback == "actionControlThermostat" else "TurnOn"
+    assert line == (f'"New Lamp": {expected_action} was not sent: the device has not been set up '
+                    "against a Matter node yet")
+    assert dev.error is None          # a skip, like the not-started skip: no error state
+    assert "exc_info" not in plug.logger.error.call_args.kwargs
+
+
+def test_endpoint_zero_is_a_set_up_device(plug):
+    """Endpoint 0 (as the string base_props writes) is real, not 'missing'."""
+    plug.device_sync.build_command.return_value = "cmd"
+    plug._send_matter_command = Mock(return_value=True)
+    dev = _dev()
+    dev.pluginProps = {"nodeId": "5", "endpointId": "0"}
+    plug.actionControlDevice(SimpleNamespace(deviceAction=_named("TurnOn")), dev)
+    plug._send_matter_command.assert_called_once()
+
+
+@pytest.mark.parametrize("props", [pytest.param(_IndigoDict(), id="indigo-dict-missing"),
+                                   pytest.param(_IndigoDict({"nodeId": "", "endpointId": "1"}), id="indigo-dict-empty")])
+def test_real_handler_with_an_unreconciled_device_says_not_set_up(plug, real_sync, props):
+    """Through the REAL DeviceSync and relay handler: without the pre-check this raised
+    KeyError (missing) or ValueError from int("") (empty) inside node_endpoint."""
+    plug.device_sync = real_sync
+    _fatal_send(plug)
+    dev = _dev("New Lamp", "matterRelay")
+    dev.pluginProps = props
+    plug.actionControlDevice(SimpleNamespace(deviceAction=_named("TurnOn")), dev)
+    assert _logged(plug, "error") == [
+        '"New Lamp": TurnOn was not sent: the device has not been set up against a Matter node yet']
+
+
+# ---------------------------------------------------------------------------
+# 3. no handler for the device type is a different, honest line
+# ---------------------------------------------------------------------------
+def test_real_build_command_raises_for_a_device_type_without_a_handler(real_sync, plugin_mod):
+    dev = _dev(type_id="matterSomethingNew")
+    with pytest.raises(plugin_mod.NoHandlerForDevice) as exc:
+        real_sync.build_command(dev, SimpleNamespace(deviceAction=_named("TurnOn")))
+    assert exc.value.type_id == "matterSomethingNew"
 
 
 @pytest.mark.parametrize("callback", CALLBACKS)
-def test_any_other_build_failure_is_an_error_with_the_traceback(plug, mock_indigo_base, callback):
+def test_no_handler_is_an_error_naming_the_device_type(plug, real_sync, callback):
+    plug.device_sync = real_sync
+    _fatal_send(plug)
+    dev = _dev("Odd Thing", "matterSomethingNew")
+    getattr(plug, callback)(SimpleNamespace(deviceAction=_named("TurnOn"), thermostatAction=_named("SetFanMode")), dev)
+    assert _logged(plug, "error") == [
+        '"Odd Thing": the Matter plugin has no handler for device type matterSomethingNew; nothing was sent']
+    plug.logger.warning.assert_not_called()
+    assert dev.error is None
+
+
+# ---------------------------------------------------------------------------
+# 4. any other build failure is reported AND marks the device
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("callback", CALLBACKS)
+def test_any_other_build_failure_is_an_error_with_the_traceback_and_marks_the_device(plug, callback):
     plug.device_sync.build_command.side_effect = ValueError("invalid literal for int()")
     _fatal_send(plug)
-    getattr(plug, callback)(_action(mock_indigo_base, "SetBrightness"), _dev("Hall Fan"))
+    dev = _dev("Hall Fan")
+    getattr(plug, callback)(SimpleNamespace(deviceAction=_named("SetBrightness"),
+                                            thermostatAction=_named("SetBrightness")), dev)
     (line,) = _logged(plug, "error")
-    assert line.startswith('"Hall Fan"') and "SetBrightness" in line and "invalid literal" in line
+    assert line == ('"Hall Fan": could not build the Matter command for SetBrightness: '
+                    "invalid literal for int()")
     assert plug.logger.error.call_args.kwargs.get("exc_info") is True
+    assert dev.error == "cmd failed"
 
 
-@pytest.mark.parametrize("callback", CALLBACKS)
-def test_an_unrelated_keyerror_is_not_called_unreconciled(plug, mock_indigo_base, callback):
-    plug.device_sync.build_command.side_effect = KeyError("somethingElse")
+def test_a_failure_to_mark_the_device_cannot_escape(plug):
+    plug.device_sync.build_command.side_effect = ValueError("boom")
+    dev = _dev()
+
+    def refuse(_value):
+        raise RuntimeError("indigo said no")
+    dev.setErrorStateOnServer = refuse
+    plug.actionControlDevice(SimpleNamespace(deviceAction=_named("TurnOn")), dev)   # must not raise
+    assert "could not build" in _logged(plug, "error")[0]
+    assert "indigo said no" in _logged(plug, "warning")[0]
+
+
+def test_the_real_handler_failing_on_a_bad_value_marks_the_device(plug, real_sync, mock_indigo_base):
+    plug.device_sync = real_sync
     _fatal_send(plug)
-    getattr(plug, callback)(_action(mock_indigo_base, "TurnOn"), _dev())
-    (line,) = _logged(plug, "error")
-    assert "no Matter node/endpoint yet" not in line
-    assert plug.logger.error.call_args.kwargs.get("exc_info") is True
+    dev = _dev("Hall Fan", "matterFan")
+    action = SimpleNamespace(deviceAction=mock_indigo_base.kDeviceAction.SetBrightness, actionValue="not a number")
+    plug.actionControlDevice(action, dev)
+    assert dev.error == "cmd failed"
+    assert "could not build" in _logged(plug, "error")[0]
 
 
 def test_a_failure_while_sending_is_still_the_senders_business(plug, mock_indigo_base):
@@ -180,6 +301,44 @@ def test_a_failure_while_sending_is_still_the_senders_business(plug, mock_indigo
     plug._send_matter_command = Mock(side_effect=RuntimeError("send path bug"))
     with pytest.raises(RuntimeError):
         plug.actionControlDevice(_action(mock_indigo_base), _dev())
+
+
+# ---------------------------------------------------------------------------
+# 5. thermostat status requests refresh the node, anything else unsupported still warns
+# ---------------------------------------------------------------------------
+REQUESTS = ["RequestStatusAll", "RequestMode", "RequestEquipmentState", "RequestTemperatures",
+            "RequestHumidities", "RequestDeadbands", "RequestSetpoints"]
+
+
+@pytest.mark.parametrize("name", REQUESTS)
+def test_thermostat_request_actions_refresh_the_node(plug, mock_indigo_base, name):
+    _fatal_build(plug)
+    _fatal_send(plug)
+    plug._refresh_node = Mock()
+    dev = _dev("Hall Stat")
+    plug.actionControlThermostat(_action(mock_indigo_base, "Toggle", thermostat_action=name), dev)
+    plug._refresh_node.assert_called_once_with(dev)
+    plug.logger.warning.assert_not_called()
+
+
+def test_a_thermostat_set_action_is_not_a_refresh(plug, mock_indigo_base):
+    plug.device_sync.build_command.return_value = "cmd"
+    plug._send_matter_command = Mock(return_value=True)
+    plug._refresh_node = Mock()
+    plug.actionControlThermostat(_action(mock_indigo_base, "Toggle", thermostat_action="SetFanMode"), _dev())
+    plug._refresh_node.assert_not_called()
+    plug._send_matter_command.assert_called_once()
+
+
+def test_real_thermostat_handler_with_an_unsupported_non_request_action_warns(plug, real_sync):
+    plug.device_sync = real_sync
+    plug._refresh_node = Mock()
+    _fatal_send(plug)
+    action = SimpleNamespace(thermostatAction=_named("SomeFutureAction"), deviceAction=None)
+    plug.actionControlThermostat(action, _dev("Hall Stat", "matterThermostat"))
+    assert _logged(plug, "warning") == [
+        '"Hall Stat": the Matter plugin has no command for SomeFutureAction on this device; nothing was sent']
+    plug._refresh_node.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -258,10 +417,23 @@ def test_refusal_is_not_retried():
 
 
 def test_read_back_stays_the_authority_over_a_refusal():
-    """The device refuses, yet already holds the value: that is success, not failure."""
+    """The device refuses, yet already holds the value: that is success, and the message says so."""
     from device_settings import apply_setting
-    ok, _message = asyncio.run(apply_setting(_Client(REFUSED, 30), 56, 1, _plan(30), sleep=_no_sleep))
+    ok, message = asyncio.run(apply_setting(_Client(REFUSED, 30), 56, 1, _plan(30), sleep=_no_sleep))
     assert ok is True
+    assert message.endswith("(the device answered the write with a refusal, Status 136; it already held this value).")
+    assert message.startswith("Hold time is now ") or " is now " in message
+
+
+def test_a_refusal_with_a_null_read_back_says_the_write_itself_was_refused():
+    """Not a plain mismatch (nothing readable to compare): the refusal is stated, and kept in the cause."""
+    from device_settings import apply_setting
+    causes = []
+    ok, message = asyncio.run(apply_setting(_Client(REFUSED, None), 56, 1, _plan(), sleep=_no_sleep,
+                                            on_cause=causes.append))
+    assert ok is False
+    assert "The write itself was refused (Status 136)." in message
+    assert causes and "no value" in causes[0] and "Status 136" in causes[0] and ";" not in causes[0]
 
 
 def test_an_accepted_ack_with_a_wrong_read_back_is_still_a_failure():
@@ -280,7 +452,9 @@ def test_a_classifier_bug_cannot_change_the_settings_verdict(monkeypatch):
     ok, _ = asyncio.run(apply_setting(_Client(REFUSED, 30), 56, 1, _plan(30), sleep=_no_sleep))
     assert ok is True
     ok, message = asyncio.run(apply_setting(_Client(REFUSED, 10), 56, 1, _plan(), sleep=_no_sleep))
-    assert ok is False and "classifier bug" not in message
+    # same verdict, and the fault is visible instead of swallowed
+    assert ok is False
+    assert "The write's answer could not be checked (classifier bug)." in message
 
 
 # ---------------------------------------------------------------------------
@@ -305,9 +479,16 @@ def test_refresh_skip_without_node_is_a_warning(plug):
     plug.matter.interview_node.assert_not_called()
 
 
-def test_beep_is_an_info_line_naming_the_device(plug, mock_indigo_base):
-    action = SimpleNamespace(deviceAction=mock_indigo_base.kUniversalAction.Beep)
-    plug.actionControlUniversal(action, _dev("Hall Plug"))
-    (line,) = _logged(plug, "info")
-    assert line.startswith('"Hall Plug"') and "Beep" in line and "ignored" in line
+def test_beep_is_an_info_line_naming_the_device(plug):
+    plug.actionControlUniversal(SimpleNamespace(deviceAction=_named("Beep")), _dev("Hall Plug"))
+    assert _logged(plug, "info") == ['"Hall Plug": Beep is not supported by the Matter plugin; nothing was sent']
     plug.logger.debug.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["RequestStatus", "EnergyUpdate", "EnergyReset"])
+def test_handled_universal_actions_never_say_unsupported(plug, mock_indigo_base, name):
+    plug._refresh_node = Mock()
+    action = SimpleNamespace(deviceAction=getattr(mock_indigo_base.kUniversalAction, name))
+    plug.actionControlUniversal(action, _dev("Hall Plug"))
+    for level in ("info", "warning", "error", "debug"):
+        assert not [l for l in _logged(plug, level) if "not supported by the Matter plugin" in l]
