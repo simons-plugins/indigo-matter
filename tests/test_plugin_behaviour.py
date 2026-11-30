@@ -1987,6 +1987,47 @@ def test_on_server_unreachable_no_server_process_is_noop(plug):
     plug.logger.error.assert_not_called()
 
 
+def _unreachable_rig(plug, tail, dropped_after):
+    plug.server_process = SimpleNamespace(tail_error_log=Mock(return_value=tail),
+                                          describe_fatal_cause=Mock(return_value=None),
+                                          project_dir="/x")
+    plug.matter = SimpleNamespace(rearm_failure_diagnostic=Mock(), dropped_after=dropped_after)
+    plug._restart_expected_until = 0.0
+    plug._restart_notice_shown = False
+
+
+def _errors(plug):
+    return " ".join(str(c) for c in plug.logger.error.call_args_list)
+
+
+def test_a_server_that_connects_then_drops_gets_its_own_report_with_the_tail(plug):
+    _unreachable_rig(plug, "TypeError: boom", dropped_after=0.5)
+    plug._on_server_unreachable(3)
+    said = _errors(plug)
+    assert "keeps dropping the connection within" in said and "TypeError: boom" in said, said
+    assert "not responding" not in said and "may not be installed" not in said, said
+
+
+def test_a_server_that_connects_then_drops_with_an_empty_log_is_not_called_uninstalled(plug):
+    _unreachable_rig(plug, "", dropped_after=0.5)
+    plug._on_server_unreachable(3)
+    said = _errors(plug)
+    assert "keeps dropping the connection within" in said, said
+    assert "may not be installed" not in said and "Install/update" not in said, said
+
+
+def test_a_refused_server_with_a_tail_keeps_the_crashing_text(plug):
+    _unreachable_rig(plug, "stack trace", dropped_after=None)
+    plug._on_server_unreachable(3)
+    assert "appears to be crashing" in _errors(plug)
+
+
+def test_a_refused_server_with_an_empty_log_keeps_the_not_installed_hint(plug):
+    _unreachable_rig(plug, "", dropped_after=None)
+    plug._on_server_unreachable(3)
+    assert "may not be installed" in _errors(plug)
+
+
 # ---------------------------------------------------------------------------
 # Storage-lock diagnosis (no self-heal — see plugin.py's _on_server_unreachable
 # docstring for why a mid-run heal was considered and deliberately not shipped;
@@ -2149,6 +2190,129 @@ def test_menu_restart_sets_window_on_success(plug, plugin_mod, monkeypatch):
     plug.menuRestartMatterServer()
     assert plug._restart_expected_until > 0       # outage treated as expected
     rebuilt.restart.assert_called_once()
+
+
+def _restart_rig(plug, plugin_mod, monkeypatch, restart_ok=True):
+    rebuilt = SimpleNamespace(ensure_installed=Mock(return_value=False),
+                              restart=Mock(return_value=restart_ok))
+    monkeypatch.setattr(plugin_mod.matter_server_menu_mixin, "ServerProcess", lambda *a, **k: rebuilt)
+    plug.server_process = SimpleNamespace(restart=Mock(return_value=restart_ok))
+    plug.pluginPrefs = _IndigoDict({"serverLocation": "local"})
+    plug._restart_expected_until = 0.0
+    plug._restart_notice_shown = False
+    coro = Mock()   # a stand-in coroutine: .close() must exist
+    plug.matter = SimpleNamespace(halted=True, connected=False, retry_now=Mock(return_value=True),
+                                  resume_and_run=Mock(return_value=coro))
+    plug.runtime = Mock()
+    return coro
+
+
+def test_menu_restart_resumes_a_halted_matter_connection_through_the_loop(plug, plugin_mod, monkeypatch):
+    # #403: nothing used to bring a halted connection back. The menu runs on an Indigo
+    # thread and the client on the loop, so it must go through runtime.submit.
+    coro = _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.menuRestartMatterServer()
+    plug.matter.resume_and_run.assert_called_once_with()
+    plug.runtime.submit.assert_called_once_with(coro)
+    plug.runtime.submit.return_value.add_done_callback.assert_called_once_with(plug._log_run_future)
+    plug.matter.retry_now.assert_not_called()
+    assert "restart requested — retrying the halted connection" in str(plug.logger.info.call_args_list)
+
+
+def test_menu_restart_leaves_a_healthy_connection_alone(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.matter.halted, plug.matter.connected = False, True
+    plug.matter.resume_and_run = Mock(side_effect=AssertionError("resumed a healthy client"))
+    plug.menuRestartMatterServer()
+    plug.runtime.submit.assert_not_called()
+    plug.matter.retry_now.assert_not_called()   # a poke on a live connection would skip a later backoff
+
+
+def test_a_failed_menu_restart_does_not_resume(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch, restart_ok=False)
+    plug.matter.resume_and_run = Mock(side_effect=AssertionError("resumed after a failed restart"))
+    plug.menuRestartMatterServer()
+    plug.runtime.submit.assert_not_called()
+
+
+def test_a_stopped_runtime_costs_a_warning_not_the_menu(plug, plugin_mod, monkeypatch):
+    coro = _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.runtime.submit = Mock(side_effect=RuntimeError("asyncio runtime is not running"))
+    plug.menuRestartMatterServer()                     # must not raise into Indigo
+    assert "reload the plugin" in str(plug.logger.warning.call_args_list)
+    coro.close.assert_called_once_with()               # else "coroutine was never awaited"
+
+
+def test_menu_restart_pokes_a_retrying_not_halted_client(plug, plugin_mod, monkeypatch):
+    # A crash-looping server grows the wait to 30 s; after the user restarts it the
+    # client must not sleep out the rest of it silently.
+    _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.matter.halted = False
+    plug.runtime.submit = Mock(side_effect=AssertionError("submitted for a client that is not halted"))
+    plug.menuRestartMatterServer()
+    plug.matter.retry_now.assert_called_once_with()
+    plug.matter.resume_and_run.assert_not_called()
+    assert "cut the reconnect wait short" in str(plug.logger.debug.call_args_list)
+
+
+def test_the_poke_does_not_touch_the_expected_restart_window(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.matter.halted = False
+    plug._retry_matter_connection()
+    assert plug._restart_expected_until == 0.0   # neither armed nor cleared by the retry itself
+
+
+def test_a_halted_flag_that_is_not_a_real_bool_is_not_a_halt(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.matter = Mock(connected=False)            # .halted is a truthy Mock
+    plug._retry_matter_connection()
+    plug.runtime.submit.assert_not_called()
+    plug.matter.resume_and_run.assert_not_called()
+
+
+def test_a_failed_retry_cannot_become_a_failed_menu_restart(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.matter.resume_and_run = Mock(side_effect=ValueError("boom"))
+    plug.menuRestartMatterServer()                     # must not raise
+    assert "reload the plugin" in str(plug.logger.warning.call_args_list)
+
+
+def test_menu_restart_resumes_when_ensure_installed_already_reloaded(plug, plugin_mod, monkeypatch):
+    # the `reloaded is True` branch: launchd was reloaded, restart() is NOT called again
+    coro = _restart_rig(plug, plugin_mod, monkeypatch)
+    rebuilt = SimpleNamespace(ensure_installed=Mock(return_value=True),
+                              restart=Mock(side_effect=AssertionError("restarted twice")))
+    monkeypatch.setattr(plugin_mod.matter_server_menu_mixin, "ServerProcess", lambda *a, **k: rebuilt)
+    plug.menuRestartMatterServer()
+    plug.runtime.submit.assert_called_once_with(coro)
+
+
+def test_install_resumes_a_halted_matter_connection(plug, plugin_mod, monkeypatch):
+    coro = _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.server_process = SimpleNamespace(install=lambda: True, resolved_bin_dir="/x")
+    plug._stopping = False
+    plug._install_matter_server()
+    plug.runtime.submit.assert_called_once_with(coro)
+    plug.runtime.submit.return_value.add_done_callback.assert_called_once_with(plug._log_run_future)
+
+
+def test_a_failed_retry_after_install_is_not_reported_as_an_install_failure(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.server_process = SimpleNamespace(install=lambda: True, resolved_bin_dir="/x")
+    plug._stopping = False
+    plug.matter.resume_and_run = Mock(side_effect=ValueError("boom"))
+    plug._install_matter_server()
+    errors = str(plug.logger.error.call_args_list) + str(plug.logger.exception.call_args_list)
+    assert "did not complete" not in errors and "not pinned" not in errors, errors
+    assert "reload the plugin" in str(plug.logger.warning.call_args_list)
+
+
+def test_a_failed_install_restart_does_not_resume(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch, restart_ok=False)
+    plug.server_process = SimpleNamespace(install=lambda: True, resolved_bin_dir="/x")
+    plug._stopping = False
+    plug._install_matter_server()
+    plug.runtime.submit.assert_not_called()
 
 
 def test_menu_restart_clears_window_on_failure(plug, plugin_mod, monkeypatch):

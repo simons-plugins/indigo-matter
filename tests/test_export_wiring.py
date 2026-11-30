@@ -645,6 +645,27 @@ class TestLifecycleWiring:
         said = self._tick_matter(plug, 6, halted=True, halted_reason="frame_too_big")
         assert said.count("HALTED") == 1 and "frame_too_big" in said, said
         assert "still not connected" not in said, "a permanent halt must not read as transient"
+        assert "restart matter-server yourself" in said and "reload the plugin" in said, said
+        assert "Restart the Matter controller" not in said, "remote mode has no such menu path"
+
+    def test_a_managed_halt_names_the_restart_menu(self, plug):
+        plug.server_process = Mock()
+        plug._port_conflict_tick = Mock()   # not what this test is about
+        said = self._tick_matter(plug, 1, halted=True, halted_reason="frame_too_big")
+        assert "Restart the Matter controller" in said and "finished install" in said, said
+        assert "restart matter-server yourself" not in said, said
+
+    def test_the_disconnect_count_restarts_from_a_revival(self, plug):
+        # The counter used to keep running through a halt, so ticks == 4 could never
+        # match again and "still not connected after ~1 min" was lost for good.
+        self._tick_matter(plug, 10, halted=True, halted_reason="frame_too_big")
+        plug.matter.halted, plug.matter.halted_reason = False, None
+        plug.logger.warning.reset_mock()
+        for _ in range(3):
+            plug._health_tick()
+        assert "still not connected" not in self._said(plug)
+        plug._health_tick()
+        assert "still not connected after ~1 min" in self._said(plug)
 
     def test_an_unhalted_disconnected_matter_client_keeps_the_generic_warning(self, plug):
         said = self._tick_matter(plug, 4, halted=False, halted_reason=None)

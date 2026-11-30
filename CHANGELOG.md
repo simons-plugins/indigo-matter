@@ -3,6 +3,23 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.6 — A flapping server is reported, and a halted connection can recover
+
+- A matter-server (or bridge) that sent one message and then dropped, over and over, used
+  to reconnect every second forever with no repeated-failure report. A connection now only
+  counts as healthy after 30 seconds up; a drop sooner keeps the wait between attempts
+  growing (up to 30 seconds), is logged, and, when the plugin manages matter-server, is
+  reported as a repeated failure with its own message. Plugins ▸ Matter ▸ Restart the
+  Matter controller and a finished install now retry at once rather than waiting out that
+  delay (issue #403).
+- A message over the 64 MiB limit during the connection handshake now halts the connection
+  with a clear error, instead of retrying forever (issue #403).
+- When the plugin manages matter-server, Plugins ▸ Matter ▸ Restart the Matter controller
+  (or a finished install or update) retries a halted connection without a plugin reload;
+  with a self-managed remote matter-server, restart it yourself and reload the plugin. The
+  usual cause of a halt (too many nodes for one message) has to be fixed first: restarting
+  does not shrink the list. The halt warning in the log says which applies (issue #403).
+
 ## 2026.39.5 — Toggle and settings checks tightened
 
 - Toggle on a lock, fan or valve counted a value such as the text "false" as on, so Toggle could

@@ -789,8 +789,12 @@ class BridgeHealthReporter:
                 self._bridge._halted_reported = True
                 self._bridge._logger.warning(
                     "Matter bridge: the bridge client is HALTED (%s) — nothing is being exported "
-                    "and it will not retry on its own.",
-                    client.halted_reason or "no reason recorded")
+                    "and it will not retry on its own.%s",
+                    client.halted_reason or "no reason recorded",
+                    # Reinstalling does not revive this one (not in REVIVABLE_HALT_REASONS):
+                    # the node's answer has to shrink first.
+                    " The node's reply is over the size limit: export fewer devices, then "
+                    "reload the plugin." if client.halted_reason == "frame_too_big" else "")
             return
         if client.recovery:
             self._mark_health_unknown()

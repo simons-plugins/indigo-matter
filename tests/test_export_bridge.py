@@ -1810,6 +1810,41 @@ class TestHealthTick:
         assert "HALTED" in warnings_of(mock_logger)
         assert "version_skew" in warnings_of(mock_logger)
 
+    def test_a_frame_too_big_halt_says_what_helps(self, bridge_mod, mock_logger, devices):
+        # A reinstall does not revive this halt (not in REVIVABLE_HALT_REASONS), so the
+        # line must not leave the user with only "it will not retry on its own".
+        assert "frame_too_big" not in bridge_mod.REVIVABLE_HALT_REASONS
+        h = self._bridge(bridge_mod, mock_logger, devices)
+        h.client.halted = True
+        h.client.halted_reason = "frame_too_big"
+        h.bridge.health_tick()
+        said = warnings_of(mock_logger)
+        assert "export fewer devices" in said and "reload the plugin" in said, said
+
+    def test_a_version_skew_halt_does_not_get_the_frame_remedy(self, bridge_mod, mock_logger, devices):
+        h = self._bridge(bridge_mod, mock_logger, devices)
+        h.client.halted = True
+        h.client.halted_reason = "version_skew"
+        h.bridge.health_tick()
+        assert "export fewer devices" not in warnings_of(mock_logger)
+
+    def test_a_node_that_connects_then_drops_is_not_reported_as_not_responding(
+            self, bridge_mod, mock_logger, devices):
+        h = self._bridge(bridge_mod, mock_logger, devices)
+        h.client.dropped_after = 0.5
+        h.bridge._on_unreachable(3)
+        said = warnings_of(mock_logger)
+        assert "keeps dropping the connection within 30 s of connecting" in said or \
+            "keeps dropping the connection within %d s" in said, said
+        assert "not responding" not in said and "may not be installed" not in said, said
+
+    def test_a_node_that_never_connects_still_reads_as_not_responding(
+            self, bridge_mod, mock_logger, devices):
+        h = self._bridge(bridge_mod, mock_logger, devices)
+        h.client.dropped_after = None
+        h.bridge._on_unreachable(3)
+        assert "not responding" in warnings_of(mock_logger)
+
     def test_a_recovered_client_can_warn_again(self, bridge_mod, mock_logger, devices):
         """Once per STREAK, not once per process: a second outage must be heard."""
         h = self._bridge(bridge_mod, mock_logger, devices)
