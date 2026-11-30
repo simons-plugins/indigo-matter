@@ -349,7 +349,13 @@ def classify_constraint(constraint) -> tuple[str, str]:
 
 
 def handled_clusters() -> dict:
-    """``{cluster_id: handler_file}`` for clusters with an inbound handler."""
+    """``{cluster_id: first file naming it}``: a SUPERSET of the clusters with a handler.
+
+    Any ``cluster_id = ...`` or module-level ``CLUSTER_* = 0x...`` under ``matter_handlers/``
+    counts (so the settings registry's constants do too), plus a ``cluster_id = NAME``
+    resolved from the top-level plugin modules. Only membership is meaningful; the file is
+    just whichever sorted first.
+    """
     found = {}
     if not HANDLER_DIR.is_dir():
         return found
@@ -374,7 +380,11 @@ def handled_clusters() -> dict:
 
 
 def _plugin_constant(name: str):
-    """Value of a module-level ``NAME = 0x...`` in the plugin's own sources, else None."""
+    """Value of a module-level ``NAME = 0x...``, else None.
+
+    Searches only the top-level ``*.py`` files in ``Server Plugin/`` (not
+    ``matter_handlers/`` and not subdirectories).
+    """
     pattern = re.compile(rf"^{re.escape(name)}\s*=\s*(0x[0-9a-fA-F]+|\d+)\s*$", re.M)
     for path in sorted(HANDLER_DIR.parent.glob("*.py")):
         match = pattern.search(path.read_text(encoding="utf-8"))
