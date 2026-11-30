@@ -41,6 +41,9 @@ from matter_handlers.generic_switch import (
 from matter_handlers.registry import HandlerRegistry
 from indigo_fakes import FakeDev, FakeDeviceFactory, FakeDevices, FakeFolderFactory
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 
 # ---------------------------------------------------------------------------
 # Protocol: node_event frame parsing

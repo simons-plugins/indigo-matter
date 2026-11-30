@@ -26,6 +26,9 @@ from test_device_sync import (  # noqa: F401  (fixtures and node fixtures)
     LOCK_SETTINGS_NODE, _LOCK_SETTING_STATES,
 )
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 UNREAD_LABEL = "Not read from the device yet (leave unchanged)"
 
 

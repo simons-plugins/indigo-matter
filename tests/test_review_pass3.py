@@ -29,6 +29,9 @@ from test_device_sync import (  # noqa: F401  (fixtures and node fixtures)
 from test_plugin_module import _lock_dev, _lock_stub, _LOCK_PROPS, _seeded_call  # noqa: F401
 from test_unread_settings import _stub, _start, _open, _rows, _lock, _sensor
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 ARL = next(s for s in settings_for_type("matterLock") if s.key == "autoRelockTime")
 WCL = next(s for s in settings_for_type("matterLock") if s.key == "wrongCodeEntryLimit")
 
@@ -251,9 +254,9 @@ def test_a_large_non_setting_integer_state_is_still_written(ds, indigo_env):
     _i, devices = indigo_env
     ds.create_from_raw(LOCK_SETTINGS_NODE, "Side Gate")
     dev = devices[ds.lookup(0x39, 1)]
-    dev.states["someCounter"] = 0
-    ds.apply_states(dev.id, [{"key": "someCounter", "value": 2**32 - 1}])
-    assert dev.states["someCounter"] == 2**32 - 1
+    dev.states["lockState"] = 0
+    ds.apply_states(dev.id, [{"key": "lockState", "value": 2**32 - 1}])
+    assert dev.states["lockState"] == 2**32 - 1
 
 
 # --- 6. an unavailable node never reverts a read setting; stale heading ----

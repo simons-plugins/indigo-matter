@@ -20,6 +20,9 @@ from test_device_sync import indigo_env, ds, RELAY_NODE, _with_node_evidence  # 
 from test_plugin_module import plugin_cls  # noqa: F401
 from matter_handlers.color_control import ColorControlHandler
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 
 class _Boom(RuntimeError):
     pass
@@ -83,12 +86,12 @@ def test_no_ui_value_and_none_held_is_skipped(ds):
 def test_a_duplicate_key_in_one_kvlist_is_not_skipped_against_the_snapshot(ds):
     """``dev.states`` is a snapshot: after [X=A] is written it still reads H, so the
     second X=H (which equals the snapshot) must still be written or the device ends at A."""
-    dev = _relay(states={"X": "H", "X.ui": "h"})
+    dev = _relay(states={"settingsError": "H", "settingsError.ui": "h"})
     calls = []
     dev.updateStateOnServer = lambda key, value=None, **kw: calls.append((key, value))
-    ds._write_keeping_error(dev, [{"key": "X", "value": "A", "uiValue": "a"},
-                                  {"key": "X", "value": "H", "uiValue": "h"}])
-    assert calls == [("X", "A"), ("X", "H")]
+    ds._write_keeping_error(dev, [{"key": "settingsError", "value": "A", "uiValue": "a"},
+                                  {"key": "settingsError", "value": "H", "uiValue": "h"}])
+    assert calls == [("settingsError", "A"), ("settingsError", "H")]
 
 
 def test_apply_states_with_default_clear_error_still_writes_a_held_value(ds, indigo_env):
@@ -106,19 +109,20 @@ def test_apply_states_with_default_clear_error_still_writes_a_held_value(ds, ind
 
 def test_a_state_the_device_does_not_hold_is_written(ds):
     dev = _relay()
-    ds._write_keeping_error(dev, [{"key": "brandNew", "value": 0, "uiValue": "x"}])
+    # onTime: declared in Devices.xml for a relay but not held by this device yet
+    ds._write_keeping_error(dev, [{"key": "onTime", "value": 0, "uiValue": "x"}])
     assert len(dev.single_key_calls) == 1
 
 
 def test_false_against_held_zero_is_a_change(ds):
-    dev = _relay(states={"flag": 0})
-    ds._write_keeping_error(dev, [{"key": "flag", "value": False}])
+    dev = _relay(states={"startUpOnOff": 0})
+    ds._write_keeping_error(dev, [{"key": "startUpOnOff", "value": False}])
     assert len(dev.single_key_calls) == 1
 
 
 def test_true_against_held_one_is_a_change(ds):
-    dev = _relay(states={"flag": 1})
-    ds._write_keeping_error(dev, [{"key": "flag", "value": True}])
+    dev = _relay(states={"startUpOnOff": 1})
+    ds._write_keeping_error(dev, [{"key": "startUpOnOff", "value": True}])
     assert len(dev.single_key_calls) == 1
 
 
@@ -134,10 +138,10 @@ def test_unreadable_states_means_write_as_before(ds):
 
 
 def test_only_the_unchanged_key_is_skipped(ds):
-    dev = _relay(states={"a": 1, "a.ui": "one", "b": 1, "b.ui": "one"})
-    ds._write_keeping_error(dev, [{"key": "a", "value": 1, "uiValue": "one"},
-                                  {"key": "b", "value": 2, "uiValue": "two"}])
-    assert [c["key"] for c in dev.single_key_calls] == ["b"]
+    dev = _relay(states={"startUpOnOff": 1, "startUpOnOff.ui": "one", "onTime": 1, "onTime.ui": "one"})
+    ds._write_keeping_error(dev, [{"key": "startUpOnOff", "value": 1, "uiValue": "one"},
+                                  {"key": "onTime", "value": 2, "uiValue": "two"}])
+    assert [c["key"] for c in dev.single_key_calls] == ["onTime"]
 
 
 def test_unchanged_setting_state_still_counts_as_read(ds, indigo_env):
@@ -286,7 +290,9 @@ def test_a_real_reachable_transition_still_writes_and_keeps_the_error(ds, indigo
 # colour optimistic echo (#390 item 2)
 # ---------------------------------------------------------------------------
 def _color(states=None):
-    return FakeDev(9, "RGB", "matterColorDimmer", {"nodeId": "9", "endpointId": "1"}, states)
+    props = {"nodeId": "9", "endpointId": "1", "SupportsColor": True, "SupportsRGB": True,
+             "SupportsWhite": True, "SupportsWhiteTemperature": True}   # as color_control creates it
+    return FakeDev(9, "RGB", "matterColorDimmer", props, states)
 
 
 def _set_white(dev, mock_indigo_base):
