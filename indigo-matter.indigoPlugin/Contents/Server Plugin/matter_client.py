@@ -18,6 +18,7 @@ import time
 from typing import Any, Awaitable, Callable, Optional
 
 import protocol
+from plugin_constants import bracket_ipv6, sanitize_host
 from protocol import MatterCommand, MatterWrite, Protocol
 # MAX_BACKOFF is re-exported: it was importable from here before the transport
 # was extracted, and callers (and tests) still reach for it at this address.
@@ -84,9 +85,13 @@ class MatterClient(WsJsonClient):
             # always dial it there and ignore any stale host/port in prefs.
             uri = "ws://localhost:5580/ws"
         else:
-            host = pref_str(prefs, "matterServerHost", "localhost")
+            # Prefs saved before the dialog validated them (or set by import)
+            # may still hold a pasted URL or a bare IPv6 literal (#77).
+            host = bracket_ipv6(sanitize_host(pref_str(prefs, "matterServerHost", "localhost")) or "localhost")
             port = pref_str(prefs, "matterServerPort", "5580")
             path = pref_str(prefs, "matterServerPath", "/ws")
+            if not path.startswith("/"):
+                path = "/" + path
             uri = f"ws://{host}:{port}{path}"
         super().__init__(
             uri, logger,

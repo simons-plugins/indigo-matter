@@ -204,13 +204,39 @@ def sanitize_host(raw: str) -> str:
     Users paste full URLs into the host field (e.g. ``http://jobs2.local:8176``);
     a scheme, an embedded port, and any path all corrupt ``ws://{host}:{port}{path}``.
     Strip them so the separate port field stays authoritative. IPv6 literals
-    (multiple colons) are left untouched.
+    (multiple colons) are left untouched, bracketed or not; a ``:port`` after a
+    bracketed literal (``[fd57::1]:8176``) is stripped.
     """
     host = str(raw or "").strip()
     if "://" in host:
         host = host.split("://", 1)[1]
     host = host.split("/", 1)[0]  # drop any /path
+    if host.startswith("[") and "]" in host:
+        return host[:host.index("]") + 1]  # whatever follows the literal is a :port
     # strip an embedded :PORT (host:1234) but preserve IPv6 literals (many colons)
     if host.count(":") == 1 and host.rsplit(":", 1)[1].isdigit():
         host = host.rsplit(":", 1)[0]
+    return host
+
+
+def removed_from_host(raw: str) -> str:
+    """What :func:`sanitize_host` took out of ``raw``, for an error message.
+
+    Returns ``""`` when nothing was removed (surrounding whitespace is not
+    counted). The pieces are the text before and after the kept host, e.g.
+    ``'"http://" and ":8176"'``.
+    """
+    text = str(raw or "").strip()
+    host = sanitize_host(text)
+    if host == text or not host:
+        return ""
+    start = text.find(host)
+    pieces = [piece for piece in (text[:start], text[start + len(host):]) if piece]
+    return " and ".join(f'"{piece}"' for piece in pieces)
+
+
+def bracket_ipv6(host: str) -> str:
+    """Wrap an IPv6 literal in ``[...]`` so it can sit in a URL before ``:port``."""
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
     return host

@@ -69,7 +69,7 @@ from server_process import BACKUP_MENU, INSTALL_MENU, ServerProcess, version_dri
 from plugin_constants import (
     COMMAND_TIMEOUT, MAX_RESUBSCRIBE_ATTEMPTS, NODE_TOMBSTONES_PREF, ON_TIME_RETIRED_PREF,
     PLUGIN_NAME, PORT_CONFLICT_CHECK_INTERVAL, REMOVED_STATE_LOG_PREF, RESUBSCRIBE_TICKS, RETIRED_NODES_PREF,
-    SURVEY_LOG_PREF, sanitize_host, server_location,
+    SURVEY_LOG_PREF, removed_from_host, sanitize_host, server_location,
 )
 import settings_report
 
@@ -1235,17 +1235,37 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
     # Config
     # ------------------------------------------------------------------
     def validatePrefsConfigUi(self, valuesDict):  # noqa: N802
-        """Sanitise the remote host and require it when connecting off-Mac."""
+        """Check the remote matter-server host, port and path (remote mode only).
+
+        Nothing is dropped silently (#77): if cleaning the host removed a pasted
+        scheme, port or path, the cleaned host goes back into the field and the
+        save is refused with a message naming what was removed, so the user
+        checks the port field themselves. Local mode ignores all three fields,
+        so it is never validated.
+        """
         location = str(valuesDict.get("serverLocation", "local")).strip().lower()
-        if location == "remote":
-            host = sanitize_host(valuesDict.get("matterServerHost", ""))
-            valuesDict["matterServerHost"] = host  # strip pasted scheme/port/path
-            if not host:
-                errors = indigo.Dict()
-                errors["matterServerHost"] = (
-                    "Enter the hostname or IP of the computer running matter-server."
-                )
-                return (False, valuesDict, errors)
+        if location != "remote":
+            return (True, valuesDict)
+        errors = indigo.Dict()
+        raw_host = str(valuesDict.get("matterServerHost", "") or "")
+        host = sanitize_host(raw_host)
+        valuesDict["matterServerHost"] = host
+        removed = removed_from_host(raw_host)
+        if not host:
+            errors["matterServerHost"] = "Enter the hostname or IP of the computer running matter-server."
+        elif removed:
+            errors["matterServerHost"] = (
+                f"The host field takes only a hostname or IP. Removed {removed}; check the port "
+                "and path fields below, then save again.")
+        port = str(valuesDict.get("matterServerPort", "") or "").strip()
+        # Blank means the 5580 default (pref_str), so only a non-blank port is checked.
+        if port and not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+            errors["matterServerPort"] = "The port must be a whole number from 1 to 65535."
+        path = str(valuesDict.get("matterServerPath", "") or "").strip()
+        if path and not path.startswith("/"):
+            valuesDict["matterServerPath"] = "/" + path
+        if len(errors):
+            return (False, valuesDict, errors)
         return (True, valuesDict)
 
     def getPrefsConfigUiValues(self):  # noqa: N802
