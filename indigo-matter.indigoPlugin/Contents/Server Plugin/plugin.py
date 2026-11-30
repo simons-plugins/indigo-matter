@@ -69,7 +69,7 @@ from server_process import BACKUP_MENU, INSTALL_MENU, ServerProcess, version_dri
 from plugin_constants import (
     COMMAND_TIMEOUT, MAX_RESUBSCRIBE_ATTEMPTS, NODE_TOMBSTONES_PREF, ON_TIME_RETIRED_PREF,
     PLUGIN_NAME, PORT_CONFLICT_CHECK_INTERVAL, REMOVED_STATE_LOG_PREF, RESUBSCRIBE_TICKS, RETIRED_NODES_PREF,
-    SURVEY_LOG_PREF, removed_from_host, sanitize_host, server_location,
+    SURVEY_LOG_PREF, host_problem, removed_from_host, sanitize_host, server_location,
 )
 import settings_report
 
@@ -1251,8 +1251,12 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         host = sanitize_host(raw_host)
         valuesDict["matterServerHost"] = host
         removed = removed_from_host(raw_host)
+        problem = host_problem(host) if host else ""
         if not host:
             errors["matterServerHost"] = "Enter the hostname or IP of the computer running matter-server."
+        elif problem:
+            errors["matterServerHost"] = (
+                f'The host "{host}" cannot work: {problem}. Enter only the hostname or IP.')
         elif removed:
             errors["matterServerHost"] = (
                 f"The host field takes only a hostname or IP. Removed {removed}; check the port "

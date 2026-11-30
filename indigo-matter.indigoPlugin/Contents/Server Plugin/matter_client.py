@@ -18,7 +18,7 @@ import time
 from typing import Any, Awaitable, Callable, Optional
 
 import protocol
-from plugin_constants import bracket_ipv6, sanitize_host
+from plugin_constants import bracket_ipv6, host_problem, removed_from_host, sanitize_host
 from protocol import MatterCommand, MatterWrite, Protocol
 # MAX_BACKOFF is re-exported: it was importable from here before the transport
 # was extracted, and callers (and tests) still reach for it at this address.
@@ -80,19 +80,12 @@ class MatterClient(WsJsonClient):
         sleep: Callable[[float], Awaitable] = asyncio.sleep,
     ) -> None:
         self.proto = proto
-        if pref_str(prefs, "serverLocation", "local") == "local":
+        if pref_str(prefs, "serverLocation", "local").lower() == "local":
             # Turnkey local: the plugin runs matter-server here on loopback, so
             # always dial it there and ignore any stale host/port in prefs.
             uri = "ws://localhost:5580/ws"
         else:
-            # Prefs saved before the dialog validated them (or set by import)
-            # may still hold a pasted URL or a bare IPv6 literal (#77).
-            host = bracket_ipv6(sanitize_host(pref_str(prefs, "matterServerHost", "localhost")) or "localhost")
-            port = pref_str(prefs, "matterServerPort", "5580")
-            path = pref_str(prefs, "matterServerPath", "/ws")
-            if not path.startswith("/"):
-                path = "/" + path
-            uri = f"ws://{host}:{port}{path}"
+            uri = self._remote_uri(prefs, logger)
         super().__init__(
             uri, logger,
             connect=connect, on_connect=on_connect, on_disconnect=on_disconnect,
@@ -101,6 +94,45 @@ class MatterClient(WsJsonClient):
         )
         self._on_event = on_event
         self.server_info: Optional[dict] = None
+
+    #: Dialled when the saved remote host is unusable. ``.invalid`` never resolves
+    #: (RFC 6761), so an empty host can not quietly reach a server on this Mac.
+    UNUSABLE_HOST = "remote-host-not-set.invalid"
+
+    @classmethod
+    def _remote_uri(cls, prefs: dict, logger: Any) -> str:
+        """The URI for remote mode, telling the user when it is not what they saved (#77).
+
+        Built once per plugin start (one ``MatterClient``), so the log lines here
+        cannot repeat. Prefs saved before the dialog validated them (or set by
+        import) may hold a pasted URL or a bare IPv6 literal: the cleaned host is
+        dialled and a WARNING names what was ignored. A host that cleans to nothing
+        or can never connect is an ERROR, and is never replaced by ``localhost``.
+        """
+        saved = pref_str(prefs, "matterServerHost", "")
+        host = sanitize_host(saved)
+        problem = host_problem(host) if host else ""
+        port = pref_str(prefs, "matterServerPort", "5580")
+        path = pref_str(prefs, "matterServerPath", "/ws")
+        if not path.startswith("/"):
+            path = "/" + path
+        if not host:
+            logger.error(
+                'The remote matter-server host setting is %s, so no connection can be made. '
+                'Open Configure, enter the hostname or IP of the matter-server computer and save.',
+                f'"{saved}", which contains no host name' if saved else "empty")
+            return f"ws://{cls.UNUSABLE_HOST}:{port}{path}"
+        uri = f"ws://{host if problem else bracket_ipv6(host)}:{port}{path}"
+        if problem:
+            logger.error(
+                'The remote matter-server host "%s" cannot work: %s. Dialling %s anyway; open '
+                "Configure, correct the host and save.", host, problem, uri)
+        elif removed_from_host(saved):
+            logger.warning(
+                'The saved remote matter-server host "%s" is not a bare hostname or IP: ignoring %s '
+                "and dialling %s. Open Configure and save to correct it.",
+                saved, removed_from_host(saved), uri)
+        return uri
 
     #: The handshake only SENDS start_listening; the node dump answering it arrives
     #: afterwards through the listen loop. A socket that is accepted and then
