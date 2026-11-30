@@ -113,7 +113,7 @@ def test_fan_toggle_real_true_writes_off_and_never_warns(mock_indigo_base, caplo
 @pytest.mark.parametrize("make", BAD_STATES)
 def test_valve_toggle_with_unusable_state_sends_nothing(mock_indigo_base, caplog, make):
     with caplog.at_level(logging.WARNING, logger="Plugin"):
-        assert _toggle(ValveHandler(), make(), mock_indigo_base) is None
+        assert _toggle(ValveHandler(), make(), mock_indigo_base) == []  # NothingSentLogged: nothing sent, already logged (#401)
     (message,) = _warnings(caplog)
     assert "no command was sent" in message
 
@@ -121,7 +121,7 @@ def test_valve_toggle_with_unusable_state_sends_nothing(mock_indigo_base, caplog
 def test_valve_toggle_missing_state_sends_nothing(mock_indigo_base):
     class NoState:
         pluginProps = PROPS
-    assert _toggle(ValveHandler(), NoState(), mock_indigo_base) is None
+    assert _toggle(ValveHandler(), NoState(), mock_indigo_base) == []  # NothingSentLogged: nothing sent, already logged (#401)
 
 
 @pytest.mark.parametrize("shown, expected", [(True, "Close"), (False, "Open")])
@@ -147,7 +147,7 @@ def test_every_refused_valve_toggle_is_logged_first_warning_then_info(mock_indig
     dev = _dev(None)
     with caplog.at_level(logging.INFO, logger="Plugin"):
         for _ in range(3):
-            assert _toggle(ValveHandler(), dev, mock_indigo_base) is None
+            assert _toggle(ValveHandler(), dev, mock_indigo_base) == []  # NothingSentLogged: nothing sent, already logged (#401)
     levels = [(r.levelno, r.getMessage()) for r in caplog.records]
     assert [lvl for lvl, _ in levels] == [logging.WARNING, logging.INFO, logging.INFO]
     assert levels[1][1] == 'Toggle on "Thing" was not sent, its on/off state is still unusable'

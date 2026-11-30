@@ -209,7 +209,7 @@ def test_toggle_with_unknown_state_returns_none(mock_indigo_base):
 
     dev = _DevNoState()
     action = _Action(indigo.kDeviceAction.Toggle)
-    assert handler.handle_indigo_action(dev, action) is None
+    assert handler.handle_indigo_action(dev, action) == []  # NothingSentLogged: nothing sent, already logged (#401)
 
 
 def test_toggle_with_none_state_returns_none(mock_indigo_base):
@@ -223,7 +223,7 @@ def test_toggle_with_none_state_returns_none(mock_indigo_base):
 
     dev = _DevNoneState()
     action = _Action(indigo.kDeviceAction.Toggle)
-    assert handler.handle_indigo_action(dev, action) is None
+    assert handler.handle_indigo_action(dev, action) == []  # NothingSentLogged: nothing sent, already logged (#401)
 
 
 def test_unmapped_action_returns_none(mock_indigo_base):

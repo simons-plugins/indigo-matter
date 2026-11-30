@@ -15,7 +15,9 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from .base import ClusterHandler, IndigoDeviceSpec, MatterCommand, base_props, node_endpoint, shown_on_state
+from .base import (
+    ClusterHandler, IndigoDeviceSpec, MatterCommand, NothingSentLogged, base_props, node_endpoint, shown_on_state,
+)
 
 # Cluster identifier — ValveConfigurationAndControl (Matter 1.3 spec §9.6)
 CLUSTER_VALVE = 0x0081
@@ -113,7 +115,9 @@ class ValveHandler(ClusterHandler):
                 indigo_dev, "no command was sent",
                 repeat_message='Toggle on "%s" was not sent, its on/off state is still unusable')
             if currently_on is None:
-                return None  # never guess a water valve's direction from unknown state
+                # never guess a water valve's direction from unknown state; shown_on_state
+                # has logged why, so the plugin must not add a second line (issue #401)
+                return NothingSentLogged()
             command = CMD_CLOSE if currently_on else CMD_OPEN
         else:
             return None

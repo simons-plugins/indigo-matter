@@ -93,6 +93,15 @@ _MATTER_TOGGLE_OUTCOME = ("Matter Toggle was sent; the result follows the device
                           "not what Indigo shows")
 
 
+class NothingSentLogged(list):
+    """What a handler returns when it sends NOTHING and has already told the user why.
+
+    An empty list, so every existing consumer treats it as "no commands"; the plugin tells
+    it apart from a bare ``None``/``[]`` (an action the device does not support, which the
+    plugin must announce) so a press never produces two log lines (issue #401).
+    """
+
+
 def shown_on_state(indigo_dev: Any, outcome: str = _MATTER_TOGGLE_OUTCOME,
                    repeat_message: Optional[str] = None) -> Optional[bool]:
     """The on/off state Indigo SHOWS, or ``None`` when it is not a usable ``bool``.
