@@ -8,8 +8,9 @@ current version is `Info.plist`'s `PluginVersion`.
 - A lock whose "require PIN for remote operation" setting has been switched on in another
   app (Apple Home, for example) refuses every lock and unlock Indigo sends, because Indigo
   sends no PIN, and the log only said "Matter command ... failed" (issue #389). The plugin
-  now reads that setting, logs one warning naming the lock when it finds it on, and adds
-  the explanation to the failure line. The setting is only read: the plugin never changes
+  now reads that setting and logs one warning naming the lock, once per plugin start and
+  again if the setting is switched off and back on. A note about the setting is also added
+  to that lock's command-failure line. The setting is only read: the plugin never changes
   it and never offers it, so turn it off in the app that turned it on. Not verified on a
   real lock yet.
 

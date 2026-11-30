@@ -49,10 +49,17 @@ _LOCK_STATE_NOT_FULLY_LOCKED = 0
 
 
 def pin_required_message(lock_name: str) -> str:
-    """The one explanation of a PIN-requiring lock, used by the warning and the failure line."""
+    """The one-time WARNING for a lock found to require a PIN for remote operation."""
     return (f'The lock "{lock_name}" requires a PIN for remote operation, and Indigo sends no PIN, '
             "so lock and unlock from Indigo will be refused. Turn that setting off in the app "
             "that turned it on.")
+
+
+#: Appended to a command-failure line for such a lock. Worded as a standing fact, not as
+#: the cause: the failure may be anything (a downed matter-server included).
+PIN_FAILURE_NOTE = ("Note: this lock is set to require a PIN for remote operation and Indigo sends none, "
+                    "which on its own makes lock and unlock fail. Turn that setting off in the app "
+                    "that turned it on.")
 
 
 def _as_bool(value: Any) -> Optional[bool]:
@@ -73,8 +80,10 @@ class DoorLockHandler(ClusterHandler):
     CMD_UNLOCK = "UnlockDoor"
 
     def __init__(self) -> None:
-        # Indigo device id -> last known RequirePinForRemoteOperation. In memory only,
-        # rebuilt from the snapshot at start-up; a device missing here is "unknown".
+        # Indigo device id -> last known RequirePinForRemoteOperation. In memory only.
+        # Filled from the node snapshot or a live report; a lock that was unreachable at
+        # start-up is primed by _prime_settings_only, which skips 0x0033, so it stays
+        # "unknown" (absent here) until it reconnects or reports.
         self._require_pin: dict[int, bool] = {}
 
     def create_indigo_devices(self, node: Any, endpoint: Any) -> list[IndigoDeviceSpec]:
@@ -110,6 +119,11 @@ class DoorLockHandler(ClusterHandler):
     def attributes_to_subscribe(self) -> list[int]:
         return [ATTR_LOCK_STATE, ATTR_REQUIRE_PIN_FOR_REMOTE_OPERATION, *self.SETTING_STATES]
 
+    def forget(self, dev_id: int) -> None:
+        """Drop what is remembered for a device (its node was replaced: the new node
+        may not expose 0x0033, and the old node's True must not outlive it)."""
+        self._require_pin.pop(dev_id, None)
+
     def requires_pin(self, indigo_dev: Any) -> bool:
         """True only on positive knowledge that this lock requires a PIN for remote operation."""
         return self._require_pin.get(indigo_dev.id, False)
@@ -117,7 +131,12 @@ class DoorLockHandler(ClusterHandler):
     def _note_require_pin(self, indigo_dev: Any, value: Any) -> None:
         known = _as_bool(value)
         if known is None:
-            return  # null/unparseable is "unknown": leave earlier knowledge alone, as LockState null does
+            # Not a bool (a null is dropped upstream by device_sync._drop_null): unknown,
+            # earlier knowledge kept.
+            logging.getLogger("Plugin").debug(
+                'lock "%s": ignoring unparseable RequirePinForRemoteOperation value %r',
+                indigo_dev.name, value)
+            return
         was_known_true = self._require_pin.get(indigo_dev.id, False)
         self._require_pin[indigo_dev.id] = known
         if known and not was_known_true:

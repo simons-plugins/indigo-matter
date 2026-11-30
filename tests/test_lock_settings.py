@@ -16,9 +16,8 @@ from the lock).
 """
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
