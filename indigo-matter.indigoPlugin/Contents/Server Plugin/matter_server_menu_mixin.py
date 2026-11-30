@@ -212,7 +212,7 @@ class MatterServerMenuMixin:
                 "matter-server installed, pinned to node at %s, and restarting onto the "
                 "new version — it reconnects automatically.", sp.resolved_bin_dir,
             )
-            self._resume_matter_connection()
+            self._retry_matter_connection()
         except Exception as exc:  # pylint: disable=broad-except
             # Absorbing: anything after npm returns — the prefs save, the
             # ServerProcess rebuild, the restart. Safe because this runs on a
@@ -257,26 +257,60 @@ class MatterServerMenuMixin:
         self._install_thread.start()
         return (True, valuesDict)
 
-    def _resume_matter_connection(self) -> None:
-        """Bring a HALTED matter-server connection back after the user fixed the cause (#403).
+    def _retry_matter_connection(self) -> None:
+        """Get the matter-server connection going again, now, after a restart or install (#403).
 
-        Called from the points where that is plausible: the Restart menu and a
-        finished install/update. A no-op unless the client is halted (a healthy or
-        retrying one needs nothing). The client lives on the asyncio loop and
-        these callers on an Indigo or install thread, so the work is handed over
-        with ``runtime.submit``, exactly like every other call into the client.
+        Called from the points where the user has just fixed or restarted the
+        server: the Restart menu and a finished install/update. Two cases:
+
+        * **Halted**: nothing retries a halt on its own, so start a fresh run loop
+          (``resume_and_run``).
+        * **Not connected and retrying**: a flapping server has grown the wait
+          between attempts to 30 s and the client would sleep out the rest of it
+          silently, so cut it short (``retry_now``; it returns False when there is
+          no wait to cut). Skipped while connected: a poke left armed on a live
+          connection would skip the NEXT, unrelated backoff, which for a restart
+          that is about to drop the socket is the one wait that should stay. Inside
+          the expected-restart window this is one early attempt that is refused
+          quietly (debug) and then backs off from 1 s again — not a burst.
+
+        The client lives on the asyncio loop and these callers on an Indigo or
+        install thread, so the halted case is handed over with ``runtime.submit``
+        (``retry_now`` is thread-safe by itself).
+
+        Never raises: on the install thread an escape would be reported as an
+        install failure, and in the menu as a raw Indigo traceback dialog.
         """
-        matter = self.matter
-        # `is True`: a halted flag that is anything but a real bool is not a halt.
-        if matter is None or self.runtime is None or getattr(matter, "halted", False) is not True:
-            return
-        self.logger.info("matter-server was restarted — retrying the halted connection")
         try:
-            run_future = self.runtime.submit(matter.resume_and_run())
+            matter = self.matter
+            if matter is None or self.runtime is None:
+                return
+            # `is True`: a halted flag that is anything but a real bool is not a halt.
+            if getattr(matter, "halted", False) is True:
+                self._resume_halted_matter_connection(matter)
+            elif getattr(matter, "connected", False) is not True:
+                self.logger.debug("matter-server restart: cut the reconnect wait short -> %s",
+                                  matter.retry_now())
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: the retry is a courtesy after a restart that already
+            # happened; its failure must not turn a successful install or restart
+            # into a reported failure. Said loudly, not swallowed.
+            self.logger.warning("could not retry the matter-server connection (%s); reload the "
+                                "plugin instead", exc, exc_info=True)
+
+    def _resume_halted_matter_connection(self, matter: Any) -> None:
+        self.logger.info("matter-server restart requested — retrying the halted connection")
+        coro = matter.resume_and_run()
+        try:
+            run_future = self.runtime.submit(coro)
         except RuntimeError as exc:
+            coro.close()   # never awaited: would warn "coroutine was never awaited"
             self.logger.warning("could not retry the halted matter-server connection (%s); "
                                 "reload the plugin instead", exc)
             return
+        # A False result (closing / already resumed / refused) says so itself, from
+        # inside resume_and_run, so the "retrying" line above is never left standing
+        # over a retry that did not happen.
         run_future.add_done_callback(self._log_run_future)
 
     def menuRestartMatterServer(self):  # noqa: N802
@@ -317,7 +351,7 @@ class MatterServerMenuMixin:
             return
         if restarted:
             self.logger.info("matter-server restart requested")
-            self._resume_matter_connection()
+            self._retry_matter_connection()
         elif reloaded is None:
             self._restart_expected_until = 0.0
             self.logger.error(

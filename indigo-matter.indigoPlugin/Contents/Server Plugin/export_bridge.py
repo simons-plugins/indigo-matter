@@ -65,6 +65,7 @@ import ct_learner
 import export_catalog
 import export_handlers
 from bridge_client import TERMINAL_ATTACH_ERRORS, BridgeClient, attach_timeout_for
+from ws_json_client import MIN_HEALTHY_UPTIME
 # Re-exported for existing callers of export_bridge.<name> — describe_fabric is
 # used by pairing_menu_mixin.py/pairing_page.py/plugin.py; the rest are used by
 # tests poking module internals directly. All moved to bridge_health.py with
@@ -546,11 +547,16 @@ class ExportBridge:
         version-skew halt is fail-closed
         (``bridge_client.ClientHalted``) and nothing else in this engine revives
         a halted client: :meth:`ws_json_client.WsJsonClient.resume` only clears
-        the latch and its own docstring says the caller must start a fresh
-        ``run()`` task, and :meth:`start` no-ops while ``self.client is not
+        the latch and the caller must start a fresh ``run()`` task, and :meth:`start` no-ops while ``self.client is not
         None`` regardless of its state. So the prescribed remedy used to leave
         the user stuck until a full plugin reload — this is the seam that fixes
         that.
+
+        Why it replaces the client instead of calling
+        :meth:`ws_json_client.WsJsonClient.resume_and_run` (what matter-server
+        does): :meth:`start` rebuilds the client with every bridge callback and
+        provider wired afresh, and is the path the empty→non-empty transition
+        already exercises.
 
         Returns ``False`` (no-op) unless the live client is halted for a reason
         in :data:`REVIVABLE_HALT_REASONS`. When it is: drop the halted client,
@@ -2306,6 +2312,16 @@ class ExportBridge:
             return
         self._unreachable_reported = True
         self._bridge_drift_reported = False   # the outage ends the streak: the next attach says it again
+        dropped_after = getattr(self.client, "dropped_after", None)
+        if isinstance(dropped_after, (int, float)):
+            # It answered every cycle (hello, attach) and then dropped: "not
+            # responding" would be wrong, and the node being installed is not in doubt.
+            self._logger.warning(
+                "Matter bridge: the bridge node keeps dropping the connection within %d s of "
+                "connecting (%d times in a row). Indigo devices and inbound Matter control are "
+                "unaffected; exported accessories will show as unavailable.%s",
+                MIN_HEALTHY_UPTIME, attempts, self._agent_diagnosis())
+            return
         self._logger.warning(
             "Matter bridge: the bridge node is not responding after %d attempts on port %s. "
             "Indigo devices and inbound Matter control are unaffected; exported accessories "

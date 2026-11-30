@@ -65,6 +65,7 @@ from pairing_menu_mixin import PairingMenuMixin
 import protocol
 from protocol import MatterWrite, Protocol
 from server_process import BACKUP_MENU, INSTALL_MENU, ServerProcess, version_drift
+from ws_json_client import MIN_HEALTHY_UPTIME
 
 from plugin_constants import (
     COMMAND_TIMEOUT, MAX_RESUBSCRIBE_ATTEMPTS, NODE_TOMBSTONES_PREF, ON_TIME_RETIRED_PREF,
@@ -996,6 +997,17 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 self.matter.rearm_failure_diagnostic()
             return
         tail = sp.tail_error_log()
+        dropped_after = getattr(self.matter, "dropped_after", None)
+        if isinstance(dropped_after, (int, float)):
+            # It connected and handshook every cycle, then dropped within
+            # MIN_HEALTHY_UPTIME: "not responding" and "may not be installed" would
+            # send the user to reinstall a server that is plainly there.
+            self.logger.error(
+                "matter-server keeps dropping the connection within %d s of connecting (%d times "
+                "in a row).%s", MIN_HEALTHY_UPTIME, attempts,
+                f" Recent matter-server errors:\n{tail}" if tail else
+                " Its error log is empty; check ~/Library/Logs/indigo-matter/matter-server.log")
+            return
         if tail:
             # describe_fatal_cause() is a single quick `ps -p` at most — cheap enough
             # to do inline, same as the tail_error_log() file read just above.
@@ -1066,7 +1078,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             return
         if self.matter is not None and not self.matter.connected:
             ticks = getattr(self, "_disconnect_ticks", 0) + 1
-            self._disconnect_ticks = ticks
+            # A halt does not count: the minute is counted from the revival, else
+            # `ticks == 4` below could never match again after a long halt.
+            self._disconnect_ticks = 0 if self.matter.halted else ticks
             # debug each ~15s tick, but warn once it's been down ~1 min so a
             # never-connecting matter-server is visible in the log, not buried.
             if self.matter.halted:
@@ -1076,11 +1090,16 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 # disconnected, so the halt can land at any tick.
                 if not self._matter_halted_reported:
                     self._matter_halted_reported = True
+                    # Restart/install only exist for a server this plugin manages.
+                    managed = getattr(self, "server_process", None) is not None
+                    way_back = (
+                        "Once the cause is fixed, Plugins ▸ Matter ▸ Restart the Matter controller "
+                        "(or a finished install/update) tries again" if managed
+                        else "Once the cause is fixed, restart matter-server yourself, then reload the plugin")
                     self.logger.warning(
                         "matter-server connection is HALTED (%s) and will not retry on its own; "
-                        "see the earlier error. Once the cause is fixed, Plugins ▸ Matter ▸ "
-                        "Restart the Matter controller tries again (so does a reload of the plugin)",
-                        self.matter.halted_reason or "no reason recorded")
+                        "see the earlier error. %s",
+                        self.matter.halted_reason or "no reason recorded", way_back)
             else:
                 self._matter_halted_reported = False
                 if ticks == 4:
