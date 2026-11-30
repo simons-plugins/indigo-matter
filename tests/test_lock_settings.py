@@ -16,6 +16,8 @@ from the lock).
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import asyncio
 
 import pytest
@@ -279,13 +281,15 @@ def test_a_null_or_junk_value_never_becomes_a_state():
 def test_lock_state_handling_is_unchanged():
     handler = DoorLockHandler()
     assert handler.on_attribute_update(_Dev({}), 0x0000, 1) == {"onOffState": True, "lockState": "locked"}
-    assert handler.on_attribute_update(_Dev({}), 0x0033, True) == {}      # RequirePin: ignored
+    # RequirePin (0x0033) is status only: no state write (see test_lock_requires_pin.py)
+    assert handler.on_attribute_update(SimpleNamespace(id=1, name="Lock", states={}), 0x0033, True) == {}
 
 
 def test_the_handler_subscribes_to_the_setting_attributes():
     wanted = DoorLockHandler().attributes_to_subscribe()
     assert {0x0000, 0x0023, 0x0030, 0x0031} <= set(wanted)
-    assert 0x0033 not in wanted and 0x0025 not in wanted
+    assert 0x0025 not in wanted
+    assert 0x0033 in wanted            # read for status only (#389), never offered as a setting
 
 
 # ===========================================================================
