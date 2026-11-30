@@ -3,6 +3,29 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.7 — Actions that do nothing now say so (issue #401)
+
+- An action a Matter device does not support (for example a colour action on a plain
+  switch) used to vanish without a log line. It now logs a warning:
+  `"<device>" does not support <action>; nothing was sent`. A water valve's Toggle with an
+  unknown on/off state keeps its own, more specific line; there is still one line per press.
+- A command that could not be built (a device the plugin has not set up against a Matter
+  node yet, or a value that is not a number) used to reach Indigo as a bare traceback. It now
+  logs an error naming the device and the action; the unexpected cases include the traceback.
+  This covers the device and thermostat action callbacks.
+- When matter-server reports the device's own Matter status for a refused command, that
+  status number (and cluster status) is now part of the error text.
+- When the Edit Device dialog's setting write is refused by the device and the read-back
+  still shows the old value, the message now says what the device answered (for example
+  `Status 136`). The read-back is still what decides whether a setting was applied.
+- Request Status / Energy Update skipped because the plugin is still starting, or the device
+  has no node yet, is now a warning rather than a debug line; the unsupported Beep button is
+  logged at info, naming the device.
+
+Not verified on hardware: all of this was checked with the test suite only. Whether
+matter-server can return a refused cluster command (not an attribute write) as a normal
+result with a status is still unobserved, so nothing handles that shape.
+
 ## 2026.39.6 — A flapping server is reported, and a halted connection can recover
 
 - A matter-server (or bridge) that sent one message and then dropped, over and over, used
