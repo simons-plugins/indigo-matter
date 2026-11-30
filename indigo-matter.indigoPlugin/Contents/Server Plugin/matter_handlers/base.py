@@ -80,9 +80,12 @@ def node_endpoint(indigo_dev: Any) -> tuple[int, int]:
     return node_id, endpoint_id
 
 
-#: Devices already warned about this plugin run (issue #367) — one warning per
-#: device, not one per button press. Module-level because the helper has no
-#: access to DeviceSync; keyed on the Indigo device id.
+#: Devices already warned about this plugin run (issues #367, #384) — one warning
+#: per device, not one per button press. Shared by every Toggle path that goes
+#: through ``shown_on_state`` (on/off, lock, fan, valve). A device leaves the set
+#: as soon as ``shown_on_state`` reads a real bool for it, so a later bad episode
+#: warns again. Module-level because the helper has no access to DeviceSync;
+#: keyed on the Indigo device id.
 TOGGLE_FALLBACK_WARNED: set = set()
 
 
@@ -90,43 +93,56 @@ _MATTER_TOGGLE_OUTCOME = ("Matter Toggle was sent; the result follows the device
                           "not what Indigo shows")
 
 
-def shown_on_state(indigo_dev: Any, outcome: str = _MATTER_TOGGLE_OUTCOME) -> Optional[bool]:
+def shown_on_state(indigo_dev: Any, outcome: str = _MATTER_TOGGLE_OUTCOME,
+                   repeat_message: Optional[str] = None) -> Optional[bool]:
     """The on/off state Indigo SHOWS, or ``None`` when it is not a usable ``bool``.
 
     The one place that decides whether ``onState`` can be trusted for a Toggle
     (issues #367, #384): only a real ``bool`` counts. A missing state, ``None``,
     ``"false"`` or ``1`` must never be guessed at by truthiness, and a property
     that raises (including an AttributeError from inside it) is unusable too.
-    Every ``None`` result logs a WARNING once per device, ending with
-    ``outcome`` so the message says what the caller did instead.
+    Every ``None`` result logs a WARNING the first time for a device, ending with
+    ``outcome`` so the message says what the caller did instead. A later unusable
+    read logs nothing, or ``repeat_message`` (one ``%s`` for the device name) at
+    INFO when given: for a caller that sends no command, where silence would leave
+    the user with neither a command nor a log line. A usable read forgets the
+    device, so the next bad episode warns again.
     """
     try:
         shown_on = indigo_dev.onState
     except Exception as exc:  # pylint: disable=broad-except
         # Absorbing: any failure reading the shown state. Safe because every
         # caller takes a defined fallback and the failure is warned about.
-        _warn_unusable_state(indigo_dev, f"reading onState raised {exc!r}", outcome)
+        _warn_unusable_state(indigo_dev, f"reading onState raised {exc!r}", outcome, repeat_message)
         return None
     if not isinstance(shown_on, bool):
-        _warn_unusable_state(indigo_dev, f"onState is {shown_on!r}", outcome)
+        _warn_unusable_state(indigo_dev, f"onState is {shown_on!r}", outcome, repeat_message)
         return None
+    TOGGLE_FALLBACK_WARNED.discard(_device_key(indigo_dev)[0])
     return shown_on
 
 
-def _warn_unusable_state(indigo_dev: Any, problem: str, outcome: str) -> None:
+def _device_key(indigo_dev: Any) -> tuple[Any, str]:
+    """``(key, name)`` for the warn-once memory; never raises."""
+    try:
+        return indigo_dev.id, indigo_dev.name
+    except Exception:  # pylint: disable=broad-except
+        # Absorbing: bookkeeping must never be the thing that fails a Toggle.
+        return ("obj", id(indigo_dev)), "<unknown device>"
+
+
+def _warn_unusable_state(indigo_dev: Any, problem: str, outcome: str,
+                         repeat_message: Optional[str] = None) -> None:
     """Warn (once per device) that Toggle had no usable shown state."""
     log = logging.getLogger("Plugin")
-    try:
-        key = indigo_dev.id
-        name = indigo_dev.name
-    except Exception:  # pylint: disable=broad-except
-        # Absorbing: the warning must never be the thing that fails a Toggle.
-        key, name = ("obj", id(indigo_dev)), "<unknown device>"
+    key, name = _device_key(indigo_dev)
     if key not in TOGGLE_FALLBACK_WARNED:
         TOGGLE_FALLBACK_WARNED.add(key)
         log.warning(
             'Toggle "%s": no usable on/off state to toggle from (%s), so %s',
             name, problem, outcome)
+    elif repeat_message:
+        log.info(repeat_message, name)
 
 
 def toggle_command_name(indigo_dev: Any) -> str:

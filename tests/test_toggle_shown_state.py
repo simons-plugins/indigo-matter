@@ -38,7 +38,8 @@ def _dev(on_state, type_id="matterFan"):
                            onState=on_state, brightness=0)
 
 
-# "false" and 1 are the values truthiness gets wrong ("false" reads as on; 1 as on).
+# Non-bool values are never trusted: "false" and 1 are what truthiness gets wrong, 0 and None
+# are here so a falsy value is not mistaken for a real "off".
 BAD_STATES = [
     pytest.param(lambda: _dev("false"), id="string-false"),
     pytest.param(lambda: _dev(1), id="int-1"),
@@ -70,7 +71,6 @@ def test_lock_toggle_with_unusable_state_sends_lockdoor(mock_indigo_base, caplog
     with caplog.at_level(logging.WARNING, logger="Plugin"):
         cmd = _toggle(DoorLockHandler(), make(), mock_indigo_base)
     assert cmd.command == "LockDoor"
-    assert cmd.command != "Toggle"
     (message,) = _warnings(caplog)
     assert "LockDoor was sent" in message
     assert "Matter Toggle" not in message  # the warning must not claim a Toggle went out
@@ -127,3 +127,36 @@ def test_valve_toggle_missing_state_sends_nothing(mock_indigo_base):
 @pytest.mark.parametrize("shown, expected", [(True, "Close"), (False, "Open")])
 def test_valve_toggle_real_bools_resolve(mock_indigo_base, shown, expected):
     assert _toggle(ValveHandler(), _dev(shown), mock_indigo_base).command == expected
+
+
+# --- the warn-once memory resets, and a refused valve press is never silent ---
+def test_a_real_bool_resets_the_warning_so_a_later_bad_episode_warns_again(mock_indigo_base, caplog):
+    dev = _dev("false")
+    with caplog.at_level(logging.WARNING, logger="Plugin"):
+        _toggle(FanControlHandler(), dev, mock_indigo_base)
+        _toggle(FanControlHandler(), dev, mock_indigo_base)
+        assert len(_warnings(caplog)) == 1
+        dev.onState = True                      # state recovered
+        _toggle(FanControlHandler(), dev, mock_indigo_base)
+        dev.onState = "false"                   # a second, separate episode
+        _toggle(FanControlHandler(), dev, mock_indigo_base)
+    assert len(_warnings(caplog)) == 2
+
+
+def test_every_refused_valve_toggle_is_logged_first_warning_then_info(mock_indigo_base, caplog):
+    dev = _dev(None)
+    with caplog.at_level(logging.INFO, logger="Plugin"):
+        for _ in range(3):
+            assert _toggle(ValveHandler(), dev, mock_indigo_base) is None
+    levels = [(r.levelno, r.getMessage()) for r in caplog.records]
+    assert [lvl for lvl, _ in levels] == [logging.WARNING, logging.INFO, logging.INFO]
+    assert levels[1][1] == 'Toggle on "Thing" was not sent, its on/off state is still unusable'
+
+
+def test_lock_and_fan_repeats_stay_silent_because_they_send_a_command(mock_indigo_base, caplog):
+    with caplog.at_level(logging.INFO, logger="Plugin"):
+        for handler in (DoorLockHandler(), FanControlHandler()):
+            base.TOGGLE_FALLBACK_WARNED.clear()
+            for _ in range(3):
+                _toggle(handler, _dev("false"), mock_indigo_base)
+    assert [r.levelno for r in caplog.records] == [logging.WARNING, logging.WARNING]

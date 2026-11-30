@@ -94,8 +94,10 @@ class ValveHandler(ClusterHandler):
     def handle_indigo_action(self, indigo_dev: Any, action: Any) -> Optional[MatterCommand]:
         """Translate an Indigo device action to a Matter Open or Close command.
 
-        Toggle resolves the current valve state from the device's ``onOffState``
-        and sends the opposite command — same pattern as on_off.py.
+        Toggle resolves the shown on/off state and sends the opposite command.
+        Unlike on/off (which falls back to Matter ``Toggle``), a valve sends
+        NOTHING when that state is not a real bool: every such press is logged
+        (a WARNING the first time, then INFO) because no command goes out.
         """
         import indigo  # provided by the Indigo runtime (and the test mock)
         node_id, endpoint_id = node_endpoint(indigo_dev)
@@ -106,8 +108,10 @@ class ValveHandler(ClusterHandler):
         elif device_action == indigo.kDeviceAction.TurnOff:
             command = CMD_CLOSE
         elif device_action == indigo.kDeviceAction.Toggle:
-            # Resolve toggle from current on/off state (relay pattern from on_off.py)
-            currently_on = shown_on_state(indigo_dev, "no command was sent")
+            # Resolve toggle from the shown on/off state; no fallback command exists.
+            currently_on = shown_on_state(
+                indigo_dev, "no command was sent",
+                repeat_message='Toggle on "%s" was not sent, its on/off state is still unusable')
             if currently_on is None:
                 return None  # never guess a water valve's direction from unknown state
             command = CMD_CLOSE if currently_on else CMD_OPEN
