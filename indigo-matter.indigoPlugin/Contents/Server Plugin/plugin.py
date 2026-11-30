@@ -1655,9 +1655,11 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         Caught and logged rather than left to escape into
         ``RemovedStateLog._persist``, which is deliberately silent for the same
         reason ``SurveyLog._persist`` is (issue #308: the caller supplies the
-        save hook and logs there). A failure here is cosmetic — the affected
-        device(s) simply reprint their removed-state INFO once more on the
-        next rebuild — which is why WARNING rather than anything louder.
+        save hook and logs there). A failure here is minor — the affected
+        device(s) reprint their removed-state INFO once more on the next
+        rebuild and, since issue #402, may re-create a state removed last run
+        (moving ``lastSuccessfulComm``) at the next restart — which is why
+        WARNING rather than anything louder.
         """
         try:
             self.pluginPrefs[REMOVED_STATE_LOG_PREF] = blob
@@ -1666,7 +1668,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # bookkeeping must never sink a device rebuild
             self.logger.warning(
                 "Matter: could not save the removed-state log (%s) — the affected "
-                "device(s) will reprint their state-removal notice on the next rebuild.", exc)
+                "device(s) will reprint their state-removal notice on the next rebuild and may "
+                "re-create a removed state at the next restart.", exc)
 
     def getDeviceStateList(self, dev):  # noqa: N802
         """Build this device's states from what the DEVICE says it implements.
@@ -1684,7 +1687,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         Unlike ConfigUI fields — static XML per type, no runtime injection —
         states CAN be built per device, which is what this does.
 
-        Three rules, all load-bearing:
+        Four rules, all load-bearing:
 
         * The parent's list is Indigo's live internal cache for the type, not a
           copy. Returning a filtered ``indigo.List`` leaves it untouched;
@@ -1692,12 +1695,25 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
           XML serialiser.
         * Only a positive NO removes a state — see
           ``device_settings.unimplemented_states``. Unknown keeps it.
+        * While a setting's answer is unknown, a state this device does not
+          currently hold and that a positive NO removed last time (the persisted
+          ``removed_state_log``) is not re-created (issue #402). Otherwise a unit
+          that lacks the attribute would gain the state at every start (cold
+          cache), then lose it again at the first reconcile, and the write that
+          follows the re-declare moves ``lastSuccessfulComm``. This never
+          withdraws a state the device holds; the first reconcile settles the
+          answer from real evidence. Once every answer is known and nothing is
+          removed the device's log entry is dropped: carrying already requires
+          the device not to hold the state, so a stale entry could suppress a
+          state for at most one cold-start window, and dropping it is housekeeping.
         * Anything unexpected keeps the whole list. A device that fails to build
           its states is far worse than a spurious 0.
         """
         states = super().getDeviceStateList(dev)
         try:
-            absent = device_settings.unimplemented_states(
+            # ONE read for both answers: the cache is lock-free, and two reads
+            # could straddle a reconcile and disagree.
+            absent, unknown = device_settings.classify_states(
                 dev.deviceTypeId,
                 self._setting_attribute_list_lookup(dict(dev.pluginProps)))
         except Exception as exc:  # pylint: disable=broad-except
@@ -1709,13 +1725,15 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # fails open, the sole symptom would be #190 quietly not working.
             self.logger.exception(exc)
             return states
-        if not absent or states is None:
+        if not absent and not unknown:
+            self._forget_stale_removals(dev)
+        carried = self._carried_over_removals(dev, unknown)
+        if (not absent and not carried) or states is None:
             return states
         drop = {setting.key: setting for setting in absent}
         kept = indigo.List()
         removed = []
         unreadable = 0
-        total = len(states)
         for state in states:
             try:
                 key = state["Key"]
@@ -1726,6 +1744,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 continue
             if key in drop:
                 removed.append(key)
+            elif key in carried:
+                continue
             else:
                 kept.append(state)
         if unreadable:
@@ -1736,7 +1756,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # Indigo could rename it and this is the only warning anyone gets.
             self.logger.warning(
                 'device "%s": %d of %d state entries could not be read, so the Matter '
-                "capability filter was not applied to them", dev.name, unreadable, total)
+                "capability filter was not applied to them", dev.name, unreadable, len(states))
         if removed:
             # Logged once per distinct ANSWER, not once per evaluation (issue
             # #312). The filtering above is correct to re-run on every rebuild
@@ -1750,8 +1770,12 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # does not. `None` (not wired — only possible if getDeviceStateList
             # runs before startup finishes) fails open to the old behaviour
             # rather than silently going quiet.
+            #
+            # A carried-over key (issue #402) is not part of this answer: it is
+            # not named in the line. It IS part of what is recorded, so the next
+            # cold start carries it again.
             log = getattr(self, "removed_state_log", None)
-            fingerprint = device_settings.RemovedStateLog.fingerprint(removed)
+            fingerprint = device_settings.RemovedStateLog.fingerprint(removed + list(carried))
             if log is None or log.should_log(dev.id, fingerprint):
                 # INFO, and worth it: a state disappearing silently breaks any
                 # trigger or control page bound to it, with nothing in the log to
@@ -1759,8 +1783,10 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 #
                 # Frequency: NOT at device start — deviceStartComm forces a rebuild
                 # before the first reconcile has run, so the cache is cold, every
-                # answer is unknown and nothing is removed. The line comes from the
-                # first _refresh_state_lists after that reconcile, and thereafter
+                # answer is unknown and nothing is removed (a state an earlier
+                # positive NO withdrew is merely not re-created, silently). The
+                # line comes from the first _refresh_state_lists after that
+                # reconcile, and thereafter
                 # when a node's AttributeLists change OR the pass created a device
                 # (the refresh covers the whole node, so a new sibling reprints this
                 # for the devices already filtered). Indigo also rebuilds when an
@@ -1774,6 +1800,52 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 if log is not None:
                     log.record(dev.id, fingerprint)
         return kept
+
+    def _carried_over_removals(self, dev, unknown) -> dict:
+        """States to keep declining while their answer is unknown (issue #402).
+
+        A state qualifies only if (a) its setting's answer is unknown, (b) the
+        persisted ``removed_state_log`` says a positive NO removed it last time,
+        and (c) the device does not currently hold it. (c) is what keeps ADR-0003
+        literal: a state the device holds is never withdrawn on unknown.
+
+        Fails open: no log, a raising lookup or unreadable ``dev.states`` all
+        mean "carry nothing", i.e. the state is kept, as before.
+        """
+        if not unknown:
+            return {}
+        try:
+            log = getattr(self, "removed_state_log", None)
+            if log is None:
+                return {}
+            previous = log.last_removed(dev.id)
+            if not previous:
+                return {}
+            held = dev.states
+            return {setting.key: setting for setting in unknown
+                    if setting.key in previous and setting.key not in held}
+        except Exception as exc:  # pylint: disable=broad-except
+            # fail open: keep the state
+            self.logger.debug("could not consult the removed-state log for device %s: %s",
+                              getattr(dev, "id", "?"), exc)
+            return {}
+
+    def _forget_stale_removals(self, dev) -> None:
+        """Every answer is known and nothing is removed: drop the device's entry (#402).
+
+        Housekeeping. Carrying requires the device not to hold the state, so a
+        stale entry (a unit that later gains the attribute, e.g. a firmware
+        update) could suppress a state for at most one cold-start window; this
+        keeps the entry from outliving its evidence.
+        """
+        try:
+            log = getattr(self, "removed_state_log", None)
+            if log is not None:
+                log.forget(dev.id)
+        except Exception as exc:  # pylint: disable=broad-except
+            # bookkeeping must never sink a device rebuild
+            self.logger.debug("could not forget the removed-state entry for device %s: %s",
+                              getattr(dev, "id", "?"), exc)
 
     def getDeviceConfigUiValues(self, pluginProps, typeId, devId):  # noqa: N802
         """Seed the Edit Device dialog with this device's CURRENT settings.
@@ -2254,11 +2326,15 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             self.device_sync.apply_states(
                 dev.id,
                 [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
-                 {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}])
+                 {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+                # a placeholder is not evidence the node is reachable (issue #402)
+                clear_error=False)
         except Exception as exc:  # pylint: disable=broad-except
             # cosmetic, must not break device start
             #
-            # Absorbing: any failure of the placeholder write itself. Safe —
+            # Absorbing: a refused state write is caught and logged at WARNING inside
+            # _write_keeping_error (clear_error=False), so only a lookup or
+            # bookkeeping failure reaches here. Safe —
             # and note this is the ONE half of this method that is genuinely
             # cosmetic. The guard above is not: its failure can destroy a real
             # reading, which is why it no longer swallows (2026.29.7). Here the
@@ -2289,9 +2365,16 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         """
         try:
             self.device_sync.apply_states(
-                dev.id, [{"key": "onTime", "value": 0, "uiValue": "<unused>"}])
+                dev.id, [{"key": "onTime", "value": 0, "uiValue": "<unused>"}],
+                # a placeholder is not evidence the device is reachable, and once
+                # it is in place this writes nothing (issue #402)
+                clear_error=False)
         except Exception as exc:  # pylint: disable=broad-except
             # cosmetic, must not break device start
+            #
+            # Absorbing: a refused state write is caught and logged at WARNING inside
+            # _write_keeping_error (clear_error=False), so only a lookup or
+            # bookkeeping failure reaches here.
             self.logger.debug("could not flag retired onTime state for %s: %s", dev.id, exc)
 
     def deviceStopComm(self, dev):  # noqa: N802

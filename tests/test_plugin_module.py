@@ -556,7 +556,7 @@ def test_prime_retired_on_time_state_writes_zero_and_unused_uivalue(plugin_cls):
     dev = SimpleNamespace(id=42)
     plugin_cls._prime_retired_on_time_state(stub, dev)
     stub.device_sync.apply_states.assert_called_once_with(
-        42, [{"key": "onTime", "value": 0, "uiValue": "<unused>"}])
+        42, [{"key": "onTime", "value": 0, "uiValue": "<unused>"}], clear_error=False)
 
 
 def test_prime_retired_on_time_state_never_raises(plugin_cls):
@@ -617,15 +617,16 @@ def test_prime_absent_node_energy_state_writes_zero_and_no_meter_uivalue(
     plugin_cls._prime_absent_node_energy_state(stub, dev)
     stub.device_sync.apply_states.assert_called_once_with(
         42, [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
-             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}])
+             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+        clear_error=False)
 
 
 def test_prime_absent_node_energy_state_reprimes_an_already_flagged_device(
         plugin_cls, mock_indigo_base):
     """A device already carrying the '<no meter>' placeholder is exactly the
     'no real reading yet' case the evidence check must still pass through —
-    re-priming it is harmless/idempotent (same value, same uiValue) and must
-    not itself be mistaken for a real reading."""
+    re-priming it is a no-op in device_sync (issue #402: unchanged, so not written)
+    and must not itself be mistaken for a real reading."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
     mock_indigo_base.devices = {
@@ -636,7 +637,8 @@ def test_prime_absent_node_energy_state_reprimes_an_already_flagged_device(
     plugin_cls._prime_absent_node_energy_state(stub, dev)
     stub.device_sync.apply_states.assert_called_once_with(
         42, [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
-             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}])
+             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+        clear_error=False)
 
 
 def test_prime_absent_node_energy_state_skips_a_device_with_a_real_reading(
@@ -687,7 +689,8 @@ def test_prime_absent_node_energy_state_primes_when_the_evidence_read_fails(
     plugin_cls._prime_absent_node_energy_state(stub, dev)
     stub.device_sync.apply_states.assert_called_once_with(
         42, [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
-             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}])
+             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+        clear_error=False)
 
 
 def test_prime_absent_node_energy_state_is_overwritten_by_a_real_reading(
@@ -705,7 +708,7 @@ def test_prime_absent_node_energy_state_is_overwritten_by_a_real_reading(
     states: dict = {}
 
     class _RecordingDeviceSync:
-        def apply_states(self, dev_id, kv):
+        def apply_states(self, dev_id, kv, **_kwargs):
             for item in kv:
                 states[item["key"]] = item["value"]
 
@@ -2691,6 +2694,207 @@ def test_a_deleted_device_is_forgotten_by_the_removed_state_log(
     plugin.deviceDeleted(dev)
 
     assert plugin.removed_state_log.should_log(7, "startUpOnOff")
+
+
+# ===========================================================================
+# issue #402 follow-up — a state a positive NO already withdrew is not
+# re-created while the answer is unknown (cold cache at device start).
+# ===========================================================================
+
+def _held(dev, *keys):
+    """Give a stand-in device the states it currently holds on the server."""
+    dev.states = {key: 0 for key in keys}
+    return dev
+
+
+def _log_blob(plugin):
+    return plugin.removed_state_log.to_json()
+
+
+def _cold_plugin(plugin_cls, mock_indigo_base, mock_logger, persisted=("startUpOnOff",), dev_id=7):
+    """Nothing known (cold AttributeList cache) and a persisted earlier NO."""
+    plugin = _state_list_plugin(plugin_cls, mock_indigo_base, mock_logger, {})
+    if persisted:
+        plugin.removed_state_log.record(
+            dev_id, device_settings.RemovedStateLog.fingerprint(persisted))
+    return plugin
+
+
+def test_cold_cache_does_not_recreate_a_state_a_positive_no_withdrew(
+        plugin_cls, mock_indigo_base, mock_logger):
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger)
+    before = _log_blob(plugin)
+    keys = [s["Key"] for s in plugin.getDeviceStateList(_held(_relay_dev(), "onOffState"))]
+    assert keys == ["onOffState"]
+    assert not mock_logger.info.called, "a carried-over key is not a fresh answer"
+    assert _log_blob(plugin) == before
+
+
+def test_cold_cache_never_withdraws_a_state_the_device_holds(
+        plugin_cls, mock_indigo_base, mock_logger):
+    """ADR-0003: only a positive NO withdraws; unknown keeps what is held."""
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger)
+    dev = _held(_relay_dev(), "onOffState", "startUpOnOff")
+    keys = [s["Key"] for s in plugin.getDeviceStateList(dev)]
+    assert keys == ["onOffState", "startUpOnOff"]
+    assert not mock_logger.info.called
+
+
+def test_cold_cache_with_no_persisted_entry_keeps_the_state(
+        plugin_cls, mock_indigo_base, mock_logger):
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger, persisted=())
+    keys = [s["Key"] for s in plugin.getDeviceStateList(_held(_relay_dev(), "onOffState"))]
+    assert keys == ["onOffState", "startUpOnOff"]
+
+
+def test_a_persisted_entry_for_another_device_is_not_carried(
+        plugin_cls, mock_indigo_base, mock_logger):
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger, dev_id=8)
+    keys = [s["Key"] for s in plugin.getDeviceStateList(_held(_relay_dev(dev_id=7), "onOffState"))]
+    assert keys == ["onOffState", "startUpOnOff"]
+
+
+def test_a_raising_log_lookup_keeps_the_state(plugin_cls, mock_indigo_base, mock_logger):
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger)
+
+    def boom(_dev_id):
+        raise RuntimeError("log lookup failed")
+
+    plugin.removed_state_log.last_removed = boom
+    keys = [s["Key"] for s in plugin.getDeviceStateList(_held(_relay_dev(), "onOffState"))]
+    assert keys == ["onOffState", "startUpOnOff"]
+
+
+def test_no_removed_state_log_keeps_the_state(plugin_cls, mock_indigo_base, mock_logger):
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger)
+    plugin.removed_state_log = None
+    keys = [s["Key"] for s in plugin.getDeviceStateList(_held(_relay_dev(), "onOffState"))]
+    assert keys == ["onOffState", "startUpOnOff"]
+
+
+def test_unreadable_device_states_keep_the_state(plugin_cls, mock_indigo_base, mock_logger):
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger)
+
+    class _Unreadable:
+        def __contains__(self, _key):
+            raise RuntimeError("states unreadable")
+
+    dev = _relay_dev()
+    dev.states = _Unreadable()
+    keys = [s["Key"] for s in plugin.getDeviceStateList(dev)]
+    assert keys == ["onOffState", "startUpOnOff"]
+    dev2 = _relay_dev()          # no .states attribute at all
+    assert [s["Key"] for s in plugin.getDeviceStateList(dev2)] == ["onOffState", "startUpOnOff"]
+
+
+def test_a_positive_no_still_removes_and_records(plugin_cls, mock_indigo_base, mock_logger):
+    plugin = _state_list_plugin(plugin_cls, mock_indigo_base, mock_logger, _PLAIN_PLUG_LISTS)
+    keys = [s["Key"] for s in plugin.getDeviceStateList(_held(_relay_dev(), "onOffState", "startUpOnOff"))]
+    assert keys == ["onOffState"]
+    assert mock_logger.info.call_count == 1
+    assert "startUpOnOff" in _log_blob(plugin)
+
+
+def test_a_stale_entry_is_forgotten_once_every_answer_is_known(
+        plugin_cls, mock_indigo_base, mock_logger):
+    """A unit that gains the attribute (firmware update) must not have the state
+    suppressed at every start for ever."""
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger)
+    plugin.device_sync.attribute_list.side_effect = lambda node, ep, cluster: \
+        _LIGHTING_PLUG_LISTS.get(cluster)
+    dev = _held(_relay_dev(), "onOffState")
+    keys = [s["Key"] for s in plugin.getDeviceStateList(dev)]
+    assert keys == ["onOffState", "startUpOnOff"]
+    assert _log_blob(plugin) == "{}"
+    # ... and a later cold start now declares the state again
+    plugin.device_sync.attribute_list.side_effect = lambda node, ep, cluster: None
+    keys = [s["Key"] for s in plugin.getDeviceStateList(dev)]
+    assert keys == ["onOffState", "startUpOnOff"]
+
+
+def test_a_known_yes_is_declared_even_if_the_stale_log_names_it(
+        plugin_cls, mock_indigo_base, mock_logger):
+    """Partial knowledge on a two-setting type: BooleanStateConfiguration is known
+    (and implements sensitivityLevel); OccupancySensing is not yet known."""
+    plugin = _state_list_plugin(plugin_cls, mock_indigo_base, mock_logger, {
+        0x0080: [0, 65528, 65529, 65531, 65532, 65533]})
+    plugin.removed_state_log.record(
+        11, device_settings.RemovedStateLog.fingerprint(["holdTime", "sensitivityLevel"]))
+    dev = _held(_motion_dev(), "onOffState", "batteryLevel")
+    keys = [s["Key"] for s in plugin.getDeviceStateList(dev)]
+    assert "sensitivityLevel" in keys, "answered YES by the device itself"
+    assert "holdTime" not in keys, "unknown, named by the log and not held"
+    assert not mock_logger.info.called
+
+
+def test_a_fresh_removal_alongside_a_carried_key_keeps_the_carried_key_recorded(
+        plugin_cls, mock_indigo_base, mock_logger):
+    """holdTime is unknown (carried), sensitivityLevel is a positive NO. The INFO
+    line names only the evidence-based removal, and the record still holds both so
+    the next cold start carries holdTime again."""
+    plugin = _state_list_plugin(plugin_cls, mock_indigo_base, mock_logger, {
+        0x0080: [65528, 65529, 65531, 65532, 65533]})   # no sensitivity attribute
+    plugin.removed_state_log.record(
+        11, device_settings.RemovedStateLog.fingerprint(["holdTime"]))
+    dev = _held(_motion_dev(), "onOffState", "batteryLevel", "sensitivityLevel")
+    keys = [s["Key"] for s in plugin.getDeviceStateList(dev)]
+    assert "holdTime" not in keys and "sensitivityLevel" not in keys
+    assert mock_logger.info.call_count == 1
+    line = str(mock_logger.info.call_args_list[0])
+    assert "sensitivityLevel" in line and "holdTime" not in line
+    assert plugin.removed_state_log.last_removed(11) == {"holdTime", "sensitivityLevel"}
+
+
+def test_an_unknown_unheld_setting_the_log_does_not_name_is_still_declared(
+        plugin_cls, mock_indigo_base, mock_logger):
+    """Cold cache, two settings, the log names only holdTime: sensitivityLevel is declared."""
+    plugin = _state_list_plugin(plugin_cls, mock_indigo_base, mock_logger, {})
+    plugin.removed_state_log.record(
+        11, device_settings.RemovedStateLog.fingerprint(["holdTime"]))
+    keys = [s["Key"] for s in plugin.getDeviceStateList(
+        _held(_motion_dev(), "onOffState", "batteryLevel"))]
+    assert "sensitivityLevel" in keys
+    assert "holdTime" not in keys
+
+
+def test_a_reconcile_between_two_reads_cannot_make_the_answers_disagree(
+        plugin_cls, mock_indigo_base, mock_logger):
+    """The cache answers cold on its first read and a positive NO afterwards (a reconcile
+    landing between two reads). Two reads would see 'not unknown' on the second and
+    re-create the state; one read is consistent and the state stays carried."""
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger)
+    calls = []
+
+    def lookup(_node, _ep, cluster):
+        calls.append(cluster)
+        return None if len(calls) == 1 else _PLAIN_PLUG_LISTS[0x0006]
+
+    plugin.device_sync.attribute_list.side_effect = lookup
+    keys = [s["Key"] for s in plugin.getDeviceStateList(_held(_relay_dev(), "onOffState"))]
+    assert keys == ["onOffState"]
+    assert len(calls) == 1
+    assert plugin.removed_state_log.last_removed(7) == {"startUpOnOff"}
+
+
+def test_a_raising_forget_does_not_break_the_state_list(
+        plugin_cls, mock_indigo_base, mock_logger):
+    plugin = _state_list_plugin(plugin_cls, mock_indigo_base, mock_logger, _LIGHTING_PLUG_LISTS)
+
+    def boom(_dev_id):
+        raise RuntimeError("forget failed")
+
+    plugin.removed_state_log.forget = boom
+    keys = [s["Key"] for s in plugin.getDeviceStateList(_held(_relay_dev(), "onOffState"))]
+    assert keys == ["onOffState", "startUpOnOff"]
+
+
+def test_carrying_a_removal_never_mutates_the_parents_list(
+        plugin_cls, mock_indigo_base, mock_logger):
+    plugin = _cold_plugin(plugin_cls, mock_indigo_base, mock_logger)
+    parent = plugin.base_state_lists["matterRelay"]
+    before = [dict(state) for state in parent]
+    plugin.getDeviceStateList(_held(_relay_dev(), "onOffState"))
+    assert parent == before
 
 
 class _UnreadableDevices:

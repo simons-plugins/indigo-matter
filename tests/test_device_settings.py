@@ -1024,3 +1024,55 @@ def test_every_setting_key_is_a_real_state_id_on_its_device_types():
             assert f"<UiDisplayStateId>{setting.key}</UiDisplayStateId>" not in block.group(0), (
                 f'{device_type} uses "{setting.key}" as its display state, but the #190 gate '
                 "can remove that state — the device list's State column would point at nothing")
+
+
+# ---------------------------------------------------------------------------
+# issue #402 follow-up: the unknown half of unimplemented_states, and the log's
+# last removed key set
+# ---------------------------------------------------------------------------
+def test_classify_states_unknown_half_is_exactly_the_unknown_settings():
+    absent, unknown = device_settings.classify_states(RELAY, _attr_lists({}))
+    assert absent == []
+    assert [s.key for s in unknown] == ["startUpOnOff"]
+    assert device_settings.classify_states(RELAY, None) == (absent, unknown)
+    known_yes = _attr_lists({0x0006: [0, 16387, 65528, 65529, 65531, 65532, 65533]})
+    assert device_settings.classify_states(RELAY, known_yes) == ([], [])
+    known_no = _attr_lists({0x0006: [0, 65528, 65529, 65531, 65532, 65533]})
+    absent, unknown = device_settings.classify_states(RELAY, known_no)
+    assert [s.key for s in absent] == ["startUpOnOff"] and unknown == []
+
+
+def test_classify_states_reads_each_cluster_once_so_the_answers_agree():
+    """A lookup that is cold on its first answer and a positive NO afterwards (a reconcile
+    landing between two reads). Two separate passes would put a setting in 'unknown' in
+    one and 'absent' in the other; one pass reads each cluster once and is consistent."""
+    calls: list = []
+
+    def lookup(cluster):
+        calls.append(cluster)
+        return None if calls.count(cluster) == 1 else [0, 65528, 65529, 65531, 65532, 65533]
+
+    absent, unknown = device_settings.classify_states(MOTION, lookup)
+    assert len(calls) == len(set(calls)), "a cluster was read more than once"
+    assert not {s.key for s in absent} & {s.key for s in unknown}
+    assert absent == [], "the first (cold) read is the only one consulted"
+    assert unknown == list(device_settings.settings_for_type(MOTION))
+
+
+def test_removed_state_log_reports_the_last_removed_key_set():
+    log = device_settings.RemovedStateLog()
+    assert log.last_removed(7) == set()
+    log.record(7, device_settings.RemovedStateLog.fingerprint(["b", "a"]))
+    assert log.last_removed(7) == {"a", "b"}
+    assert log.last_removed(8) == set()
+    log.forget(7)
+    assert log.last_removed(7) == set()
+
+
+def test_removed_state_log_last_removed_survives_a_reload_and_junk():
+    log = device_settings.RemovedStateLog()
+    log.load('{"7": "startUpOnOff", "9": ""}')
+    assert log.last_removed(7) == {"startUpOnOff"}
+    assert log.last_removed(9) == set()
+    log.load("not json")
+    assert log.last_removed(7) == set()

@@ -45,7 +45,7 @@ from protocol import MatterWrite
 
 __all__ = [
     "OfferedSetting", "PlannedWrite", "MARKER_YES", "MARKER_NO",
-    "offered_settings", "unimplemented_states", "config_ui_values",
+    "offered_settings", "unimplemented_states", "classify_states", "config_ui_values",
     "validate_settings", "planned_writes", "apply_setting",
     "RemovedStateLog", "PrimedLookup", "picker_rows", "edited_settings", "matches_seed", "candidate_edits", "NO_ATTRIBUTE_LIST_REASON",
     "UNREAD_OPTION_ID", "UNREAD_OPTION_LABEL",
@@ -197,6 +197,43 @@ def offered_settings(device_type_id: str, limits: LimitsLookup,
     return offered
 
 
+def classify_states(device_type_id: str,
+                    attribute_list: Optional[Callable] = None
+                    ) -> tuple[list[DeviceSetting], list[DeviceSetting]]:
+    """Classify every setting of the type in ONE pass: ``(absent, unknown)``.
+
+    ``absent`` are the positive NOs (``implements`` is False), ``unknown`` the
+    settings nobody could answer yet (cold cache, cluster not captured, list
+    unparseable; ``implements`` is None). Unknown is never a reason to withdraw a
+    state. A setting that is positively implemented is in neither list.
+
+    Both answers come from ONE read: each cluster's AttributeList is fetched at
+    most once for the call, and ``implements`` runs once per setting. The cache
+    behind ``attribute_list`` is lock-free and a reconcile on the asyncio thread
+    can fill it at any moment, so two separate passes could disagree (a setting
+    "unknown" in one and "absent" in the other) and the caller would then
+    forget a removal and re-create a state it had just withdrawn.
+    """
+    fetched: dict = {}
+
+    def listed(cluster):
+        if attribute_list is None:
+            return None
+        if cluster not in fetched:
+            fetched[cluster] = attribute_list(cluster)
+        return fetched[cluster]
+
+    absent: list[DeviceSetting] = []
+    unknown: list[DeviceSetting] = []
+    for setting in settings_for_type(device_type_id):
+        known = implements(listed(setting.cluster), setting.attribute)
+        if known is False:
+            absent.append(setting)
+        elif known is None:
+            unknown.append(setting)
+    return absent, unknown
+
+
 def unimplemented_states(device_type_id: str,
                          attribute_list: Optional[Callable] = None) -> list[DeviceSetting]:
     """Settings whose device state this unit should NOT be given (issue #190).
@@ -214,17 +251,16 @@ def unimplemented_states(device_type_id: str,
     and the attribute is absent from it. ``implements`` returning None (never
     reconciled, cluster not captured, list unparseable) keeps the state.
 
-    That also makes the answer stable across a restart in the way that matters:
-    state lists are built at device start, while AttributeLists are cached at
+    State lists are built at device start, while AttributeLists are cached at
     reconcile, so there is always a window where nothing is known. Treating that
-    window as "absent" would make states vanish and reappear on every launch.
+    window as "absent" would withdraw states a device holds on every launch, so
+    this function alone keeps them. It does NOT, by itself, stop a state a
+    positive NO already withdrew from being re-created in that window: for that
+    ``getDeviceStateList`` also consults :func:`classify_states` (the unknown half
+    of the same answer) and the persisted :class:`RemovedStateLog` (issue #402), and declines to re-declare
+    a state the device does not hold and a positive NO removed last time.
     """
-    absent: list[DeviceSetting] = []
-    for setting in settings_for_type(device_type_id):
-        listed = attribute_list(setting.cluster) if attribute_list is not None else None
-        if implements(listed, setting.attribute) is False:
-            absent.append(setting)
-    return absent
+    return classify_states(device_type_id, attribute_list)[0]
 
 
 def config_ui_values(device_type_id: str, states: dict, limits: LimitsLookup,
@@ -641,9 +677,12 @@ class RemovedStateLog:
     "already logged" flag — so a device that later loses a DIFFERENT state
     still logs, exactly as a device losing its first state does.
 
-    A blob that will not parse starts empty rather than raising — the cost of
-    being wrong is one duplicate INFO line on the next rebuild, not a device
-    that fails to build its state list.
+    A blob that will not parse starts empty rather than raising, so a bad blob
+    cannot stop a device building its state list. The cost of a wrong or unsaved
+    log is one duplicate INFO line on the next rebuild AND, since issue #402, the
+    entry also decides whether a state removed last run is re-created at a cold
+    start: a lost entry also costs one re-creation of that state and a moved
+    ``lastSuccessfulComm`` on the next restart.
     """
 
     def __init__(self, save: Optional[Callable[[str], None]] = None) -> None:
@@ -673,6 +712,15 @@ class RemovedStateLog:
         """A stable, order-independent answer for a removed-key set."""
         return ",".join(sorted(set(removed)))
 
+    def last_removed(self, dev_id: Any) -> set[str]:
+        """The removed keys last recorded for this device (issue #402).
+
+        Empty when nothing is recorded or the stored fingerprint is unusable.
+        """
+        with self._lock:
+            stored = self._last.get(str(int(dev_id)), "")
+        return {key for key in str(stored).split(",") if key}
+
     def should_log(self, dev_id: Any, fingerprint: str) -> bool:
         """Has this device's removed-set changed since it was last logged?
 
@@ -690,12 +738,16 @@ class RemovedStateLog:
         self._persist()
 
     def forget(self, dev_id: Any) -> None:
-        """Drop a deleted device, so it cannot leak an entry forever.
+        """Drop a device's entry.
+
+        Called for a deleted device (``plugin.deviceDeleted``) and, since issue
+        #402, for a live one whose every answer is known and nothing is removed
+        (``plugin._forget_stale_removals``).
 
         Indigo device ids are not reused the way Matter node ids are, but
         without this every deleted device's entry would sit in ``pluginPrefs``
         forever — unbounded growth for bookkeeping about a device that no
-        longer exists. Wired to ``plugin.deviceDeleted``.
+        longer exists.
         """
         with self._lock:
             existed = self._last.pop(str(int(dev_id)), None) is not None
@@ -711,7 +763,9 @@ class RemovedStateLog:
             # bookkeeping must never sink a device rebuild
             # Deliberately silent here, same reasoning as SurveyLog._persist
             # (issue #308): the caller supplies the save hook and logs there.
-            # A failed save costs one repeated INFO line on the next rebuild,
-            # which is a strictly better outcome than an exception escaping
+            # A failed save costs one repeated INFO line on the next rebuild
+            # and, since issue #402, possibly one re-creation of a removed
+            # state (and a moved lastSuccessfulComm) on the next restart,
+            # which is still a better outcome than an exception escaping
             # into getDeviceStateList.
             pass

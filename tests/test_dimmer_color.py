@@ -305,8 +305,13 @@ def _color_dev(states=None):
     from unittest.mock import MagicMock
     dev = SimpleNamespace(pluginProps={"nodeId": "9", "endpointId": "1"},
                           states=states or {})
-    dev.updateStatesOnServer = MagicMock()
+    dev.updateStateOnServer = MagicMock()   # the single-key call: it can keep the error flag (#390)
     return dev
+
+
+def _echoed(dev):
+    """{channel: value} of the optimistic echo, one single-key call per channel."""
+    return {call.args[0]: call.kwargs["value"] for call in dev.updateStateOnServer.call_args_list}
 
 
 def test_white_level_slider_becomes_ct_plus_level(mock_indigo_base):
@@ -324,7 +329,7 @@ def test_white_level_slider_becomes_ct_plus_level(mock_indigo_base):
     assert level.command == "MoveToLevelWithOnOff" and level.cluster == 0x0008
     assert level.args["level"] == round(30 * 254 / 100)
     # Optimistic echo: W slider has no Matter attribute to report back.
-    kv = {item["key"]: item["value"] for item in dev.updateStatesOnServer.call_args[0][0]}
+    kv = _echoed(dev)
     assert kv["whiteLevel"] == 30 and kv["redLevel"] == 0
 
 
@@ -359,12 +364,12 @@ def test_rgb_request_zeroes_white_level_optimistically(mock_indigo_base):
                                           "blueLevel": 0, "whiteLevel": 0})
     cmd = h.handle_indigo_action(dev, action)
     assert cmd.command == "MoveToColor"
-    kv = {item["key"]: item["value"] for item in dev.updateStatesOnServer.call_args[0][0]}
+    kv = _echoed(dev)
     assert kv == {"whiteLevel": 0}
 
 
 def test_optimistic_echo_skipped_on_devices_without_updater(mock_indigo_base):
-    """Test doubles / odd device objects without updateStatesOnServer must not
+    """Test doubles / odd device objects without updateStateOnServer must not
     break the command path."""
     import indigo
     h = ColorControlHandler()
