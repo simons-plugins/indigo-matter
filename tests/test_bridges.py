@@ -32,6 +32,9 @@ from matter_model import (
     parse_node,
 )
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 
 @dataclass
 class FakeFolder:

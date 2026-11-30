@@ -20,6 +20,9 @@ into the export-side one. Keep them in separate modules.
 """
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
 # Real Indigo auto-derives these built-in states from Supports* props, both at
 # device CREATION and at any later pluginProps replace. FakeDev seeds them in
 # both places so handler update guards (e.g. ElectricalPowerHandler's
@@ -65,12 +68,73 @@ _STATIC_DEVICE_TYPE_STATES = {
 }
 
 
+# --- strict state declarations (issue #391) --------------------------------------------
+#
+# Real Indigo REJECTS a write to a state the device type does not declare, so a typo'd
+# state id, or one added in code but not in Devices.xml, fails only on a live server.
+# ``FakeDev.strict_states`` (OFF by default) makes the stand-in refuse such a write too.
+# A test module opts in with ``pytestmark = pytest.mark.usefixtures("strict_device_states")``.
+#
+# What counts as declared for a device:
+#   1. the ``<State id=...>`` entries of its type in the REAL Devices.xml;
+#   2. the states Indigo gives a device natively by its ``type`` attribute (below);
+#   3. any state the device already holds (the Supports*-derived built-ins seeded at
+#      creation, and whatever a test seeded through ``initial_states``).
+#
+# NOT modelled: the plugin's ``getDeviceStateList`` filter, which REMOVES a declared state
+# from a unit whose AttributeList says it lacks the attribute. A write to such a removed
+# state is rejected by real Indigo but accepted here. The filter never ADDS a state, so
+# there is nothing to model on that side. Also unmodelled: the exact exception type real
+# Indigo raises (unverified; ValueError here), and whether a batch write that contains one
+# bad key applies the good ones first (here none is applied).
+_DEVICES_XML = (Path(__file__).resolve().parent.parent / "indigo-matter.indigoPlugin" / "Contents"
+                / "Server Plugin" / "Devices.xml")
+
+#: Built-in states per Indigo device ``type`` attribute (not in Devices.xml).
+_NATIVE_STATES = {
+    "relay": {"onOffState"},
+    "dimmer": {"onOffState", "brightnessLevel"},
+    "sensor": {"onOffState", "sensorValue"},
+    "thermostat": {"temperatureInput1", "temperatureInputsAll", "humidityInput1", "humidityInputsAll",
+                   "setpointHeat", "setpointCool", "hvacOperationMode", "hvacFanMode",
+                   "hvacHeaterIsOn", "hvacCoolerIsOn", "hvacFanIsOn"},
+    "custom": set(),
+}
+
+#: Built-in states Indigo adds to a device when a Supports* prop is set (colour dimmers).
+_COLOR_STATES_BY_PROP = {
+    "SupportsColor": {"redLevel", "greenLevel", "blueLevel"},
+    "SupportsRGB": {"redLevel", "greenLevel", "blueLevel"},
+    "SupportsWhite": {"whiteLevel"},
+    "SupportsWhiteTemperature": {"whiteTemperature"},
+}
+
+_DECLARED_CACHE: dict = {}
+
+
+def declared_state_ids(device_type_id):
+    """``(indigo type attribute, declared state ids)`` of a Devices.xml device, or ``None``."""
+    if not _DECLARED_CACHE:
+        for device in ET.parse(_DEVICES_XML).getroot().iter("Device"):
+            ids = {st.get("id") for st in device.findall("./States/State")}
+            _DECLARED_CACHE[device.get("id")] = (device.get("type"), ids)
+    return _DECLARED_CACHE.get(device_type_id)
+
+
 #: Device types whose Devices.xml declares the String state ``settingsError`` (#388).
 _SETTINGS_ERROR_TYPES = {"matterRelay", "matterDimmer", "matterColorDimmer", "matterMotionSensor",
                          "matterContactSensor", "matterLock"}
 
 
 class FakeDev:
+    #: Opt-in (#391): refuse a state write the device type does not declare. Switched on by
+    #: the ``strict_device_states`` fixture, never by default.
+    strict_states = False
+    #: Every refused write while strict, so a test cannot pass by swallowing the error
+    #: (device_sync logs a refused single-key write and carries on). The fixture asserts it
+    #: is empty at teardown; a test that provokes one on purpose clears it.
+    strict_violations: list = []
+
     def __init__(self, dev_id, name, device_type_id, props, initial_states=None):
         self.id = dev_id
         self.name = name
@@ -134,6 +198,9 @@ class FakeDev:
         # defaults to True; the batch form is not documented as taking that
         # argument, so the fake models the default and offers no way to opt out -
         # a write that must NOT clear the error has to use the single-key call).
+        # A per-item ``clearErrorState`` is IGNORED and the flag is ALWAYS cleared: measured on
+        # Indigo 2026.1 (see device_sync._write_keeping_error), pinned in test_fake_strict_states.
+        self._check_declared([kv["key"] for kv in kvlist])
         for kv in kvlist:
             self._write_state(kv["key"], kv["value"], kv.get("uiValue"))
         self.error = None
@@ -152,10 +219,29 @@ class FakeDev:
         self.single_key_calls.append({
             "key": key, "value": value, "clearErrorState": clearErrorState, "uiValue": uiValue,
             "decimalPlaces": decimalPlaces, "triggerEvents": triggerEvents})
+        self._check_declared([key])
         self._write_state(key, value, uiValue)
         if clearErrorState:
             self.error = None
             self.errorState = ""
+
+    def _check_declared(self, keys):
+        if not FakeDev.strict_states:
+            return
+        declared = declared_state_ids(self.deviceTypeId)
+        if declared is None:
+            problem = f"device type {self.deviceTypeId!r} is not in Devices.xml"
+        else:
+            allowed = declared[1] | _NATIVE_STATES.get(declared[0], set()) | set(self.states)
+            for prop, state_ids in _COLOR_STATES_BY_PROP.items():
+                if self.pluginProps.get(prop):
+                    allowed |= state_ids
+            undeclared = [k for k in keys if k not in allowed and not k.endswith(".ui")]
+            if not undeclared:
+                return
+            problem = f"state(s) {undeclared} are not declared for {self.deviceTypeId!r} in Devices.xml"
+        FakeDev.strict_violations.append((self.name, problem))
+        raise ValueError(f"{self.name}: {problem}")
 
     def _write_state(self, key, value, ui_value):
         self.states[key] = value

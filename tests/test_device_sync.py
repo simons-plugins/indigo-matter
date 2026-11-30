@@ -24,6 +24,9 @@ from indigo_fakes import (
     FakeFolderFactory,
 )
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 
 @pytest.fixture
 def indigo_env(mock_indigo_base):

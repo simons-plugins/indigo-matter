@@ -29,6 +29,9 @@ from test_device_sync import (  # noqa: F401  (fixtures and node fixtures)
 from test_plugin_module import _lock_dev, _lock_stub, _LOCK_PROPS, _seeded_call  # noqa: F401
 from test_unread_settings import _stub, _start, _open, _rows, _lock, _sensor
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 ARL = next(s for s in settings_for_type("matterLock") if s.key == "autoRelockTime")
 WCL = next(s for s in settings_for_type("matterLock") if s.key == "wrongCodeEntryLimit")
 

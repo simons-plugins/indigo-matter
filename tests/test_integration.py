@@ -23,6 +23,9 @@ from test_handlers import RELAY_NODE
 from test_plugin_behaviour import FakeFuture, FakeRuntime, plug, plugin_mod  # noqa: F401  (fixtures)
 from indigo_fakes import FakeDev, FakeDeviceFactory, FakeDevices
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 
 @pytest.fixture
 def env(mock_indigo_base, mock_logger):

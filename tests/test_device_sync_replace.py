@@ -32,6 +32,9 @@ from protocol import MatterEvent
 from test_device_sync import _with_node_evidence, ds, indigo_env  # noqa: F401  (fixtures)
 from test_handlers import RELAY_NODE
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 OLD_NODE, NEW_NODE = 52, 67
 OLD_NODE_NAME = "Coffee Machine Matter Device"
 OLD_RELAY_NAME = "Coffee Machine Matter Switch"

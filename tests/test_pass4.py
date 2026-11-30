@@ -22,6 +22,9 @@ from test_device_sync import (  # noqa: F401
 from test_review_pass3 import _Matter, _run_apply, _live
 from test_unread_settings import _stub, _start, _open, _lock
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 ARL = next(s for s in settings_for_type("matterLock") if s.key == "autoRelockTime")
 SUS = next(s for s in settings_for_type("matterRelay") if s.key == "startUpOnOff")
 CONNECTED = SimpleNamespace(connected=True)

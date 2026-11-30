@@ -36,6 +36,9 @@ from test_device_sync_replace import (  # noqa: F401
     NEW_NODE, OLD_NODE, OLD_NODE_NAME, OLD_RELAY_NAME, _build_coffee, _coffee_raw, _wrap_delete,
 )
 
+# Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
+pytestmark = pytest.mark.usefixtures("strict_device_states")
+
 SERVER_PLUGIN = (Path(__file__).parent.parent / "indigo-matter.indigoPlugin"
                  / "Contents" / "Server Plugin")
 
