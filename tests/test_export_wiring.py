@@ -645,6 +645,7 @@ class TestLifecycleWiring:
         said = self._tick_matter(plug, 6, halted=True, halted_reason="frame_too_big")
         assert said.count("HALTED") == 1 and "frame_too_big" in said, said
         assert "still not connected" not in said, "a permanent halt must not read as transient"
+        assert "Restart the Matter controller" in said, "the halt must name the way back"
 
     def test_an_unhalted_disconnected_matter_client_keeps_the_generic_warning(self, plug):
         said = self._tick_matter(plug, 4, halted=False, halted_reason=None)

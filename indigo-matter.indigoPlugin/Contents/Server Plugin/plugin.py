@@ -1078,7 +1078,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                     self._matter_halted_reported = True
                     self.logger.warning(
                         "matter-server connection is HALTED (%s) and will not retry on its own; "
-                        "see the earlier error", self.matter.halted_reason or "no reason recorded")
+                        "see the earlier error. Once the cause is fixed, Plugins ▸ Matter ▸ "
+                        "Restart the Matter controller tries again (so does a reload of the plugin)",
+                        self.matter.halted_reason or "no reason recorded")
             else:
                 self._matter_halted_reported = False
                 if ticks == 4:

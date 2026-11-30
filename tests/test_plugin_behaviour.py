@@ -2151,6 +2151,68 @@ def test_menu_restart_sets_window_on_success(plug, plugin_mod, monkeypatch):
     rebuilt.restart.assert_called_once()
 
 
+def _restart_rig(plug, plugin_mod, monkeypatch, restart_ok=True):
+    rebuilt = SimpleNamespace(ensure_installed=Mock(return_value=False),
+                              restart=Mock(return_value=restart_ok))
+    monkeypatch.setattr(plugin_mod.matter_server_menu_mixin, "ServerProcess", lambda *a, **k: rebuilt)
+    plug.server_process = SimpleNamespace(restart=Mock(return_value=restart_ok))
+    plug.pluginPrefs = _IndigoDict({"serverLocation": "local"})
+    plug._restart_expected_until = 0.0
+    plug._restart_notice_shown = False
+    coro = object()
+    plug.matter = SimpleNamespace(halted=True, resume_and_run=Mock(return_value=coro))
+    plug.runtime = Mock()
+    return coro
+
+
+def test_menu_restart_resumes_a_halted_matter_connection_through_the_loop(plug, plugin_mod, monkeypatch):
+    # #403: nothing used to bring a halted connection back. The menu runs on an Indigo
+    # thread and the client on the loop, so it must go through runtime.submit.
+    coro = _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.menuRestartMatterServer()
+    plug.matter.resume_and_run.assert_called_once_with()
+    plug.runtime.submit.assert_called_once_with(coro)
+    plug.runtime.submit.return_value.add_done_callback.assert_called_once_with(plug._log_run_future)
+
+
+def test_menu_restart_leaves_a_healthy_connection_alone(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.matter.halted = False
+    plug.matter.resume_and_run = Mock(side_effect=AssertionError("resumed a healthy client"))
+    plug.menuRestartMatterServer()
+    plug.runtime.submit.assert_not_called()
+
+
+def test_a_failed_menu_restart_does_not_resume(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch, restart_ok=False)
+    plug.matter.resume_and_run = Mock(side_effect=AssertionError("resumed after a failed restart"))
+    plug.menuRestartMatterServer()
+    plug.runtime.submit.assert_not_called()
+
+
+def test_a_stopped_runtime_costs_a_warning_not_the_menu(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.runtime.submit = Mock(side_effect=RuntimeError("asyncio runtime is not running"))
+    plug.menuRestartMatterServer()                     # must not raise into Indigo
+    assert "reload the plugin" in str(plug.logger.warning.call_args_list)
+
+
+def test_install_resumes_a_halted_matter_connection(plug, plugin_mod, monkeypatch):
+    coro = _restart_rig(plug, plugin_mod, monkeypatch)
+    plug.server_process = SimpleNamespace(install=lambda: True, resolved_bin_dir="/x")
+    plug._stopping = False
+    plug._install_matter_server()
+    plug.runtime.submit.assert_called_once_with(coro)
+
+
+def test_a_failed_install_restart_does_not_resume(plug, plugin_mod, monkeypatch):
+    _restart_rig(plug, plugin_mod, monkeypatch, restart_ok=False)
+    plug.server_process = SimpleNamespace(install=lambda: True, resolved_bin_dir="/x")
+    plug._stopping = False
+    plug._install_matter_server()
+    plug.runtime.submit.assert_not_called()
+
+
 def test_menu_restart_clears_window_on_failure(plug, plugin_mod, monkeypatch):
     rebuilt = SimpleNamespace(ensure_installed=Mock(return_value=False),
                               restart=Mock(return_value=False))

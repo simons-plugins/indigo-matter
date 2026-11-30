@@ -116,6 +116,7 @@ class MatterServerMenuMixin:
     jobs: Any
     device_sync: Any
     runtime: Any
+    _log_run_future: Any   # plugin.py: the done-callback its own run() future gets
     matter: Any     # read here too — menuShareMatterNode/_share_node (issue #210)
     pluginPrefs: Any
     logger: Any
@@ -211,6 +212,7 @@ class MatterServerMenuMixin:
                 "matter-server installed, pinned to node at %s, and restarting onto the "
                 "new version — it reconnects automatically.", sp.resolved_bin_dir,
             )
+            self._resume_matter_connection()
         except Exception as exc:  # pylint: disable=broad-except
             # Absorbing: anything after npm returns — the prefs save, the
             # ServerProcess rebuild, the restart. Safe because this runs on a
@@ -255,6 +257,28 @@ class MatterServerMenuMixin:
         self._install_thread.start()
         return (True, valuesDict)
 
+    def _resume_matter_connection(self) -> None:
+        """Bring a HALTED matter-server connection back after the user fixed the cause (#403).
+
+        Called from the points where that is plausible: the Restart menu and a
+        finished install/update. A no-op unless the client is halted (a healthy or
+        retrying one needs nothing). The client lives on the asyncio loop and
+        these callers on an Indigo or install thread, so the work is handed over
+        with ``runtime.submit``, exactly like every other call into the client.
+        """
+        matter = self.matter
+        # `is True`: a halted flag that is anything but a real bool is not a halt.
+        if matter is None or self.runtime is None or getattr(matter, "halted", False) is not True:
+            return
+        self.logger.info("matter-server was restarted — retrying the halted connection")
+        try:
+            run_future = self.runtime.submit(matter.resume_and_run())
+        except RuntimeError as exc:
+            self.logger.warning("could not retry the halted matter-server connection (%s); "
+                                "reload the plugin instead", exc)
+            return
+        run_future.add_done_callback(self._log_run_future)
+
     def menuRestartMatterServer(self):  # noqa: N802
         if self.server_process is None:
             self.logger.warning("LaunchAgent management is off; start matter-server manually")
@@ -293,6 +317,7 @@ class MatterServerMenuMixin:
             return
         if restarted:
             self.logger.info("matter-server restart requested")
+            self._resume_matter_connection()
         elif reloaded is None:
             self._restart_expected_until = 0.0
             self.logger.error(
