@@ -5,21 +5,26 @@ current version is `Info.plist`'s `PluginVersion`.
 
 ## 2026.39.5 — Toggle and settings checks tightened
 
-- Toggle on a lock, fan or valve now reads the on/off state Indigo shows only when it is a real
-  on/off value. If it is not (it is missing or unreadable), a lock is sent Lock rather than
+- Toggle on a lock, fan or valve counted a value such as the text "false" as on, so Toggle could
+  unlock a lock or close a valve. They now read the on/off state Indigo shows only when it is a
+  real on/off value. If it is not (it is missing or unreadable), a lock is sent Lock rather than
   guessed at, a fan is switched on, a valve is left alone, and the plugin logs one warning per
   device (issue #384).
 - In remote mode the plugin settings now check the matter-server port (a whole number from 1 to
   65535), add a missing leading "/" to the WebSocket path, and, when a pasted address such as
   `http://host:8176` had to be cleaned, refuse the save and say what was removed instead of
-  dropping it silently. An IPv6 address is now written correctly in the connection URL
+  dropping it silently. An address that cannot be valid (for example `host:abc` or one containing
+  `@`) is refused too, and an old saved address the plugin has to clean at connect time is now
+  reported in the log. An IPv6 address is now written correctly in the connection URL
   (issue #77).
 - If Indigo keeps refusing to clear a device's settings error text, the plugin warns once per
-  device and setting instead of on every report (issue #392). When a setting was changed on the
-  device but Indigo's state could not be updated, the setting is now shown as not read, and the
-  log no longer promises the state will correct itself (issue #392).
-- Test-suite and generator work only (issues #391, #206): the test stand-in for Indigo devices
-  can now reject writes to undeclared states, and three settings-generator helpers have tests.
+  device and setting (until a clear succeeds) instead of on every report (issue #392). When a
+  setting was changed on the device but Indigo's state could not be updated, the setting is now
+  shown as not read until the device next reports it, for example after a reconnect or a plugin
+  restart, and the log no longer promises the state will correct itself (issue #392).
+- Developer tooling only, no change to the plugin (issues #391, #206): the tests now catch writes
+  to device states the plugin does not declare, and the settings generator now sees the Thread
+  diagnostics handler.
 
 ## 2026.39.3 — An unreachable device no longer looks freshly heard from
 
