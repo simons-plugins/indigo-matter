@@ -2149,10 +2149,20 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 self.device_sync.apply_states(dev_id, [{"key": plan.setting.key,
                                                         "value": plan.value}])
             except Exception as exc:  # pylint: disable=broad-except
-                # the write succeeded on the DEVICE; only Indigo's state could not follow
+                # the write succeeded on the DEVICE; only Indigo's state could not follow.
+                # Subscriptions report on change, so a value that already matches may never
+                # be reported again: the state is NOT promised to correct itself. Mark the
+                # setting unread so the dialog leaves it blank rather than showing the
+                # old value as current (ADR-0020).
                 self.logger.error(
                     '%s: "%s" took the value on the device, but Indigo\'s state could not be '
-                    "updated (%s) - it will correct itself at the next report", who, label, exc)
+                    "updated (%s); the setting is now treated as not read, so the dialog leaves it "
+                    "blank until the plugin next reads the device", who, label, exc)
+                try:
+                    self.device_sync.mark_setting_unread(dev_id, plan.setting.key)
+                except Exception as inner:  # pylint: disable=broad-except
+                    # bookkeeping after a failed state write must not itself escape
+                    self.logger.warning("%s: could not mark %s unread (%s)", who, label, inner)
             # the device holds the value, so an older failure sentence is out of date
             _record_setting_outcome(self, dev_id, plan, None)
             return

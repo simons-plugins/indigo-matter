@@ -288,3 +288,164 @@ def test_the_normal_report_path_does_no_failure_bookkeeping_when_nothing_failed(
     ds._clear_satisfied_failures(dev, [{"key": "autoRelockTime", "value": 3}])   # returns at once
     _live(ds, 90)                                                                  # and so does a report
     assert worked == []
+
+
+# --- #392: a clear Indigo keeps refusing ----------------------------------------------
+
+def _refuse_error_text(dev):
+    """Make Indigo refuse every write of ``settingsError``; returns the toggle."""
+    real = dev.updateStateOnServer
+    refusing = {"on": True, "attempts": 0}
+
+    def flaky(key, *a, **kw):
+        if key == "settingsError" and refusing["on"]:
+            refusing["attempts"] += 1
+            raise RuntimeError("Indigo refused the text")
+        return real(key, *a, **kw)
+
+    dev.updateStateOnServer = flaky
+    return refusing
+
+
+def _clear_warnings(mock_logger):
+    return [c for c in mock_logger.warning.call_args_list if "could not write state" in str(c)
+            and "settingsError" in str(c)]
+
+
+def test_a_clear_that_keeps_failing_warns_once_and_keeps_retrying(plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    dev = _lock(ds, devices)
+    _fail_arl(plugin_cls, ds, dev, mock_logger)                  # request 99999 remembered
+    text = dev.states["settingsError"]
+    refusing = _refuse_error_text(dev)
+    mock_logger.warning.reset_mock()
+    for _ in range(5):
+        _live(ds, 99999)                                         # the value the failed write asked for
+    assert len(_clear_warnings(mock_logger)) == 1                # not five
+    assert dev.states["settingsError"] == text                   # still not cleared
+    assert ds._failed_requests[(dev.id, "autoRelockTime")] == 99999   # the request is kept
+    assert refusing["attempts"] == 5                              # Indigo was asked on every report
+    refusing["on"] = False
+    _live(ds, 99999)                                             # Indigo accepts again
+    assert dev.states["settingsError"] == ""
+    assert not ds._failed_requests
+    assert len(_clear_warnings(mock_logger)) == 1
+
+
+def test_the_quiet_retries_are_debug_lines_not_lost(plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    dev = _lock(ds, devices)
+    _fail_arl(plugin_cls, ds, dev, mock_logger)
+    _refuse_error_text(dev)
+    mock_logger.debug.reset_mock()
+    for _ in range(3):
+        _live(ds, 99999)
+    refused = [c for c in mock_logger.debug.call_args_list if "could not write state" in str(c)]
+    assert len(refused) == 2                                      # first warned, the rest are debug
+
+
+def test_each_setting_on_a_device_gets_its_own_first_warning(plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    dev = _lock(ds, devices)
+    _fail(plugin_cls, ds, dev, mock_logger, ARL, 99999, 30, _refuse(30))
+    _fail(plugin_cls, ds, dev, mock_logger, WCL, 200, 5, _refuse(5))
+    _refuse_error_text(dev)
+    mock_logger.warning.reset_mock()
+    for _ in range(2):
+        _live(ds, 99999)
+        _live(ds, 200, attribute=0x30)
+    assert len(_clear_warnings(mock_logger)) == 2
+
+
+def test_a_failed_failure_record_still_warns_every_time(plugin_cls, ds, indigo_env, mock_logger):
+    # Only the CLEAR is quieted; recording a failure is never suppressed.
+    _i, devices = indigo_env
+    dev = _lock(ds, devices)
+    _refuse_error_text(dev)
+    mock_logger.warning.reset_mock()
+    ds.record_setting_failure(dev.id, ARL, 1, "a")
+    ds.record_setting_failure(dev.id, ARL, 2, "b")
+    assert len(_clear_warnings(mock_logger)) == 2
+
+
+def test_node_replace_with_a_refused_clear_keeps_the_request_so_it_is_retried(
+        plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    dev = _lock(ds, devices)
+    _fail_arl(plugin_cls, ds, dev, mock_logger)
+    refusing = _refuse_error_text(dev)
+    ds._forget_settings_read(dev)                                 # node replace
+    assert dev.states["settingsError"]                            # the refusal left the text
+    assert ds._failed_requests[(dev.id, "autoRelockTime")] == 99999   # and the request to retry
+    refusing["on"] = False
+    _live(ds, 99999)
+    assert dev.states["settingsError"] == ""
+    assert not ds._failed_requests
+
+
+def test_node_replace_with_a_good_clear_forgets_the_requests(plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    dev = _lock(ds, devices)
+    _fail_arl(plugin_cls, ds, dev, mock_logger)
+    ds._forget_settings_read(dev)
+    assert dev.states["settingsError"] == "" and not ds._failed_requests
+
+
+# --- #392: the state write after a good setting write failed --------------------------
+
+def _state_write_refused(ds):
+    real = ds.apply_states
+
+    def flaky(dev_id, kv, **kw):
+        if any(item.get("key") == "autoRelockTime" and "uiValue" not in item for item in kv):
+            raise RuntimeError("Indigo refused the state")
+        return real(dev_id, kv, **kw)
+
+    ds.apply_states = flaky
+
+
+def test_a_good_write_whose_state_write_failed_marks_the_setting_unread_and_promises_nothing(
+        plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    dev = _lock(ds, devices)
+    _live(ds, 30)
+    assert ds.setting_primed(dev.id, "autoRelockTime")
+    _state_write_refused(ds)
+    stub = _stub(plugin_cls, ds, mock_logger, matter=_Matter(read=40))
+    mock_logger.error.reset_mock()
+    _run_apply(plugin_cls, stub, dev, device_settings.PlannedWrite(ARL, 40, 30))
+    (error,) = [str(c) for c in mock_logger.error.call_args_list if "took the value" in str(c)]
+    assert "correct itself" not in error and "next report" not in error
+    assert "not read" in error
+    assert not ds.setting_primed(dev.id, "autoRelockTime")
+    assert dev.states["autoRelockTime.ui"] == "unknown"           # the dialog will not trust the old 30
+
+
+def test_marking_unread_after_a_failed_state_write_cannot_itself_escape(
+        plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    dev = _lock(ds, devices)
+    _state_write_refused(ds)
+
+    def boom(*a, **k):
+        raise RuntimeError("cannot mark")
+
+    ds.mark_setting_unread = boom
+    stub = _stub(plugin_cls, ds, mock_logger, matter=_Matter(read=40))
+    _run_apply(plugin_cls, stub, dev, device_settings.PlannedWrite(ARL, 40, 30))   # must not raise
+    assert any("could not mark" in str(c) for c in mock_logger.warning.call_args_list)
+    assert dev.states["settingsError"] == ""                      # the rest of the path still ran
+
+
+def test_a_good_write_with_a_good_state_write_does_not_mark_anything_unread(
+        plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    dev = _lock(ds, devices)
+
+    def fatal(*a, **k):
+        raise AssertionError("must not be marked unread on success")
+
+    ds.mark_setting_unread = fatal
+    stub = _stub(plugin_cls, ds, mock_logger, matter=_Matter(read=40))
+    _run_apply(plugin_cls, stub, dev, device_settings.PlannedWrite(ARL, 40, 30))
+    assert ds.setting_primed(dev.id, "autoRelockTime")

@@ -291,8 +291,8 @@ def test_a_failure_recorded_while_a_clear_is_in_flight_keeps_its_remembered_requ
     fired = {"done": False}
     holder = {}
 
-    def wrapped(dev_id, setting, sentence):
-        ok = real(dev_id, setting, sentence)
+    def wrapped(dev_id, setting, sentence, *rest):
+        ok = real(dev_id, setting, sentence, *rest)
         if sentence is None and not fired["done"]:
             fired["done"] = True
             t = threading.Thread(target=ds.record_setting_failure, args=(dev.id, ARL, 99, "new cause"))
