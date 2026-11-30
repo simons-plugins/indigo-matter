@@ -55,13 +55,11 @@ MAX_BACKOFF = 30.0
 
 #: How long a connection must stay up before it counts as a healthy one and the
 #: reconnect backoff and failure streak restart (issue #403). Equal to
-#: :data:`MAX_BACKOFF` on purpose: a peer that reconnects faster than the longest
-#: wait this client ever sleeps is, by definition, flapping, so a connection has
-#: to outlast the worst-case wait to be believed. It is also well under the
-#: one-minute "still not connected" threshold, so a peer that is up for
-#: half a minute and then drops is not misreported as never having connected.
+#: :data:`MAX_BACKOFF` on purpose: a connection that dies sooner than the longest
+#: wait this client ever sleeps is flapping, so a connection has to outlast the
+#: worst-case wait to be believed.
 #: A drop BEFORE this keeps the backoff growing and counts toward the
-#: repeated-failure report; a drop at or after it resets both, as always.
+#: repeated-failure report; a drop at or after it resets both.
 MIN_HEALTHY_UPTIME = 30.0
 
 #: Largest single frame we accept. ``start_listening`` returns every node in ONE
@@ -109,8 +107,9 @@ class ClientHalted(Exception):
     For failures that reconnecting cannot fix — protocol version skew being the
     one that actually happens (BRIDGE_PROTOCOL §2, skew fails closed) — a retry
     loop is just a spinning error (so is a frame over the size limit, which
-    ``_listen`` and the handshake halt on). The run loop exits and stays exited until
-    :meth:`WsJsonClient.resume` is called.
+    ``_listen`` and ``_connect_once`` halt on). The run loop exits and stays exited
+    until :meth:`WsJsonClient.resume_and_run` is called (or :meth:`WsJsonClient.resume`
+    plus a new run task).
 
     ``reason`` is a short machine-readable tag (an error code, ``version_skew``)
     published as :attr:`WsJsonClient.halted_reason` so a supervisor can tell the
@@ -173,6 +172,10 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
     #: server that sends one frame and then dies from resetting the backoff (#403).
     WORKING_NEEDS_FRAME = False
 
+    #: What would let a retry work after a ``frame_too_big`` halt, ending the halt's
+    #: message. Per peer, because what grows the oversized frame differs.
+    FRAME_TOO_BIG_REMEDY = ""
+
     # The callbacks ARE the constructor's arity — same trade BridgeClient makes
     # for its own (larger) callback set.
     # pylint: disable=too-many-arguments
@@ -199,7 +202,8 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
         self._on_connect = on_connect
         self._on_disconnect = on_disconnect
         # on_repeated_failure: sync, fired ONCE per failure streak (after a couple of
-        # consecutive reconnect failures, reset on the next successful connect) so a
+        # consecutive reconnect failures, reset when a healthy connection — see
+        # `_was_healthy` — ends) so a
         # supervisor can surface WHY the server is unreachable without log spam.
         self._on_repeated_failure = on_repeated_failure
         # on_late_response: sync, fired from _log_unmatched for a response that
@@ -262,6 +266,12 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
         self.halted = False
         #: Why we halted (``ClientHalted.reason``), or ``None``.
         self.halted_reason: Optional[str] = None
+        #: Seconds the connection that just failed had been up, when it connected and
+        #: was then dropped before :data:`MIN_HEALTHY_UPTIME` (#403); ``None`` when
+        #: the failure was not that kind (a refused connect, a timeout, a handshake
+        #: the peer failed). Set before ``on_repeated_failure`` fires, so the hook
+        #: can tell "the peer is not there" from "the peer keeps dropping us".
+        self.dropped_after: Optional[float] = None
         self.last_event_ts: Optional[float] = None
 
     # ------------------------------------------------------------------
@@ -287,6 +297,7 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
             # are awaiting the socket teardown below, which would silently turn a
             # fail-closed halt back into a reconnect loop.
             halted_here = False
+            self.dropped_after = None
             try:
                 await self._connect_once()
                 connected_at = self._now()
@@ -298,13 +309,17 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
                     # frames alone, or a finished handshake alone, let a peer
                     # that speaks once and dies reconnect at the base delay
                     # forever with the repeated-failure report never firing.
-                    healthy = self._was_healthy(connected_at)
+                    healthy = self._note_listen_end(connected_at)
                     if healthy:
                         attempt = 0
-                        self._diag_fired = False
                 if not healthy and not self._closing:
                     # The peer closed cleanly but too soon: no exception reaches
-                    # the handlers below, yet it is still a failed connection.
+                    # the handlers below, yet it is still a failed connection — and
+                    # without this line it would leave no trace at all (the
+                    # repeated-failure hook is None in remote mode).
+                    self._report_connect_failure(
+                        "%s closed the connection after %.0f s (%s)", self.PEER,
+                        self.dropped_after, self.uri)
                     self._maybe_report_repeated_failure(attempt)
             except asyncio.CancelledError:
                 raise
@@ -377,6 +392,16 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
                 # is exactly when the user needs the reason re-surfaced, and a
                 # streak that already fired would otherwise stay latched silent.
                 self.rearm_failure_diagnostic()
+
+    def _note_listen_end(self, connected_at: float) -> bool:
+        """Book the end of a connection that was up: healthy (re-arm the report) or a
+        drop (remember how soon, for ``on_repeated_failure``). Returns healthy."""
+        healthy = self._was_healthy(connected_at)
+        if healthy:
+            self._diag_fired = False
+        elif not self._closing:
+            self.dropped_after = self._now() - connected_at
+        return healthy
 
     def _was_healthy(self, connected_at: float) -> bool:
         """Whether the connection that began at ``connected_at`` earned a backoff reset.
@@ -474,8 +499,9 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
     def rearm_failure_diagnostic(self) -> None:
         """Allow ``on_repeated_failure`` to fire again this streak.
 
-        The hook is normally latched once per failure streak (reset only on a
-        successful connect). A supervisor that *suppresses* one firing (e.g. during an
+        The hook is normally latched once per failure streak (reset when a healthy
+        connection — see :meth:`_was_healthy` — ends, and by :meth:`resume`). A
+        supervisor that *suppresses* one firing (e.g. during an
         expected restart) calls this to DEFER — not drop — the diagnostic, so a
         still-failing server surfaces its real error on the next cycle instead of going
         silent for the whole streak.
@@ -485,8 +511,10 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
     def resume(self) -> None:
         """Clear the :class:`ClientHalted` latch so :meth:`run` can be started again.
 
-        The halt exists so a version-skewed peer is not hammered forever; whoever
-        fixed the skew (restarted the agent, updated the node) calls this.
+        The halt exists so a version-skewed peer, or one whose frame is over the
+        size limit, is not hammered forever; whoever fixed the cause (restarted the
+        agent, updated the node, restarted matter-server) calls this — in practice
+        through :meth:`resume_and_run`.
 
         This only clears the latch — it does **not** restart :meth:`run`. The
         caller owns the run task and must start a new one (that is also why
@@ -503,13 +531,15 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
         """
         if self._running:
             self.logger.warning(
-                "%s: resume() ignored while the client is still running — stop it first, "
-                "then start a new run task", self.PEER)
+                "%s: the halted connection is still shutting down; try again in a few seconds",
+                self.PEER)
             return
-        self.logger.info("%s: halt cleared, reconnecting is allowed again (start a new run task)",
-                         self.PEER)
+        self.logger.info("%s: halt cleared, reconnecting", self.PEER)
         self.halted = False
         self.halted_reason = None
+        # The revived connection must be able to report ITS first failure: the
+        # latch may still be set from the streak that ended in the halt.
+        self.rearm_failure_diagnostic()
 
     async def resume_and_run(self) -> bool:
         """Clear a halt and start a fresh run loop. Run it ON the event loop.
@@ -517,14 +547,19 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
         :meth:`resume` alone only clears the latch (issue #403): the loop that
         halted has already exited, so someone must start another. Hand this
         coroutine to ``AsyncRuntime.submit`` from any thread and treat the
-        returned future like the original ``run()`` future — it only finishes
-        when the client is closed or halts again.
+        returned future like the original ``run()`` future. A retry that goes ahead
+        finishes only when the client is closed or halts again, and then returns
+        ``True``.
 
-        A harmless no-op (returns ``False``, logs nothing) when the client is not
-        halted or is closing; also ``False`` when :meth:`resume` refuses because
-        the halted loop is still tearing down.
+        Returns ``False`` at once, without connecting, when there is nothing to
+        retry: the client is not halted (already resumed, e.g. by an earlier click)
+        or is closing — both say so in the log — or :meth:`resume` refuses because
+        the halted loop is still tearing down (it says so itself).
         """
         if not self.halted or self._closing:
+            self.logger.info(
+                "%s: the halted connection was not retried (%s)", self.PEER,
+                "the plugin is closing it" if self._closing else "it is no longer halted")
             return False
         self.resume()
         if self.halted:
@@ -578,8 +613,8 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
         caller's log line must not claim "reconnecting now" over a poke that
         was declined (see ``plugin._install_bridge_node``).
 
-        For the one caller that needs that: the post-install poke
-        (``export_bridge.ExportBridge.retry_now``) runs on the ``threading.Thread``
+        Callers: the post-install poke (``export_bridge.ExportBridge.retry_now``),
+        which runs on the ``threading.Thread``
         the npm install happens on, not the asyncio loop. This never touches
         asyncio state directly — it hands the wake-up to the loop captured in
         :meth:`run` via ``call_soon_threadsafe`` and returns immediately.
@@ -597,9 +632,9 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
           includes the one halt an install actually remedies
           (``ERR_VERSION_MISMATCH`` — see ``bridge_client.TERMINAL_ATTACH_ERRORS``):
           :meth:`resume` only clears the latch and its own docstring says the
-          caller must start a fresh ``run()`` task, and nothing in this codebase
-          does that today. Reviving a halted client is a separate, larger change
-          than a backoff reset; this seam does not attempt it.
+          caller must start a fresh ``run()`` task. That is :meth:`resume_and_run`
+          (matter-server, #403) and ``ExportBridge.revive_after_install`` (the
+          bridge); this seam does not attempt it.
         """
         if not self._running or self._closing or self.halted:
             return False
@@ -680,10 +715,9 @@ class WsJsonClient:  # pylint: disable=too-many-instance-attributes
         if getattr(getattr(exc, "sent", None), "code", None) != CLOSE_MESSAGE_TOO_BIG:
             return None
         return ClientHalted(
-            f"{what} from {self.PEER} ({self.uri}) was larger than the "
-            f"{MAX_FRAME_BYTES // (1024 * 1024)} MiB this plugin accepts, so it cannot be received "
-            f"and reconnecting would fail the same way. Trying again will fail the "
-            f"same way too, for as long as it stays this large",
+            f"{what} from {self.PEER} ({self.uri}) is over the "
+            f"{MAX_FRAME_BYTES // (1024 * 1024)} MiB this plugin accepts, so it can never be "
+            f"received and a retry fails the same way. {self.FRAME_TOO_BIG_REMEDY}".rstrip(),
             reason="frame_too_big")
 
     def _handle_raw(self, raw: Any) -> None:

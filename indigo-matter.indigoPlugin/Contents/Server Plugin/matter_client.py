@@ -100,8 +100,12 @@ class MatterClient(WsJsonClient):
     #: The handshake only SENDS start_listening; the node dump answering it arrives
     #: afterwards through the listen loop. A socket that is accepted and then
     #: dropped before that dump must not count as a working connection, or the
-    #: backoff never grows and the failure report never fires (issue #396).
+    #: backoff never grows and the failure report never fires (issue #396) — and it
+    #: must also stay up MIN_HEALTHY_UPTIME (#403).
     WORKING_NEEDS_FRAME = True
+
+    FRAME_TOO_BIG_REMEDY = ("Restarting does not make it smaller: the node list has to shrink "
+                            "(fewer commissioned nodes) before a retry can work.")
 
     # ------------------------------------------------------------------
     # Handshake + frame vocabulary (the WsJsonClient hooks)

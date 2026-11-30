@@ -302,7 +302,7 @@ class TestResumeRace:
             client.halted = True          # as if a halt had just been latched
             client.resume()
             assert client.halted, "resume() must not touch a live run loop's state"
-            assert "resume() ignored" in logged(mock_logger, "warning")
+            assert "still shutting down" in logged(mock_logger, "warning")
 
             await client.close()
             task.cancel()
@@ -1267,6 +1267,112 @@ class TestUptimeBeforeBackoffResets:
         _, delays, _ = run(scenario(self.MIN))
         assert delays == [1, 1, 1] and not reports, (delays, reports)
 
+    def test_a_frame_on_an_earlier_connection_does_not_count_for_a_later_one(self, mock_logger):
+        # `_frame_seen` is per connection. Sticky, the second and third (silent) connections
+        # would be believed because the first one spoke.
+        clock = _Clock()
+
+        async def scenario():
+            socks = [self._sock(clock, self.MIN, frames_first=1), self._sock(clock, self.MIN, frames_first=0)]
+            return await self._drive(mock_logger, clock, socks, 3)
+        _, delays, _ = run(scenario())
+        assert delays == [1, 2, 4], delays
+
+    def test_uptime_is_measured_from_the_end_of_the_handshake(self, mock_logger):
+        # 29 s inside the handshake plus 1 s listening: 30 s since the socket opened, but only 1 s
+        # up. Timed from before the handshake it would be believed and the backoff would reset.
+        clock = _Clock()
+
+        class SlowHandshake(_EndsWith):
+            async def recv(self):
+                clock.t += 29.0
+                return await super().recv()
+
+        async def scenario():
+            socks = lambda: SlowHandshake(ConnectionError("dropped"), frames_first=1, clock=clock, lifetime=1.0)
+            return await self._drive(mock_logger, clock, socks, 3)
+        _, delays, _ = run(scenario())
+        assert delays == [1, 2, 4], delays
+
+    def test_a_too_soon_clean_close_leaves_a_warning_even_with_no_report_hook(self, mock_logger):
+        # remote mode has no on_repeated_failure: the log line is then the only trace.
+        clock = _Clock()
+
+        async def scenario():
+            return await self._drive(mock_logger, clock,
+                                     lambda: self._sock(clock, 2.0, error=StopAsyncIteration()), 1)
+        run(scenario())
+        said = logged(mock_logger, "warning")
+        assert "closed the connection after" in said and "'matter-server', 2.0" in said, said
+
+    def test_a_too_soon_clean_close_is_quiet_inside_the_expected_restart_window(self, mock_logger):
+        clock = _Clock()
+
+        async def scenario():
+            return await self._drive(mock_logger, clock,
+                                     lambda: self._sock(clock, 2.0, error=StopAsyncIteration()), 1,
+                                     outage_expected=lambda: True)
+        run(scenario())
+        assert "closed the connection" not in logged(mock_logger, "warning")
+        assert "closed the connection after" in logged(mock_logger, "debug")
+
+    def test_a_healthy_clean_close_says_nothing_about_closing(self, mock_logger):
+        clock = _Clock()
+
+        async def scenario():
+            return await self._drive(mock_logger, clock,
+                                     lambda: self._sock(clock, self.MIN, error=StopAsyncIteration()), 1)
+        run(scenario())
+        assert "closed the connection" not in logged(mock_logger, "warning") + logged(mock_logger, "debug")
+
+    def test_a_deliberate_close_stays_silent(self, mock_logger):
+        async def scenario():
+            client = matter_client(mock_logger, FakeWebSocket())
+            task = asyncio.create_task(client.run())
+            await client.wait_connected(timeout=2)
+            await client.close()
+            await asyncio.wait_for(task, timeout=2)
+        run(scenario())
+        assert "closed the connection" not in " ".join(
+            logged(mock_logger, lvl) for lvl in ("debug", "info", "warning", "error"))
+
+    def test_the_hook_can_tell_a_drop_after_connecting_from_a_refusal(self, mock_logger):
+        clock, kinds = _Clock(), []
+        holder = {}
+
+        def hook(_n):
+            kinds.append(holder["client"].dropped_after)
+
+        async def scenario():
+            def factory(**k):
+                holder["client"] = MatterClient(Protocol(), mock_logger, {}, **k)
+                return holder["client"]
+            return await self._drive(mock_logger, clock, lambda: self._sock(clock, 0.5), 3,
+                                     factory=factory, on_repeated_failure=hook)
+        run(scenario())
+        assert kinds == [0.5], f"a drop after connecting reports how long it stayed up: {kinds}"
+
+    def test_a_refused_connect_is_not_a_drop_after_connecting(self, mock_logger):
+        kinds, holder, delays = [], {}, []
+
+        def hook(_n):
+            kinds.append(holder["client"].dropped_after)
+
+        async def refused(_uri):
+            raise ConnectionRefusedError("refused")
+
+        async def scenario():
+            async def fake_sleep(delay):
+                delays.append(delay)
+                if len(delays) >= 3:
+                    await holder["client"].close()
+                await asyncio.sleep(0)
+            holder["client"] = MatterClient(Protocol(), mock_logger, {}, connect=refused, sleep=fake_sleep,
+                                            on_repeated_failure=hook)
+            await asyncio.wait_for(holder["client"].run(), timeout=5)
+        run(scenario())
+        assert kinds == [None], kinds
+
     def test_the_minimum_is_not_below_the_longest_wait(self):
         # The justification for the value: a peer must outlast the worst backoff.
         assert MIN_HEALTHY_UPTIME >= MAX_BACKOFF
@@ -1388,7 +1494,8 @@ class TestOversizedFrameHalts:
         said = logged(mock_logger, "error")
         assert "list of all Matter nodes" in said and "matter-server" in said and "ws://" in said, said
         assert "64 MiB" in said and "not reconnecting" in said, said
-        assert "will fail the same way too" in said, said
+        assert "can never be received" in said, said
+        assert "fewer commissioned nodes" in said, "the halt must say what would let a retry work"
         assert "connection lost" not in logged(mock_logger, "warning"), (
             "a 1009 must not be reported as a plain dropped connection")
 
@@ -1472,7 +1579,9 @@ class TestOversizedHandshakeFrameHalts:
         assert len(connects) == 1
         said = logged(mock_logger, "error")
         assert "handshake frame" in said and "64 MiB" in said and "not reconnecting" in said, said
-        assert "ws://" in said and "will fail the same way too" in said, said
+        assert "ws://" in said and "can never be received" in said, said
+        remedy = "fewer commissioned nodes" if peer == "matter-server" else "Export fewer devices"
+        assert remedy in said, said
         assert "connection lost" not in logged(mock_logger, "warning")
 
     @pytest.mark.parametrize("peer,raise_on", CASES)
@@ -1487,10 +1596,6 @@ class TestOversizedHandshakeFrameHalts:
         client._sleep = sleep
         run(asyncio.wait_for(client.run(), timeout=5))
         assert delays and not client.halted
-
-    def test_both_paths_share_one_check(self):
-        # The listen loop and the handshake must not carry separate copies.
-        assert hasattr(WsJsonClient, "_frame_too_big_halt")
 
 
 class TestResumeAfterHalt:
@@ -1558,6 +1663,52 @@ class TestResumeAfterHalt:
             assert await asyncio.wait_for(client.resume_and_run(), timeout=5) is True
             assert client.halted and len(connects) == 2   # tried once more, halted again
         run(scenario())
+
+
+class TestResumeFollowups:
+    """#403 review: a revived connection must report its next failure; a refused or
+    pointless retry must say so."""
+
+    def test_resume_rearms_the_failure_diagnostic(self, mock_logger):
+        client = matter_client(mock_logger, FakeWebSocket())
+        client.halted, client._diag_fired = True, True
+        client.resume()
+        assert client._diag_fired is False, "the revived connection could never report a failure"
+
+    def test_a_refused_resume_leaves_the_diagnostic_latched(self, mock_logger):
+        client = matter_client(mock_logger, FakeWebSocket())
+        client.halted, client._diag_fired, client._running = True, True, True
+        client.resume()
+        assert client._diag_fired is True and client.halted
+
+    def test_resume_and_run_refused_while_the_halted_loop_is_still_running(self, mock_logger):
+        def connect(_uri):
+            raise _Fatal("connected although resume was refused")
+        client = MatterClient(Protocol(), mock_logger, {}, connect=connect)
+        client.halted, client._running = True, True
+        assert run(client.resume_and_run()) is False
+        assert client.halted
+        assert "still shutting down" in logged(mock_logger, "warning")
+
+    def test_resume_and_run_on_a_client_that_is_not_halted_says_so(self, mock_logger):
+        client = matter_client(mock_logger, FakeWebSocket())
+        assert run(client.resume_and_run()) is False
+        said = logged(mock_logger, "info")
+        assert "was not retried" in said and "no longer halted" in said, said
+
+    def test_resume_and_run_on_a_closing_client_says_so(self, mock_logger):
+        client = matter_client(mock_logger, FakeWebSocket())
+        client.halted, client._closing = True, True
+        assert run(client.resume_and_run()) is False
+        said = logged(mock_logger, "info")
+        assert "was not retried" in said and "closing" in said, said
+
+    def test_resume_logs_plain_text_for_users(self, mock_logger):
+        client = matter_client(mock_logger, FakeWebSocket())
+        client.halted = True
+        client.resume()
+        said = logged(mock_logger, "info")
+        assert "halt cleared, reconnecting" in said and "run task" not in said, said
 
 
 class TestDefaultConnectFrameLimit:

@@ -161,6 +161,9 @@ class BridgeClient(WsJsonClient):
 
     PEER = "bridge node"
 
+    FRAME_TOO_BIG_REMEDY = ("Export fewer devices (the attach answer grows with them), then "
+                            "reload the plugin.")
+
     # The callbacks ARE the API of this class — the plugin injects every seam it
     # needs, exactly as MatterClient does. Grouping them into a struct would move
     # the arity, not remove it.
