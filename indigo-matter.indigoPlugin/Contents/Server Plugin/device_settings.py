@@ -41,6 +41,7 @@ from matter_handlers.settings import (
     settings_for_type,
     verify_write,
 )
+import protocol
 from protocol import MatterWrite
 
 __all__ = [
@@ -537,9 +538,10 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
     # the whole design exists to prevent, and it returned before ever reading
     # back to find out the write had landed.
     last_error: Optional[Exception] = None
+    refusal: Optional[str] = None
     for attempt in (1, 2):
         try:
-            await client.write(write, timeout=timeout)
+            refusal = _refusal_detail(await client.write(write, timeout=timeout))
             last_error = None
             break
         except Exception as exc:  # pylint: disable=broad-except
@@ -605,7 +607,16 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
                           f"device holds the new value).")
         return True, reason or f"{setting.label} is now {setting.value_text(plan.value, bounds)}."
     if on_cause is not None:
-        on_cause(_short_cause(setting, plan.value, read_back, last_error, bounds))
+        on_cause(_short_cause(setting, plan.value, read_back, last_error, bounds, refusal))
+    if refusal is not None and _is_plain_mismatch(read_back, plan.value):
+        # The write was ANSWERED with a refusal and the device still holds its old value
+        # (issue #401). The read-back stays the authority on success; this only says what
+        # the device answered.
+        reason = (f"{setting.label} was NOT applied - the device refused the write ({refusal}). "
+                  f"It still reports {setting.value_text(int(read_back), bounds)} "
+                  f"after being asked for {setting.value_text(plan.value, bounds)}.")
+    elif refusal is not None:
+        reason = f"{reason} The device also answered the write with a refusal ({refusal})."
     if last_error is not None:
         if _is_plain_mismatch(read_back, plan.value) and not isinstance(
                 last_error, (TimeoutError, asyncio.TimeoutError)):
@@ -625,8 +636,23 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
     return False, reason
 
 
+def _refusal_detail(result: Any) -> Optional[str]:
+    """What a write's answer says when it is a refusal (``"Status 136"``), else ``None``.
+
+    The settings path's verdict comes from the read-back, so a fault in the classifier
+    must cost only this extra wording, never the verdict: it is treated as "no refusal".
+    """
+    try:
+        outcome, detail = protocol.classify_write_result(result)
+    except Exception:  # pylint: disable=broad-except
+        # Absorbing: a bug in our own classifier. Safe because success is only ever declared by
+        # the read-back; losing this detail leaves the generic mismatch wording.
+        return None
+    return detail if outcome == protocol.WRITE_REFUSED else None
+
+
 def _short_cause(setting: DeviceSetting, intended: int, read_back: Any, send_error: Any,
-                 bounds: Optional[Bounds] = None) -> str:
+                 bounds: Optional[Bounds] = None, refusal: Optional[str] = None) -> str:
     """One short phrase for why a write failed, for the ``settingsError`` state.
 
     No ``;`` (the state joins several failures with it) and no newlines.
@@ -636,7 +662,9 @@ def _short_cause(setting: DeviceSetting, intended: int, read_back: Any, send_err
     elif read_back is None:
         cause = f"the device answered with no value after {setting.value_text(intended, bounds)}"
     elif _is_plain_mismatch(read_back, intended):
-        if send_error is not None and not isinstance(send_error, (TimeoutError, asyncio.TimeoutError)):
+        if refusal is not None:
+            cause = f"the device rejected {setting.value_text(intended, bounds)} ({refusal})"
+        elif send_error is not None and not isinstance(send_error, (TimeoutError, asyncio.TimeoutError)):
             cause = f"the device rejected {setting.value_text(intended, bounds)}"
         else:
             cause = f"the device ignored the change (still {setting.value_text(int(read_back), bounds)})"
