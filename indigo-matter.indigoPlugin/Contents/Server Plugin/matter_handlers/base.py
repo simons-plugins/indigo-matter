@@ -86,8 +86,35 @@ def node_endpoint(indigo_dev: Any) -> tuple[int, int]:
 TOGGLE_FALLBACK_WARNED: set = set()
 
 
-def _toggle_fallback(indigo_dev: Any, problem: str) -> str:
-    """Warn (once per device) that Toggle fell back to Matter ``Toggle``."""
+_MATTER_TOGGLE_OUTCOME = ("Matter Toggle was sent; the result follows the device's own state, "
+                          "not what Indigo shows")
+
+
+def shown_on_state(indigo_dev: Any, outcome: str = _MATTER_TOGGLE_OUTCOME) -> Optional[bool]:
+    """The on/off state Indigo SHOWS, or ``None`` when it is not a usable ``bool``.
+
+    The one place that decides whether ``onState`` can be trusted for a Toggle
+    (issues #367, #384): only a real ``bool`` counts. A missing state, ``None``,
+    ``"false"`` or ``1`` must never be guessed at by truthiness, and a property
+    that raises (including an AttributeError from inside it) is unusable too.
+    Every ``None`` result logs a WARNING once per device, ending with
+    ``outcome`` so the message says what the caller did instead.
+    """
+    try:
+        shown_on = indigo_dev.onState
+    except Exception as exc:  # pylint: disable=broad-except
+        # Absorbing: any failure reading the shown state. Safe because every
+        # caller takes a defined fallback and the failure is warned about.
+        _warn_unusable_state(indigo_dev, f"reading onState raised {exc!r}", outcome)
+        return None
+    if not isinstance(shown_on, bool):
+        _warn_unusable_state(indigo_dev, f"onState is {shown_on!r}", outcome)
+        return None
+    return shown_on
+
+
+def _warn_unusable_state(indigo_dev: Any, problem: str, outcome: str) -> None:
+    """Warn (once per device) that Toggle had no usable shown state."""
     log = logging.getLogger("Plugin")
     try:
         key = indigo_dev.id
@@ -98,10 +125,8 @@ def _toggle_fallback(indigo_dev: Any, problem: str) -> str:
     if key not in TOGGLE_FALLBACK_WARNED:
         TOGGLE_FALLBACK_WARNED.add(key)
         log.warning(
-            'Toggle "%s": no usable on/off state to toggle from (%s), so Matter Toggle was sent; '
-            "the result follows the device's own state, not what Indigo shows",
-            name, problem)
-    return "Toggle"
+            'Toggle "%s": no usable on/off state to toggle from (%s), so %s',
+            name, problem, outcome)
 
 
 def toggle_command_name(indigo_dev: Any) -> str:
@@ -112,24 +137,16 @@ def toggle_command_name(indigo_dev: Any) -> str:
     KAJPLATS bulb keeps reporting on while dark after a power cut). So Toggle is
     resolved from the on/off state Indigo SHOWS: ``Off`` if shown on, ``On`` if
     shown off. ``Toggle`` is only a defensive fallback, not expected on real
-    relay/dimmer devices (their state is seeded at creation): the state is
-    missing, ``None``, not a real ``bool`` (``"false"`` or ``1`` must not be
-    guessed at), or reading it raises (including an AttributeError from inside
-    the property). Every fallback logs a WARNING once per device.
+    relay/dimmer devices (their state is seeded at creation): see
+    :func:`shown_on_state` for what counts as unusable.
 
     Deliberately reads ``onState`` (on/off), never brightness, and ignores
     ``errorState``: an unreachable device is toggled from its last shown state,
     exactly as before.
     """
-    try:
-        shown_on = indigo_dev.onState
-    except Exception as exc:  # pylint: disable=broad-except
-        # Absorbing: any failure reading the shown state. Safe because the
-        # fallback is the old behaviour (Matter Toggle), never an explicit
-        # command from state we could not read, and it is warned about.
-        return _toggle_fallback(indigo_dev, f"reading onState raised {exc!r}")
-    if not isinstance(shown_on, bool):
-        return _toggle_fallback(indigo_dev, f"onState is {shown_on!r}")
+    shown_on = shown_on_state(indigo_dev)
+    if shown_on is None:
+        return "Toggle"
     command = "Off" if shown_on else "On"
     try:
         name = indigo_dev.name

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from .base import ClusterHandler, IndigoDeviceSpec, MatterCommand, base_props, node_endpoint
+from .base import ClusterHandler, IndigoDeviceSpec, MatterCommand, base_props, node_endpoint, shown_on_state
 from .settings import (
     ATTR_AUTO_RELOCK_TIME,
     ATTR_USER_CODE_TEMPORARY_DISABLE_TIME,
@@ -138,7 +138,8 @@ class DoorLockHandler(ClusterHandler):
         elif device_action == indigo.kDeviceAction.Toggle:
             # Matter DoorLock has no Toggle command — resolve from current device state.
             # on = locked; if currently locked → unlock, else → lock.
-            currently_locked = getattr(indigo_dev, "onState", False)
+            # Anything but a real bool (#384) sends LockDoor, the safe direction.
+            currently_locked = shown_on_state(indigo_dev, "LockDoor was sent (the safe direction)")
             command = self.CMD_UNLOCK if currently_locked else self.CMD_LOCK
         else:
             return None

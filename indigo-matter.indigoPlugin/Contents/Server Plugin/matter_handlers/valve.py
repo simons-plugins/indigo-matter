@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from .base import ClusterHandler, IndigoDeviceSpec, MatterCommand, base_props, node_endpoint
+from .base import ClusterHandler, IndigoDeviceSpec, MatterCommand, base_props, node_endpoint, shown_on_state
 
 # Cluster identifier — ValveConfigurationAndControl (Matter 1.3 spec §9.6)
 CLUSTER_VALVE = 0x0081
@@ -107,7 +107,7 @@ class ValveHandler(ClusterHandler):
             command = CMD_CLOSE
         elif device_action == indigo.kDeviceAction.Toggle:
             # Resolve toggle from current on/off state (relay pattern from on_off.py)
-            currently_on = getattr(indigo_dev, "onState", None)
+            currently_on = shown_on_state(indigo_dev, "no command was sent")
             if currently_on is None:
                 return None  # never guess a water valve's direction from unknown state
             command = CMD_CLOSE if currently_on else CMD_OPEN

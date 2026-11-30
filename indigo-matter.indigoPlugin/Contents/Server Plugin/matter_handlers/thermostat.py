@@ -14,7 +14,9 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from .base import ClusterHandler, IndigoDeviceSpec, MatterAction, MatterWrite, base_props, node_endpoint
+from .base import (
+    ClusterHandler, IndigoDeviceSpec, MatterAction, MatterWrite, base_props, node_endpoint, shown_on_state,
+)
 
 CLUSTER_THERMOSTAT = 0x0201
 CLUSTER_FAN_CONTROL = 0x0202
@@ -304,8 +306,9 @@ class FanControlHandler(ClusterHandler):
             return MatterWrite(node_id, endpoint_id, CLUSTER_FAN_CONTROL,
                                ATTR_FAN_MODE, 0)
         if device_action == indigo.kDeviceAction.Toggle:
-            # Toggle: flip based on current onOffState.
-            if getattr(indigo_dev, "onState", False):
+            # Toggle: flip based on the shown onState; anything but a real bool
+            # (#384) is treated as off, so the fan is switched on.
+            if shown_on_state(indigo_dev, "the fan was switched on") is True:
                 return MatterWrite(node_id, endpoint_id, CLUSTER_FAN_CONTROL,
                                    ATTR_FAN_MODE, 0)
             return self._turn_on(node_id, endpoint_id)
