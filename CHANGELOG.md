@@ -3,6 +3,19 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.6 — A flapping server is reported, and a halted connection can recover
+
+- A matter-server (or bridge) that sent one message and then dropped, over and over, used
+  to reconnect every second forever with no repeated-failure report and no "still not
+  connected" warning. A connection now only counts as healthy once it has stayed up for 30
+  seconds; a drop sooner than that keeps the wait between attempts growing and is reported
+  like any other repeated failure (issue #403).
+- A message over the 64 MiB limit during the connection handshake now halts the connection
+  with a clear error, instead of retrying every second (issue #403).
+- A halted matter-server connection no longer needs a plugin restart. Plugins > Matter >
+  Restart the Matter controller, and a finished install or update of matter-server, now try
+  the connection again. The halt warning in the log says so (issue #403).
+
 ## 2026.39.3 — An unreachable device no longer looks freshly heard from
 
 - After a plugin restart, the devices of a Matter node that was still unreachable showed a
