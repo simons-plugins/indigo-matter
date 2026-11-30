@@ -185,6 +185,20 @@ def _submit_setting_write(plugin, node_id, endpoint_id, dev_id, plan) -> None:
     add(log_escape)
 
 
+def _shown_setting_value(dev_id, key):
+    """What Indigo's state ``key`` holds now, or a sentinel that equals nothing.
+
+    Lets ``_apply_setting`` tell "the state write never happened" from "it happened
+    and a later step failed". Any failure to look reads as "not shown": the
+    conservative answer is to mark the setting unread.
+    """
+    try:
+        return indigo.devices[dev_id].states[key]
+    except Exception:  # pylint: disable=broad-except
+        # Absorbing: an unreadable state is treated as not written (marks unread).
+        return object()
+
+
 def _record_setting_outcome(plugin, dev_id, plan, cause) -> None:
     """Record (cause given) or clear (None) the setting's failure text; never raises."""
     try:
@@ -2153,20 +2167,30 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 self.device_sync.apply_states(dev_id, [{"key": plan.setting.key,
                                                         "value": plan.value}])
             except Exception as exc:  # pylint: disable=broad-except
-                # the write succeeded on the DEVICE; only Indigo's state could not follow.
-                # Subscriptions report on change, so a value that already matches may never
-                # be reported again: the state is NOT promised to correct itself. Mark the
-                # setting unread so the dialog leaves it blank rather than showing the
-                # old value as current (ADR-0020).
-                self.logger.error(
-                    '%s: "%s" took the value on the device, but Indigo\'s state could not be '
-                    "updated (%s); the setting is now treated as not read, so the dialog leaves it "
-                    "blank until the plugin next reads the device", who, label, exc)
-                try:
-                    self.device_sync.mark_setting_unread(dev_id, plan.setting.key)
-                except Exception as inner:  # pylint: disable=broad-except
-                    # bookkeeping after a failed state write must not itself escape
-                    self.logger.warning("%s: could not mark %s unread (%s)", who, label, inner)
+                # The write succeeded on the DEVICE. apply_states can raise after the state
+                # was written and primed (e.g. clearing the error flag at its end), so ask
+                # what Indigo's state holds now rather than assuming (#392).
+                if _shown_setting_value(dev_id, plan.setting.key) == plan.value:
+                    self.logger.error(
+                        '%s: "%s" took the value on the device and Indigo\'s state shows it, but a '
+                        "later step of the state update failed (%s); the setting was not marked as "
+                        "not read", who, label, exc)
+                else:
+                    # Subscriptions report on change, so a value that already matches may
+                    # never be reported again: the state is NOT promised to correct itself.
+                    # Mark the setting unread so it is shown as not read (the dialog will not
+                    # offer the old value as current) until the device next reports it
+                    # (ADR-0020).
+                    self.logger.error(
+                        '%s: "%s" took the value on the device, but Indigo\'s state could not be '
+                        "updated (%s); the setting is shown as not read (the dialog will not offer the "
+                        "old value as current) until the device next reports it, for example after a "
+                        "reconnect or a plugin restart", who, label, exc)
+                    try:
+                        self.device_sync.mark_setting_unread(dev_id, plan.setting.key)
+                    except Exception as inner:  # pylint: disable=broad-except
+                        # bookkeeping after a failed state write must not itself escape
+                        self.logger.warning("%s: could not mark %s unread (%s)", who, label, inner)
             # the device holds the value, so an older failure sentence is out of date
             _record_setting_outcome(self, dev_id, plan, None)
             return

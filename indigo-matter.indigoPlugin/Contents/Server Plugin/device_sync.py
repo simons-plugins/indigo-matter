@@ -4372,7 +4372,10 @@ class DeviceSync:
 
         ``warn_once_key``: a refusal is a WARNING the first time this key is seen this run
         and a DEBUG line after that (#392), for a caller that retries the same write on
-        every report. The key is still returned as failed every time.
+        every report. The key is still returned as failed every time. The key is
+        ``(device id, setting key)`` and the message names that setting; callers without
+        a key get the generic message. The caller forgets the key once a clear succeeds
+        (:meth:`clear_setting_failure`), so a later refusal warns again.
         """
         failed: set = set()
         written: set = set()
@@ -4395,13 +4398,16 @@ class DeviceSync:
             except Exception as exc:  # pylint: disable=broad-except
                 # one refused state write must not stop the others; named and counted
                 failed.add(kv["key"])
-                log = self.logger.warning
-                if warn_once_key is not None:
-                    if warn_once_key in self._clear_failure_warned:
-                        log = self.logger.debug
-                    self._clear_failure_warned.add(warn_once_key)
-                log("%s: could not write state %r: %s",
-                    device_log_name(getattr(dev, "id", "?")), kv["key"], exc)
+                if warn_once_key is None:
+                    self.logger.warning("%s: could not write state %r: %s",
+                                        device_log_name(getattr(dev, "id", "?")), kv["key"], exc)
+                    continue
+                log = self.logger.debug if warn_once_key in self._clear_failure_warned else self.logger.warning
+                self._clear_failure_warned.add(warn_once_key)
+                log("%s: could not write state %r while clearing the failure text of setting %r: %s; "
+                    "the clear is retried on each matching report, and further refusals are logged "
+                    "at debug", device_log_name(getattr(dev, "id", "?")), kv["key"],
+                    warn_once_key[-1], exc)
         return failed
 
     @staticmethod
@@ -4504,8 +4510,11 @@ class DeviceSync:
         value tries again. If Indigo keeps refusing the clear, that is warned about once
         per device and setting per run (#392); the retries stay, quietly.
         """
+        warn_key = (int(dev_id), setting.key)
         with self._error_edit_lock:
-            if self._edit_settings_error(dev_id, setting, None, warn_once_key=(int(dev_id), setting.key)):
+            if self._edit_settings_error(dev_id, setting, None, warn_once_key=warn_key):
+                # a later, unrelated refusal is a new episode and warns again
+                self._clear_failure_warned.discard(warn_key)
                 with self._lock:
                     self._failed_requests.pop((int(dev_id), setting.key), None)
 
@@ -4653,8 +4662,11 @@ class DeviceSync:
     def mark_setting_unread(self, dev_id: Any, key: str) -> None:
         """Make a setting not-primed again and flag its display as unknown.
 
-        For a write whose read-back got no answer: the state still holds the old
-        value, which must not read as confirmed.
+        For a setting whose state can no longer be vouched for: the state still holds an
+        older value, which must not read as confirmed. Callers: a write whose read-back
+        got no answer, an ``apply_setting`` call that crashed (what the device holds is
+        unknown), and a good write whose Indigo state write then failed (plugin.py's
+        setting-apply path).
         """
         try:
             dev = indigo.devices[int(dev_id)]
