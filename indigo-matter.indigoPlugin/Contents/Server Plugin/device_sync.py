@@ -1148,6 +1148,7 @@ class DeviceSync:
                         # The new node's readings are the ones to trust, not whatever
                         # this device read from the node it is leaving.
                         self._forget_settings_read(dev)
+                        self._forget_handler_knowledge(dev)
                         dev.replacePluginPropsOnServer(rebound_props(
                             dict(dev.pluginProps), new_node,
                             software_version=software_version if old.type_id == "matterNode" else None))
@@ -4636,6 +4637,19 @@ class DeviceSync:
             # a display label must never stop a state write; fall back to the number
             self.logger.debug("no display label for %s=%r", setting.key, value, exc_info=True)
         return str(value)
+
+    def _forget_handler_knowledge(self, dev: Any) -> None:
+        """Make the device's handler drop anything it remembers per device (a lock's
+        RequirePin status, #389): the new node may not report it. Never raises, so it
+        cannot break a node replace."""
+        try:
+            forget = getattr(self.registry.handler_for_device(dev), "forget", None)
+            if forget is not None:
+                forget(dev.id)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: a stale remembered value is a missing hint at worst, never a reason
+            # to leave the device on its old node.
+            self.logger.debug("could not clear handler knowledge for device %s: %s", getattr(dev, "id", "?"), exc)
 
     def _forget_settings_read(self, dev: Any) -> None:
         """Drop every "read this run" entry of *dev* (it is about to change node)."""

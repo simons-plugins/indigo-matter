@@ -26,6 +26,17 @@ current version is `Info.plist`'s `PluginVersion`.
   to device states the plugin does not declare, and the settings generator now sees the Thread
   diagnostics handler.
 
+## 2026.39.4 — A lock that needs a PIN now says so
+
+- A lock whose "require PIN for remote operation" setting has been switched on in another
+  app (Apple Home, for example) refuses every lock and unlock Indigo sends, because Indigo
+  sends no PIN, and the log only said "Matter command ... failed" (issue #389). The plugin
+  now reads that setting and logs one warning naming the lock, once per plugin start and
+  again if the setting is switched off and back on. A note about the setting is also added
+  to that lock's command-failure line. The setting is only read: the plugin never changes
+  it and never offers it, so turn it off in the app that turned it on. Not verified on a
+  real lock yet.
+
 ## 2026.39.3 — An unreachable device no longer looks freshly heard from
 
 - After a plugin restart, the devices of a Matter node that was still unreachable showed a

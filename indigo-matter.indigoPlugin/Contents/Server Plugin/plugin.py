@@ -56,6 +56,7 @@ from http_handlers import HttpApi
 from launch_agent import (RESPAWN_LOOP_PHRASE, RESPAWN_UNDECIDED, STARTUP_GRACE_SECONDS, VERDICT_CONFLICT_FREE,
                           VERDICT_DEAD, VERDICT_RESPAWNING)
 from matter_client import MatterClient
+from matter_handlers.door_lock import PIN_FAILURE_NOTE
 from matter_handlers.registry import HandlerRegistry
 from node_replace_menu_mixin import NodeReplaceMenuMixin
 from matter_handlers.settings import implements, settings_for_type
@@ -2828,6 +2829,26 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                                 "whether the device accepted it", self._action_label(action), dev.name, shown)
         return outcome
 
+    def _pin_hint(self, dev) -> str:
+        """A leading space plus the PIN note when *dev* is a lock known to require a PIN, else "".
+
+        Added to EVERY non-timeout failure for such a lock, whatever the actual error, so the
+        note is worded as a standing fact, not the cause. Never raises: it only decorates a
+        failure line, which must be logged whatever happens here (issue #389)."""
+        try:
+            if getattr(dev, "deviceTypeId", None) != "matterLock":
+                return ""
+            handler = self.registry.handler_for_device(dev)
+            if handler is not None and handler.requires_pin(dev):
+                return " " + PIN_FAILURE_NOTE
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: a lookup failure must not replace the real error line; the
+            # worst outcome is the failure line without the extra explanation. The debug
+            # call cannot raise: logging swallows handler errors and %s of an exception
+            # is str(exc).
+            self.logger.debug("PIN note lookup for %s failed: %s", getattr(dev, "name", "?"), exc)
+        return ""
+
     def _send_matter_command(self, action, dev) -> bool:
         if self.runtime is None or self.matter is None:
             self.logger.warning('Command to "%s" was not sent: the Matter connection is not started', dev.name)
@@ -2848,7 +2869,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # are reported at ERROR with the device named and both leave a visible
             # errorState; a downed server also marks devices unreachable independently
             # via _on_disconnected, so the shared "cmd failed" state is short-lived.
-            self.logger.error("Matter command to %s (%s) failed: %s", dev.name, label, exc)
+            hint = self._pin_hint(dev)
+            self.logger.error("Matter command to %s (%s) failed: %s%s", dev.name, label, exc, hint)
             dev.setErrorStateOnServer("cmd failed")
             return False
         # The send worked. What the device answered is judged OUTSIDE the try above, so a
