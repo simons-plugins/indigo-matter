@@ -539,9 +539,10 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
     # back to find out the write had landed.
     last_error: Optional[Exception] = None
     refusal: Optional[str] = None
+    check_fault: Optional[str] = None
     for attempt in (1, 2):
         try:
-            refusal = _refusal_detail(await client.write(write, timeout=timeout))
+            refusal, check_fault = _refusal_detail(await client.write(write, timeout=timeout))
             last_error = None
             break
         except Exception as exc:  # pylint: disable=broad-except
@@ -605,6 +606,11 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
             return True, (f"{setting.label} is now {setting.value_text(plan.value, bounds)} "
                           f"(the send reported an error — {last_error} — but the "
                           f"device holds the new value).")
+        if refusal is not None:
+            # The device already held the value, so the write's refusal changed nothing; say
+            # so rather than hide it (issue #401). Mutually exclusive with `last_error`.
+            return True, (f"{setting.label} is now {setting.value_text(plan.value, bounds)} (the device "
+                          f"answered the write with a refusal, {refusal}; it already held this value).")
         return True, reason or f"{setting.label} is now {setting.value_text(plan.value, bounds)}."
     if on_cause is not None:
         on_cause(_short_cause(setting, plan.value, read_back, last_error, bounds, refusal))
@@ -616,7 +622,7 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
                   f"It still reports {setting.value_text(int(read_back), bounds)} "
                   f"after being asked for {setting.value_text(plan.value, bounds)}.")
     elif refusal is not None:
-        reason = f"{reason} The device also answered the write with a refusal ({refusal})."
+        reason = f"{reason} The write itself was refused ({refusal})."
     if last_error is not None:
         if _is_plain_mismatch(read_back, plan.value) and not isinstance(
                 last_error, (TimeoutError, asyncio.TimeoutError)):
@@ -627,6 +633,8 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
                       f"after being asked for {setting.value_text(plan.value, bounds)}.")
         else:
             reason = f"{reason} The send also failed: {last_error}."
+    if check_fault is not None:
+        reason = f"{reason} The write's answer could not be checked ({check_fault})."
     if read_error is not None:
         # The write leg names its error; this one used to discard the exception
         # entirely, so a timeout, a dead socket and a protocol error all read as
@@ -636,19 +644,22 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
     return False, reason
 
 
-def _refusal_detail(result: Any) -> Optional[str]:
-    """What a write's answer says when it is a refusal (``"Status 136"``), else ``None``.
+def _refusal_detail(result: Any) -> tuple[Optional[str], Optional[str]]:
+    """``(refusal, check_fault)`` for a write's answer.
 
-    The settings path's verdict comes from the read-back, so a fault in the classifier
-    must cost only this extra wording, never the verdict: it is treated as "no refusal".
+    ``refusal`` is what the answer says when it is a refusal (``"Status 136"``), else ``None``.
+    ``check_fault`` is the text of an exception the classifier itself raised, else ``None``.
+    The settings path's verdict comes from the read-back, so a fault in the classifier costs
+    only extra wording, never the verdict; this module has no logger, so the fault is
+    returned for the failure reason to carry rather than dropped.
     """
     try:
         outcome, detail = protocol.classify_write_result(result)
-    except Exception:  # pylint: disable=broad-except
+    except Exception as exc:  # pylint: disable=broad-except
         # Absorbing: a bug in our own classifier. Safe because success is only ever declared by
-        # the read-back; losing this detail leaves the generic mismatch wording.
-        return None
-    return detail if outcome == protocol.WRITE_REFUSED else None
+        # the read-back, and the exception text is returned to be shown in the failure reason.
+        return None, str(exc) or type(exc).__name__
+    return (detail if outcome == protocol.WRITE_REFUSED else None), None
 
 
 def _short_cause(setting: DeviceSetting, intended: int, read_back: Any, send_error: Any,
@@ -670,6 +681,8 @@ def _short_cause(setting: DeviceSetting, intended: int, read_back: Any, send_err
             cause = f"the device ignored the change (still {setting.value_text(int(read_back), bounds)})"
     else:
         cause = f"the device answered with something unreadable after {setting.value_text(intended, bounds)}"
+    if refusal is not None and not _is_plain_mismatch(read_back, intended):
+        cause = f"{cause} (the write was refused: {refusal})"
     return cause.replace(";", ",").replace("\n", " ")
 
 

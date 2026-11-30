@@ -295,9 +295,9 @@ class ProtocolError(Exception):
 
     def __init__(self, code: Any, details: str = "", *, reason: Optional[str] = None,
                  status: Any = None, cluster_status: Any = None) -> None:
-        # The device's own Matter status is the one fact that says WHY a command was refused
-        # (issue #401), so it is printed when the server sent it. No name table: a number is
-        # what the user can look up, and a wrong name would be worse than none.
+        # matter-server may attach the device's Matter status/cluster status to an error frame
+        # (any request, not only commands); it is the most direct clue to why a request failed,
+        # so print it when present (issue #401). Numbers only: there is no name table.
         shown = [f"{label} {value}" for label, value in
                  (("status", status), ("cluster status", cluster_status)) if value is not None]
         suffix = f" (Matter {', '.join(shown)})" if shown else ""
