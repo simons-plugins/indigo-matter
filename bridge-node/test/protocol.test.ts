@@ -109,6 +109,7 @@ describe("attach (§3.1)", () => {
             cold.injectedFailures.set(123456791, {
                 stage: "create",
                 reason: "aggregator.add failed: endpoint id already in use",
+                live: false,
             });
             const client = await connectCold();
             const response = await client.request(golden.attach_with_failed_endpoint.request);
@@ -118,6 +119,10 @@ describe("attach (§3.1)", () => {
                 (golden.attach_with_failed_endpoint.response.result as Record<string, unknown>).failedEndpoints,
             );
             assert.equal((response.result as { endpointCount: number }).endpointCount, 2);
+            assert.deepEqual(
+                (response.result as { warnings: string[] }).warnings,
+                (golden.attach_with_failed_endpoint.response.result as { warnings: string[] }).warnings,
+            );
             // The post-attach step (the countdown sweep, #203) must still run.
             await new Promise(resolve => setTimeout(resolve, 20));
             assert.equal(cold.afterAttachCalls, 1);

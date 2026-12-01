@@ -149,7 +149,13 @@ export const statusWithFailedEndpoint = {
     ]
 } satisfies StatusReport;
 
-/** #379 §4.3 — `get_status` carrying one `failedEndpoints` entry per {@link FailureStage}. */
+/**
+ * #379 §4.3 — `get_status` carrying one `failedEndpoints` entry per {@link FailureStage}, plus a second
+ * entry for device 123456796 (its old identity would not close, so the create of its new one was blocked).
+ * `live` is per IDENTITY: 123456794's recreate entry is live because the OLD endpoint is still published
+ * (see `endpoints`, which shows it as an onOffLight), while 123456795's rekey entry is not live because the
+ * accessory was withdrawn.
+ */
 export const statusFailedEndpoints = {
     commissioned: true,
     fabrics: [
@@ -159,7 +165,7 @@ export const statusFailedEndpoints = {
             vendorId: 4937
         }
     ],
-    endpointCount: 3,
+    endpointCount: 4,
     endpoints: [
         {
             indigoDeviceId: 123456792,
@@ -174,8 +180,14 @@ export const statusFailedEndpoints = {
             role: "onOffLight"
         },
         {
-            indigoDeviceId: 123456796,
+            indigoDeviceId: 123456794,
             endpointNumber: 6,
+            publishedAs: "indigo-123456794",
+            role: "onOffLight"
+        },
+        {
+            indigoDeviceId: 123456796,
+            endpointNumber: 7,
             publishedAs: "indigo-123456796",
             role: "onOffPlugInUnit"
         }
@@ -186,9 +198,10 @@ export const statusFailedEndpoints = {
         "export failed for device 123456791 (Porch Light) at stage create: aggregator.add failed: endpoint id already in use",
         "export failed for device 123456792 (Hall Light) at stage state: device 123456792 (dimmableLight): the endpoint is live, but its exported state could not be applied and it may show stale state until the plugin pushes it again: level out of range",
         "export failed for device 123456793 (Study Lamp) at stage update: label write failed",
-        "export failed for device 123456794 (Shed Light) at stage recreate: aggregator.add failed after the old endpoint was closed",
-        "export failed for device 123456795 (Cellar Light) at stage rekey: command watcher could not be re-wired",
-        "export failed for device 123456796 (Garage Plug) at stage remove: endpoint 123456796 failed to close: close failed"
+        "export failed for device 123456794 (Shed Light) at stage recreate: endpoint 123456794 failed to close: close failed",
+        "export failed for device 123456795 (Cellar Light) at stage rekey: the accessory was withdrawn because it could not be re-keyed (command watcher could not be re-wired); it returns at the next attach",
+        "export failed for device 123456796 (Garage Plug) at stage remove: endpoint 123456796 failed to close: close failed",
+        "export failed for device 123456796 (Garage Light) at stage create: not created: device 123456796 is still publishing accessory identity indigo-123456796"
     ],
     subscriptionChurn: {
         checked: true,
@@ -238,12 +251,12 @@ export const statusFailedEndpoints = {
         {
             indigoDeviceId: 123456794,
             label: "Shed Light",
-            role: "onOffLight",
+            role: "dimmableLight",
             publishedAs: "indigo-123456794",
             stage: "recreate",
-            live: false,
+            live: true,
             code: "internal",
-            reason: "aggregator.add failed after the old endpoint was closed"
+            reason: "endpoint 123456794 failed to close: close failed"
         },
         {
             indigoDeviceId: 123456795,
@@ -253,7 +266,7 @@ export const statusFailedEndpoints = {
             stage: "rekey",
             live: false,
             code: "internal",
-            reason: "command watcher could not be re-wired"
+            reason: "the accessory was withdrawn because it could not be re-keyed (command watcher could not be re-wired); it returns at the next attach"
         },
         {
             indigoDeviceId: 123456796,
@@ -264,6 +277,16 @@ export const statusFailedEndpoints = {
             live: true,
             code: "internal",
             reason: "endpoint 123456796 failed to close: close failed"
+        },
+        {
+            indigoDeviceId: 123456796,
+            label: "Garage Light",
+            role: "onOffLight",
+            publishedAs: "indigo-123456796~2",
+            stage: "create",
+            live: false,
+            code: "internal",
+            reason: "not created: device 123456796 is still publishing accessory identity indigo-123456796"
         }
     ]
 } satisfies StatusReport;

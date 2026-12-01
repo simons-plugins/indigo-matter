@@ -16,6 +16,7 @@ import {
     type DriftEntry,
     type EndpointSpec,
     ErrorCode,
+    FAILED_ENDPOINT_WARNING_PREFIX,
     type FabricInfo,
     type FailedEndpoint,
     type FailureStageValue,
@@ -291,11 +292,16 @@ export class StubBridge implements BridgeFacade {
     poisonStatus = false;
 
     /**
-     * #379 failure injection: an attach reconcile does not build these devices
-     * and reports them in {@link failedEndpoints} with the stage given, while
-     * the attach itself still succeeds — what a real node does.
+     * #379 failure injection, keyed on device id. An attach reconcile reports each injected device
+     * in {@link failedEndpoints} (one entry for the identity it asked for, as the node does) and the
+     * attach itself still succeeds. What it models: `create`/`recreate`/`rekey` (the identity is not
+     * built; `live` is whatever the test says), `state` (built and live) and `update` and `remove`
+     * (the endpoint is left as it was). It raises `FAILED_ENDPOINT_WARNING_PREFIX` warnings like the
+     * node and replaces the list per reconcile. What it does NOT model: the node's real ordering
+     * (removals, rekeys, creates, updates), blocked creates, the all-failed and bridge-health verdicts,
+     * ConfigurationVersion, or the effect of a failure on the endpoint numbers.
      */
-    readonly injectedFailures = new Map<number, { stage: FailureStageValue; reason: string }>();
+    readonly injectedFailures = new Map<number, { stage: FailureStageValue; reason: string; live: boolean }>();
     /** §4.3 — what `get_status` reports as failed; a reconcile replaces it. */
     failedEndpoints: FailedEndpoint[] = [];
 
@@ -409,22 +415,39 @@ export class StubBridge implements BridgeFacade {
     }
 
     async reconcile(endpoints: readonly EndpointSpec[], replaceAll: boolean): Promise<StatusReport> {
-        const failing = new Set(
-            endpoints.filter(spec => this.injectedFailures.has(spec.indigoDeviceId)).map(spec => spec.indigoDeviceId),
+        // Only the stages that leave the identity unbuilt keep a device out of the model.
+        const unbuilt = new Set(
+            endpoints
+                .filter(spec => {
+                    const stage = this.injectedFailures.get(spec.indigoDeviceId)?.stage;
+                    return stage === "create" || stage === "recreate" || stage === "rekey";
+                })
+                .map(spec => spec.indigoDeviceId),
         );
-        this.model.reconcile(endpoints, replaceAll, failing);
+        this.model.reconcile(endpoints, replaceAll, unbuilt);
         this.failedEndpoints = endpoints
-            .filter(spec => failing.has(spec.indigoDeviceId))
-            .map(spec => ({
-                indigoDeviceId: spec.indigoDeviceId,
-                label: spec.label,
-                role: spec.role,
-                publishedAs: spec.publishedAs,
-                stage: this.injectedFailures.get(spec.indigoDeviceId)!.stage,
-                live: false,
-                code: "internal" as const,
-                reason: this.injectedFailures.get(spec.indigoDeviceId)!.reason,
-            }));
+            .filter(spec => this.injectedFailures.has(spec.indigoDeviceId))
+            .map(spec => {
+                const injected = this.injectedFailures.get(spec.indigoDeviceId)!;
+                return {
+                    indigoDeviceId: spec.indigoDeviceId,
+                    label: spec.label,
+                    role: spec.role,
+                    publishedAs: spec.publishedAs,
+                    stage: injected.stage,
+                    live: injected.live,
+                    code: "internal" as const,
+                    reason: injected.reason,
+                };
+            });
+        this.warnings = [
+            ...this.warnings.filter(warning => !warning.startsWith(FAILED_ENDPOINT_WARNING_PREFIX)),
+            ...this.failedEndpoints.map(
+                failed =>
+                    `${FAILED_ENDPOINT_WARNING_PREFIX} ${failed.indigoDeviceId} (${failed.label}) ` +
+                    `at stage ${failed.stage}: ${failed.reason}`,
+            ),
+        ];
         return this.getStatus();
     }
 

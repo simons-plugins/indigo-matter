@@ -721,7 +721,11 @@ export class BridgeNode implements BridgeFacade {
                 // A reconcile no longer throws for a device that would not close (#379).
                 this.log(
                     `Could not withdraw all the restored endpoints; ${this.registry.size} remain in the Matter ` +
-                        "tree even though the node is refusing to serve",
+                        "tree even though the node is refusing to serve: " +
+                        this.registry
+                            .summaries()
+                            .map(summary => `device ${summary.indigoDeviceId} (${summary.publishedAs})`)
+                            .join(", "),
                 );
             }
         } catch (error) {
@@ -1685,11 +1689,10 @@ export class BridgeNode implements BridgeFacade {
             // create in one plan — has its role and label put straight back by
             // the `check` below rather than being left as a bare number.
             this.forgetRemoved(before);
-            // In a `finally` because a part-applied reconcile (registry.ts is
-            // explicit that there is no transaction across several `add`s) has
-            // still created endpoints, and those are exactly the numbers worth
-            // checking. Skipping the check on the failure path would leave the
-            // one case where drift is most likely un-looked-at.
+            // In a `finally` because a reconcile that throws AFTER it started mutating
+            // (since #379 only an unexpected failure, or the whole-bridge verdict
+            // `reconcileNow` reaches when every operation failed) has still created
+            // endpoints, and those are exactly the numbers worth checking.
             this.checkDrift();
         }
         this.warnOnEndpointCount();

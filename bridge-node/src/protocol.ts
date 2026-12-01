@@ -370,11 +370,18 @@ export type FailureStageValue = (typeof FailureStage)[keyof typeof FailureStage]
 export const FAILED_ENDPOINT_WARNING_PREFIX = "export failed for device";
 
 /**
- * #379 §4.3 — one device an attach reconcile could not (fully) apply.
+ * #379 §4.3 — one operation an attach reconcile could not (fully) apply, about
+ * one accessory IDENTITY.
  *
- * `live` is whether the registry still holds an endpoint for `indigoDeviceId`
- * after the failure; `code` is the protocol error the failure used to abort the
- * whole attach with; `reason` is prose for logs and carries no stack.
+ * `publishedAs`, `label` and `role` describe the identity the operation was
+ * about; `indigoDeviceId` is the device the plugin asked for it under (for
+ * `remove`: the device it was live under). A device can therefore have several
+ * entries (a migrate onto an exported device whose old identity will not close
+ * fails once per identity). `live` is whether the node still PUBLISHES this
+ * identity, under any device; whether a given DEVICE has an endpoint is read
+ * from {@link StatusReport.endpoints}, never from `live`. `code` is the protocol
+ * error the failure used to abort the whole attach with; `reason` is prose for
+ * logs and carries no stack.
  */
 export interface FailedEndpoint {
     indigoDeviceId: number;
@@ -588,10 +595,12 @@ export interface StatusReport {
     /**
      * Devices the last reconcile could not apply (issue #379). Additive since
      * 0.19.0 with no `protocolVersion` bump, the precedent `sessionHygiene` set.
-     * Always present, empty when none failed. Current, not historical: each
-     * reconcile replaces it, `upsert_endpoint` sets or clears its own device's
-     * entry, `remove_endpoint` clears it. A client reading an older node (key
-     * absent) must not take that as "none failed".
+     * Always present, empty when none failed. Current, not historical: a
+     * reconcile that reaches mutation replaces it (a refused attach leaves the
+     * previous list), `upsert_endpoint` sets or clears the entry of the identity
+     * it touched, `remove_endpoint` clears the entries of the device it removed.
+     * One entry per failed operation, keyed on `publishedAs`. A client reading
+     * an older node (key absent) must not take that as "none failed".
      */
     failedEndpoints: FailedEndpoint[];
 }

@@ -2281,7 +2281,7 @@ describe("driving-device rekey (issue #246/ADR-0011)", () => {
         }
     });
 
-    it("throws instead of skipping a rekey whose fromDeviceId is no longer live (planner/live disagreement)", async () => {
+    it("refuses the whole attach when two rekeys claim the same source identity, before mutating anything", async () => {
         // Two desired specs racing for the SAME identity — a shape
         // `parseEndpointSpecs` refuses at the wire layer, constructed here
         // directly against `reconcile()` to reach the registry's own runtime
@@ -6040,6 +6040,8 @@ describe("an attach reconcile attempts every device and reports the ones that fa
         Object.fromEntries(h.registry.summaries().map(s => [s.indigoDeviceId, s.endpointNumber]));
     const summary = (h: Harness): [number, string, boolean][] =>
         h.registry.failedEndpoints().map(f => [f.indigoDeviceId, f.stage, f.live]);
+    const detail = (h: Harness): [string, number, string, boolean][] =>
+        h.registry.failedEndpoints().map(f => [f.publishedAs, f.indigoDeviceId, f.stage, f.live]);
     const labelOf = (h: Harness, id: number): string | undefined =>
         (
             [...h.aggregator.parts]
@@ -6091,8 +6093,8 @@ describe("an attach reconcile attempts every device and reports the ones that fa
             assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [1, 3]);
             assert.equal(version(h), start + 1, "ConfigurationVersion moves once, whatever else failed");
             assert.ok(
-                [...h.warnings.keys()].includes("export-failed:2") &&
-                    h.warnings.get("export-failed:2")!.startsWith(FAILED_ENDPOINT_WARNING_PREFIX),
+                [...h.warnings.keys()].includes(`export-failed:${uniqueIdFor(2)}`) &&
+                    h.warnings.get(`export-failed:${uniqueIdFor(2)}`)!.startsWith(FAILED_ENDPOINT_WARNING_PREFIX),
             );
             h.recordIdentities();
             const before = numbers(h);
@@ -6119,7 +6121,7 @@ describe("an attach reconcile attempts every device and reports the ones that fa
                 [],
                 "no drift",
             );
-            assert.equal(h.warnings.has("export-failed:2"), false);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(2)}`), false);
         } finally {
             await h.close();
         }
@@ -6233,7 +6235,9 @@ describe("an attach reconcile attempts every device and reports the ones that fa
             breakClose(old);
             await h.registry.reconcile([spec(1, Role.dimmableLight), spec(2, Role.onOffLight)], false);
             assert.deepEqual(summary(h), [[1, "recreate", true]]);
-            assert.equal(h.registry.failedEndpoints()[0]!.role, Role.onOffLight, "reports what is live");
+            const [entry] = h.registry.failedEndpoints();
+            assert.equal(entry!.role, Role.dimmableLight, "the entry describes the identity the operation was about");
+            assert.match(entry!.reason, /refused to close/, "and its reason names the close failure");
             assert.deepEqual(treeIds(h), idsOf(1, 2), "no duplicate endpoint id was added");
             assert.deepEqual(h.registry.summaries().map(s => s.role), [Role.onOffLight, Role.onOffLight]);
         } finally {
@@ -6285,7 +6289,8 @@ describe("an attach reconcile attempts every device and reports the ones that fa
                 ],
                 false,
             );
-            assert.deepEqual(summary(h), [[101, "rekey", false]]);
+            // `live` is per IDENTITY: it is back under device 1 and still published.
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 101, "rekey", true]]);
             assert.deepEqual(
                 h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
                 [
@@ -6316,7 +6321,8 @@ describe("an attach reconcile attempts every device and reports the ones that fa
             );
             restore();
             assert.deepEqual(summary(h), [[101, "update", true]]);
-            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [101]);
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [101], "the rekey stands");
+            assert.deepEqual(treeIds(h), idsOf(1), "and nothing was added or removed in the tree");
         } finally {
             await h.close();
         }
@@ -6358,17 +6364,17 @@ describe("an attach reconcile attempts every device and reports the ones that fa
             // A reconcile that no longer asks for the device drops its entry (and its warning).
             await h.registry.reconcile([spec(1, Role.onOffLight)], false);
             assert.deepEqual(h.registry.failedEndpoints(), []);
-            assert.equal(h.warnings.has("export-failed:2"), false);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(2)}`), false);
 
             // A failed upsert sets it, a successful one clears it.
             unpatch = failAdd(h, 5);
             await assert.rejects(() => h.registry.upsert(spec(5, Role.onOffLight)), /refused to add/);
             assert.deepEqual(summary(h), [[5, "create", false]]);
-            assert.ok(h.warnings.has("export-failed:5"));
+            assert.ok(h.warnings.has(`export-failed:${uniqueIdFor(5)}`));
             unpatch();
             await h.registry.upsert(spec(5, Role.onOffLight));
             assert.deepEqual(h.registry.failedEndpoints(), []);
-            assert.equal(h.warnings.has("export-failed:5"), false);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(5)}`), false);
 
             // An upsert whose state fails keeps `internal` + the phrase, and records `state`.
             const restore = failSet(uniqueIdFor(6), "levelControl", "no level");
@@ -6383,7 +6389,7 @@ describe("an attach reconcile attempts every device and reports the ones that fa
             // remove_endpoint clears it.
             await h.registry.remove(6);
             assert.deepEqual(h.registry.failedEndpoints(), []);
-            assert.equal(h.warnings.has("export-failed:6"), false);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(6)}`), false);
         } finally {
             await h.close();
         }
@@ -6394,31 +6400,395 @@ describe("an attach reconcile attempts every device and reports the ones that fa
         try {
             const unpatch = failAdd(h, 2);
             await h.registry.reconcile([1, 2].map(id => spec(id, Role.onOffLight)), false);
-            const warning = h.warnings.get("export-failed:2");
+            const warning = h.warnings.get(`export-failed:${uniqueIdFor(2)}`);
             assert.ok(warning?.startsWith(FAILED_ENDPOINT_WARNING_PREFIX), String(warning));
             assert.match(warning!, /device 2 \(Device 2\)/);
-            assert.equal(h.warnings.has("export-failed:1"), false);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(1)}`), false);
             unpatch();
             await h.registry.reconcile([1, 2].map(id => spec(id, Role.onOffLight)), false);
-            assert.equal(h.warnings.has("export-failed:2"), false);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(2)}`), false);
         } finally {
             await h.close();
         }
     });
 
-    it("10. when every device fails the reconcile still resolves, lists them all, and nothing is live", async () => {
+    it("10. when EVERY operation of a reconcile fails it is a whole-attach error, not N broken devices", async () => {
         const h = await harness();
         const aggregator = h.aggregator as unknown as Patchable;
         const real = aggregator.add.bind(h.aggregator);
         try {
             aggregator.add = () => Promise.reject(new Error("matter.js is unwell"));
-            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
-            assert.deepEqual(summary(h), [[1, "create", false], [2, "create", false], [3, "create", false]]);
+            const error = await rejects(
+                () => h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false),
+                ErrorCode.internal,
+            );
+            assert.match(error.message, /all 3 operations failed; first: matter\.js is unwell/);
             assert.equal(h.registry.size, 0);
-            assert.deepEqual(h.registry.summaries(), []);
             assert.deepEqual(treeIds(h), []);
         } finally {
             aggregator.add = real;
+            await h.close();
+        }
+    });
+
+    it("10b. ONE device failing alone is still a success with one entry", async () => {
+        const h = await harness();
+        try {
+            failAdd(h, 1);
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            assert.deepEqual(summary(h), [[1, "create", false]]);
+            assert.equal(h.registry.size, 0);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("10c. an unhealthy aggregator fails the whole attach, naming the cause, even when not every operation failed", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            await h.aggregator.close();
+            // 1 is an update and 2 and 3 are creates: not every operation need fail for the verdict.
+            const error = await rejects(
+                () => h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false),
+                ErrorCode.internal,
+            );
+            assert.match(error.message, /the bridge cannot take endpoints: the aggregator endpoint is gone/);
+        } finally {
+            await h.close();
+        }
+    });
+});
+
+describe("failures are per accessory identity, and a rekey never leaves an untracked endpoint (issue #379 review)", () => {
+    type Patchable = { add: (...args: unknown[]) => Promise<unknown> };
+    const treeIds = (h: Harness): string[] => [...h.aggregator.parts].map(part => part.id).sort();
+    const idsOf = (...ids: (number | string)[]): string[] =>
+        ids.map(id => (typeof id === "number" ? endpointIdFor(id) : id)).sort();
+    const detail = (h: Harness): [string, number, string, boolean][] =>
+        h.registry.failedEndpoints().map(f => [f.publishedAs, f.indigoDeviceId, f.stage, f.live]);
+    const partOf = (h: Harness, id: string): Endpoint => [...h.aggregator.parts].find(part => part.id === id)!;
+    const labelOf = (h: Harness, id: number): string | undefined =>
+        (partOf(h, endpointIdFor(id))?.stateOf("bridgedDeviceBasicInformation") as { nodeLabel?: string } | undefined)
+            ?.nodeLabel;
+
+    function failAdd(h: Harness, id: number): () => void {
+        const aggregator = h.aggregator as unknown as Patchable;
+        const real = aggregator.add.bind(h.aggregator);
+        aggregator.add = (...args: unknown[]): Promise<unknown> =>
+            (args[0] as Endpoint).id === endpointIdFor(id)
+                ? Promise.reject(new Error("matter.js refused to add the endpoint"))
+                : real(...args);
+        return () => {
+            aggregator.add = real;
+        };
+    }
+
+    function failSet(endpointId: string, cluster: string, message: string): () => void {
+        const proto = Endpoint.prototype as unknown as { set: (...args: unknown[]) => Promise<void> };
+        const original = proto.set;
+        proto.set = function (this: Endpoint, ...args: unknown[]): Promise<void> {
+            const values = args[0] as Record<string, unknown> | undefined;
+            if (this.id === endpointId && values?.[cluster] !== undefined) {
+                return Promise.reject(new Error(message));
+            }
+            return original.apply(this, args);
+        };
+        return () => {
+            proto.set = original;
+        };
+    }
+
+    /** Every `eventsOf` on the endpoint with this id throws until restored — i.e. the command watcher cannot be wired. */
+    function failWatch(endpointId: string): () => void {
+        const proto = Endpoint.prototype as unknown as { eventsOf: (...args: unknown[]) => unknown };
+        const original = proto.eventsOf;
+        proto.eventsOf = function (this: Endpoint, ...args: unknown[]): unknown {
+            if (this.id === endpointId) {
+                throw new Error("could not wire the command watcher");
+            }
+            return original.apply(this, args);
+        };
+        return () => {
+            proto.eventsOf = original;
+        };
+    }
+
+    it("1. a migrate whose old identity will not close: one endpoint in the tree, a `remove` for the old and a `create` for the new identity", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([5, 6].map(id => spec(id, Role.onOffLight)), false);
+            breakClose(partOf(h, endpointIdFor(5)));
+            const next = `${uniqueIdFor(5)}~2`;
+            await h.registry.reconcile(
+                [
+                    spec(5, Role.onOffLight, { publishedAs: next }),
+                    spec(6, Role.onOffLight, { label: "Renamed 6" }),
+                    spec(7, Role.onOffLight),
+                ],
+                false,
+            );
+            assert.deepEqual(treeIds(h), idsOf(5, 6, 7), "exactly one endpoint for device 5, and it is the OLD identity");
+            assert.deepEqual(
+                detail(h),
+                [
+                    [uniqueIdFor(5), 5, "remove", true],
+                    [next, 5, "create", false],
+                ],
+                "each entry names its own identity",
+            );
+            const created = h.registry.failedEndpoints().find(f => f.publishedAs === next)!;
+            assert.match(created.reason, new RegExp(uniqueIdFor(5)), "the reason names the identity that blocks it");
+            assert.equal(labelOf(h, 6), "Renamed 6", "the rest of the batch applied");
+            assert.deepEqual(h.registry.summaries().map(s => s.publishedAs), [uniqueIdFor(5), uniqueIdFor(6), uniqueIdFor(7)]);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("2. a rekey into a key whose removal failed: the identity stays live under its old device and both entries name their own identity", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 5, 101].map(id => spec(id, Role.onOffLight)), false);
+            breakClose(partOf(h, endpointIdFor(101)));
+            // Device 5's plain update keeps this from being "every operation failed" (a whole-attach error).
+            await h.registry.reconcile(
+                [spec(101, Role.onOffLight, { publishedAs: uniqueIdFor(1) }), spec(5, Role.onOffLight)],
+                false,
+            );
+            assert.deepEqual(
+                h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                [
+                    [1, uniqueIdFor(1)],
+                    [5, uniqueIdFor(5)],
+                    [101, uniqueIdFor(101)],
+                ],
+                "nothing moved",
+            );
+            await h.registry.setState(1, { onOff: true });
+            assert.deepEqual(
+                detail(h),
+                [
+                    [uniqueIdFor(1), 101, "rekey", true],
+                    [uniqueIdFor(101), 101, "remove", true],
+                ].sort((a, b) => (a[0] as string).localeCompare(b[0] as string)).sort((a, b) => (a[1] as number) - (b[1] as number)),
+            );
+            assert.deepEqual(treeIds(h), idsOf(1, 5, 101));
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("3. a swap cycle whose second rekey cannot be wired withdraws that accessory: nothing untracked, single-wired commands, same number next attach", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
+            const numberOfIdentity1 = h.registry.summaries().find(s => s.indigoDeviceId === 1)!.endpointNumber;
+            const swap = [
+                spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(106) }),
+                spec(106, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
+            ];
+            const restore = failWatch(uniqueIdFor(1));
+            await h.registry.reconcile(swap, false);
+            restore();
+
+            assert.deepEqual(treeIds(h), idsOf(106), "the withdrawn endpoint is not left in the Matter tree");
+            assert.deepEqual(
+                h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                [[1, uniqueIdFor(106)]],
+                "and every endpoint in the tree is tracked",
+            );
+            const [entry] = h.registry.failedEndpoints();
+            assert.deepEqual([entry!.publishedAs, entry!.indigoDeviceId, entry!.stage, entry!.live], [
+                uniqueIdFor(1),
+                106,
+                "rekey",
+                false,
+            ]);
+            assert.match(entry!.reason, /withdrawn/);
+            assert.match(entry!.reason, /returns at the next attach/);
+
+            // The survivor's commands reach its NEW device exactly once (no double-wired watcher).
+            h.commands.length = 0;
+            await partOf(h, uniqueIdFor(106)).act(agent => agent.get(OnOffLighting).on());
+            assert.deepEqual(h.commands, [{ indigoDeviceId: 1, command: "onOff", args: { value: true } }]);
+
+            // The next attach brings the withdrawn identity back under the same number.
+            await h.registry.reconcile(swap, false);
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            const back = h.registry.summaries().find(s => s.publishedAs === uniqueIdFor(1))!;
+            assert.equal(back.indigoDeviceId, 106);
+            assert.equal(back.endpointNumber, numberOfIdentity1);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("3b. if the withdrawal itself fails the entry says the accessory is still published and untracked", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
+            breakClose(partOf(h, uniqueIdFor(1)));
+            const restore = failWatch(uniqueIdFor(1));
+            await h.registry.reconcile(
+                [
+                    spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(106) }),
+                    spec(106, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
+                ],
+                false,
+            );
+            restore();
+            const [entry] = h.registry.failedEndpoints();
+            assert.equal(entry!.stage, "rekey");
+            assert.equal(entry!.live, true);
+            assert.match(entry!.reason, /still published, but the node no longer tracks it/);
+            assert.ok(h.logs.some(line => line.includes("could not be re-keyed and could not be withdrawn")));
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("4. a recreate whose driving device changed and whose close fails names that identity and stays live", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            breakClose(partOf(h, uniqueIdFor(1)));
+            await h.registry.reconcile([spec(2, Role.dimmableLight, { publishedAs: uniqueIdFor(1) })], false);
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 2, "recreate", true]]);
+            assert.deepEqual(h.registry.summaries().map(s => [s.indigoDeviceId, s.role]), [[1, Role.onOffLight]]);
+            assert.deepEqual(treeIds(h), idsOf(1));
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("5a. upsert: a battery-gain recreate whose close fails records `recreate`; one whose create fails records `recreate` too, not `create`", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            const close = breakClose(partOf(h, endpointIdFor(1)));
+            await rejects(() => h.registry.upsert(spec(1, Role.onOffLight, { battery: true })), ErrorCode.internal);
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 1, "recreate", true]]);
+            close.restore();
+
+            const unpatch = failAdd(h, 1);
+            await assert.rejects(() => h.registry.upsert(spec(1, Role.onOffLight, { battery: true })), /refused to add/);
+            unpatch();
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 1, "recreate", false]]);
+            await h.registry.upsert(spec(1, Role.onOffLight, { battery: true }));
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("5b. upsert: an update-path failure records `update`, and a later success clears it", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            const restore = failSet(endpointIdFor(1), "bridgedDeviceBasicInformation", "storage refused the rename");
+            await assert.rejects(() => h.registry.upsert(spec(1, Role.onOffLight, { label: "New" })), /refused the rename/);
+            restore();
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 1, "update", true]]);
+            await h.registry.upsert(spec(1, Role.onOffLight, { label: "New" }));
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(1)}`), false);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("5c. remove_endpoint: a failed close records `remove` and still throws; a device that is not live clears its entries", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            const close = breakClose(partOf(h, endpointIdFor(1)));
+            await rejects(() => h.registry.remove(1), ErrorCode.internal);
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 1, "remove", true]]);
+            close.restore();
+            assert.deepEqual(await h.registry.remove(1), { removed: true });
+            assert.deepEqual(h.registry.failedEndpoints(), [], "a successful removal clears the device's entries");
+
+            const unpatch = failAdd(h, 5);
+            await h.registry.reconcile([spec(5, Role.onOffLight)], false);
+            unpatch();
+            assert.deepEqual(detail(h), [[uniqueIdFor(5), 5, "create", false]]);
+            assert.deepEqual(await h.registry.remove(5), { removed: false });
+            assert.deepEqual(h.registry.failedEndpoints(), [], "removing a device that is not live clears its failed create");
+            assert.equal(h.warnings.size, 0);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("6. a command watcher that cannot be wired during create is `create`, not live, absent from the tree, and the rest of the batch applies", async () => {
+        const h = await harness();
+        const restore = failWatch(endpointIdFor(2));
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            restore();
+            assert.deepEqual(detail(h), [[uniqueIdFor(2), 2, "create", false]]);
+            assert.deepEqual(treeIds(h), idsOf(1, 3), "the endpoint was taken back out of the tree");
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [1, 3]);
+        } finally {
+            restore();
+            await h.close();
+        }
+    });
+
+    it("7. a close that fails while cleaning up a failed add is reported in the reason, not swallowed", async () => {
+        const h = await harness();
+        const aggregator = h.aggregator as unknown as Patchable;
+        const real = aggregator.add.bind(h.aggregator);
+        try {
+            aggregator.add = async (...args: unknown[]): Promise<unknown> => {
+                const added = await real(...args);
+                const endpoint = args[0] as Endpoint;
+                if (endpoint.id === endpointIdFor(2)) {
+                    breakClose(endpoint);
+                    throw new Error("failed after the endpoint was added");
+                }
+                return added;
+            };
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            const [entry] = h.registry.failedEndpoints();
+            assert.equal(entry!.stage, "create");
+            assert.match(entry!.reason, /failed after the endpoint was added/);
+            assert.match(entry!.reason, /close the half-added endpoint failed: matter\.js refused to close/);
+            assert.ok(h.logs.some(line => line.startsWith("Cleanup after a failed add")), h.logs.join("\n"));
+        } finally {
+            aggregator.add = real;
+            await h.close();
+        }
+    });
+
+    it("8. a rekey whose source is not live (planner and live set disagree) fails the whole attach before mutating anything", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight), spec(5, Role.onOffLight)], false);
+            const registry = h.registry as unknown as { liveComposition: () => Map<string, unknown> };
+            const real = registry.liveComposition.bind(h.registry);
+            // The planner is told identity indigo-1 is live under device 99, which `#live` has never heard of.
+            registry.liveComposition = () => {
+                const composition = real();
+                composition.set(uniqueIdFor(1), { indigoDeviceId: 99, role: Role.onOffLight, battery: false });
+                return composition;
+            };
+            const error = await rejects(
+                () =>
+                    h.registry.reconcile(
+                        [spec(2, Role.onOffLight, { publishedAs: uniqueIdFor(1) }), spec(5, Role.onOffLight, { label: "x" })],
+                        false,
+                    ),
+                ErrorCode.internal,
+            );
+            registry.liveComposition = real;
+            assert.match(error.message, /under device 99/);
+            assert.match(error.message, /disagree/);
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [1, 5], "the live map is untouched");
+            assert.equal(labelOf(h, 5), "Device 5", "nothing was applied");
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+        } finally {
             await h.close();
         }
     });

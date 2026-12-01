@@ -109,7 +109,14 @@ npm test                  # publishing an untested build is the one unrecoverabl
 
 Publishing is done as the repo `CLAUDE.md` ("Releasing the bridge node") describes:
 the credential is the `npmjs-token` in the repo's untracked `.env`, passed explicitly
-on the `npm publish` command line. **Do not run `npm login`**: it writes a token of its
+on the `npm publish` command line (this shows no secret):
+
+```sh
+TOKEN=$(grep -i 'npmjs-token' ../.env | cut -d= -f2- | xargs)
+npm publish "--//registry.npmjs.org/:_authToken=$TOKEN"
+```
+
+**Do not run `npm login`**: it writes a token of its
 own into `~/.npmrc`, which npm then prefers silently over the one passed, and an
 unauthorised write is reported as `404 Not Found - PUT`, not `403`.
 

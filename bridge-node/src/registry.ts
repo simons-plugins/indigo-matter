@@ -176,13 +176,14 @@ export class EndpointRegistry {
      */
     readonly #waiting: string[] = [];
     /**
-     * #379 — the devices the last operation could not apply, keyed on device id.
-     * CURRENT, not historical, and memory only: a reconcile replaces it, an
-     * `upsert_endpoint` sets or clears its own device's entry, `remove_endpoint`
-     * clears it. Each entry also raises a `warnings` line for a plugin that does
-     * not read the structured list ({@link recordFailure}).
+     * #379 — the operations the last reconcile could not apply, keyed on the accessory
+     * identity (`publishedAs`) each was about. CURRENT, not historical, and memory only: a
+     * reconcile that reaches mutation replaces it, `upsert_endpoint` sets or clears the entry
+     * of the identity it touched, `remove_endpoint` clears the entries of the device it
+     * removed. Each entry also raises a `warnings` line for a plugin that does not read the
+     * structured list ({@link recordFailure}).
      */
-    readonly #failures = new Map<number, FailedEndpoint>();
+    readonly #failures = new Map<string, FailedEndpoint>();
 
     constructor(private readonly options: EndpointRegistryOptions) {
         this.#log = options.log ?? (() => {});
@@ -249,56 +250,96 @@ export class EndpointRegistry {
         return this.#live.size;
     }
 
-    /** §4.3 `StatusReport.failedEndpoints`, in device-id order for a stable readout. */
+    /** §4.3 `StatusReport.failedEndpoints`, in device-id then identity order for a stable readout. */
     failedEndpoints(): FailedEndpoint[] {
-        return [...this.#failures.values()].sort((a, b) => a.indigoDeviceId - b.indigoDeviceId);
+        return [...this.#failures.values()].sort(
+            (a, b) => a.indigoDeviceId - b.indigoDeviceId || a.publishedAs.localeCompare(b.publishedAs),
+        );
     }
 
-    private static failureWarningKey(indigoDeviceId: number): string {
-        return `export-failed:${indigoDeviceId}`;
+    private static failureWarningKey(publishedAs: string): string {
+        return `export-failed:${publishedAs}`;
     }
 
     /**
-     * Note that one device failed at `stage`, and say so in the node log (with
-     * the stack — the wire `reason` has none) and on the `warnings` channel.
+     * Note that one operation on one accessory IDENTITY failed at `stage`, and
+     * say so in the node log (with the stack — the wire `reason` has none) and
+     * on the `warnings` channel.
      *
-     * `live` is read from the registry NOW, so it is whatever the failure left
-     * behind rather than what the caller believes. The identity fields come from
-     * the live entry when there is one (a failed update, remove or recreate is
-     * about the endpoint that exists), else from `spec`.
+     * Failures are per identity, never per device (issue #379 review): a device
+     * can have several (a migrate onto an exported device whose old identity
+     * will not close fails twice, once per identity), and the fields describe the
+     * identity the operation was ABOUT — `about` — not whatever happens to be
+     * live under the same device id. `live` is whether the node still publishes
+     * that identity, under any device (or `liveOverride`, for an endpoint that is
+     * published but no longer tracked). A later failure for the SAME identity
+     * replaces the earlier one; nothing else is touched.
      */
     private recordFailure(
-        spec: { indigoDeviceId: number; label: string; role: RoleValue; publishedAs: string },
+        about: { indigoDeviceId: number; label: string; role: RoleValue; publishedAs: string },
         stage: FailureStageValue,
         error: unknown,
+        liveOverride?: boolean,
     ): void {
-        const live = this.#live.get(spec.indigoDeviceId);
         const code: ErrorCodeValue = error instanceof ProtocolError ? error.code : ErrorCode.internal;
         const entry: FailedEndpoint = {
-            indigoDeviceId: spec.indigoDeviceId,
-            label: live?.label ?? spec.label,
-            role: live?.role ?? spec.role,
-            publishedAs: live?.publishedAs ?? spec.publishedAs,
+            indigoDeviceId: about.indigoDeviceId,
+            label: about.label,
+            role: about.role,
+            publishedAs: about.publishedAs,
             stage,
-            live: live !== undefined,
+            live: liveOverride ?? this.deviceIdFor(about.publishedAs) !== undefined,
             code,
             reason: describeError(error),
         };
-        this.#failures.set(spec.indigoDeviceId, entry);
+        this.#failures.set(about.publishedAs, entry);
         this.#log(
-            `Endpoint ${entry.indigoDeviceId} (${entry.role}) failed at stage ${stage} ` +
-                `(${entry.live ? "still live" : "not live"}): ${describeErrorWithStack(error)}`,
+            `Accessory ${entry.publishedAs} (device ${entry.indigoDeviceId}, ${entry.role}) failed at stage ${stage} ` +
+                `(${entry.live ? "still published" : "not published"}): ${describeErrorWithStack(error)}`,
         );
         this.options.warn?.(
-            EndpointRegistry.failureWarningKey(entry.indigoDeviceId),
+            EndpointRegistry.failureWarningKey(entry.publishedAs),
             `${FAILED_ENDPOINT_WARNING_PREFIX} ${entry.indigoDeviceId} (${entry.label}) at stage ${stage}: ${entry.reason}`,
         );
     }
 
-    private clearFailure(indigoDeviceId: number): void {
-        if (this.#failures.delete(indigoDeviceId)) {
-            this.options.warn?.(EndpointRegistry.failureWarningKey(indigoDeviceId), undefined);
+    private clearFailure(publishedAs: string): void {
+        if (this.#failures.delete(publishedAs)) {
+            this.options.warn?.(EndpointRegistry.failureWarningKey(publishedAs), undefined);
         }
+    }
+
+    /** Clear every entry that was about `indigoDeviceId`, or about the identity `publishedAs` when given. */
+    private clearFailuresFor(indigoDeviceId: number, publishedAs?: string): void {
+        for (const entry of [...this.#failures.values()]) {
+            if (entry.indigoDeviceId === indigoDeviceId || entry.publishedAs === publishedAs) {
+                this.clearFailure(entry.publishedAs);
+            }
+        }
+    }
+
+    /**
+     * Why the whole bridge, rather than one device, cannot take endpoints — or
+     * `undefined` when it can. The aggregator being destroyed, crashed or not yet
+     * ready (matter.js 0.18 `EndpointLifecycle.isGone`/`isReady`) means every
+     * device would fail one by one, which must not read as N broken devices.
+     */
+    private bridgeProblem(): string | undefined {
+        const { lifecycle } = this.options.aggregator;
+        if (lifecycle.isGone) {
+            return "the aggregator endpoint is gone (destroyed, being destroyed or crashed)";
+        }
+        if (!lifecycle.isReady) {
+            return "the aggregator endpoint is not ready";
+        }
+        return undefined;
+    }
+
+    /** Teardown-failure message: the original error with the failed cleanup appended, so `reason` carries both. */
+    private withCleanupFailure(error: unknown, cleanupError: unknown, what: string): unknown {
+        this.#log(`Cleanup after a failed add: could not ${what}: ${describeErrorWithStack(cleanupError)}`);
+        const message = `${describeError(error)} (and then ${what} failed: ${describeError(cleanupError)})`;
+        return error instanceof ProtocolError ? new ProtocolError(error.code, message) : new Error(message);
     }
 
     /**
@@ -401,8 +442,9 @@ export class EndpointRegistry {
      * §3.1: full reconcile against the desired set.
      *
      * Refusals that can be decided from the plan alone — an unsupported role,
-     * `mass_removal_refused` — are thrown before anything is touched: those are
-     * gates, and a gate that half-applies is not a gate.
+     * `mass_removal_refused`, a rekey whose source is not live (or is claimed by
+     * two rekeys) — are thrown before anything is touched: those are gates, and a
+     * gate that half-applies is not a gate.
      *
      * Once mutation starts there is no such promise, and no transaction either:
      * matter.js gives us none across several `add`/`close` calls. So every step
@@ -599,7 +641,7 @@ export class EndpointRegistry {
         // appears in `plan.create` is one device changing which identity it
         // publishes, planned as removal+create rather than an in-place recreate
         // (`reconcile.ts`'s `planReconcile`). Logged before anything mutates so
-        // the "why" is on record even if the batch later aborts.
+        // the "why" is on record even if a later step fails.
         //
         // TWO different things have that shape, and they must not share a
         // sentence. `supersedes()` is the same narrow test `node.ts` uses to
@@ -702,19 +744,18 @@ export class EndpointRegistry {
         // earlier rekeys had already been taken out of `#live`. `planReconcile`
         // saw this identity live under `fromDeviceId` in the same snapshot, so
         // a miss means the planner and `#live` disagree; skipping it used to
-        // let the plugin report a migrate that never landed.
+        // let the plugin report a migrate that never landed. Two rekeys naming
+        // the same source would put one endpoint under two device ids.
         const rekeys: { spec: EndpointSpec; fromDeviceId: number; live: LiveEndpoint }[] = [];
         const claimed = new Set<number>();
         for (const { spec, fromDeviceId } of plan.rekey) {
             const fromLive = this.#live.get(fromDeviceId);
-            // Two rekeys racing for the same source would put one endpoint
-            // under two device ids: also a planner/live disagreement.
             if (fromLive === undefined || claimed.has(fromDeviceId)) {
                 throw new ProtocolError(
                     ErrorCode.internal,
                     `cannot rekey accessory identity ${spec.publishedAs} to device ${spec.indigoDeviceId}: ` +
-                        `no live endpoint is publishing it under device ${fromDeviceId} (or another rekey already takes it) — the live set and ` +
-                        "the plan disagree about who currently drives it",
+                        `no live endpoint is publishing it under device ${fromDeviceId} (or another rekey already ` +
+                        "takes it) — the live set and the plan disagree about who currently drives it",
                 );
             }
             claimed.add(fromDeviceId);
@@ -722,22 +763,47 @@ export class EndpointRegistry {
         }
 
         // Mutation starts here: the list describes THIS reconcile from now on.
-        for (const indigoDeviceId of [...this.#failures.keys()]) {
-            this.clearFailure(indigoDeviceId);
+        for (const publishedAs of [...this.#failures.keys()]) {
+            this.clearFailure(publishedAs);
         }
         let mutated = false;
+        // For the "one device, or the whole bridge" judgement below.
+        let attempted = 0;
+        let failed = 0;
+        let firstReason: string | undefined;
+        let healthChecked = false;
+        const fail = (
+            about: { indigoDeviceId: number; label: string; role: RoleValue; publishedAs: string },
+            stage: FailureStageValue,
+            error: unknown,
+            liveOverride?: boolean,
+        ): void => {
+            failed += 1;
+            firstReason ??= describeError(error);
+            this.recordFailure(about, stage, error, liveOverride);
+            if (!healthChecked) {
+                healthChecked = true;
+                this.assertBridgeHealthy(failed);
+            }
+        };
+        const aboutLive = (indigoDeviceId: number, live: LiveEndpoint) => ({
+            indigoDeviceId,
+            label: live.label,
+            role: live.role,
+            publishedAs: live.publishedAs,
+        });
 
         try {
             const removeFailures = await this.removeMany(removals, () => {
                 mutated = true;
             });
             const recreating = new Set(recreateOldIds);
+            attempted += removedDeviceIds.length;
             for (const [indigoDeviceId, error] of removeFailures) {
                 if (recreating.has(indigoDeviceId)) {
                     continue; // reported with its create, below, as `recreate`
                 }
-                const live = this.#live.get(indigoDeviceId)!;
-                this.recordFailure({ indigoDeviceId, ...live }, FailureStage.remove, error);
+                fail(aboutLive(indigoDeviceId, this.#live.get(indigoDeviceId)!), FailureStage.remove, error);
             }
             // Issue #246/ADR-0011 — removals run BEFORE rekeys, and the order
             // is LOAD-BEARING, not cosmetic. When a migrate's target device
@@ -751,7 +817,8 @@ export class EndpointRegistry {
             // no longer in `#live`, unreachable by any command.
             //
             // A rekey touches neither the aggregator's children nor
-            // `ConfigurationVersion`, so it does not set `mutated`.
+            // `ConfigurationVersion`, so it does not set `mutated` (unless it
+            // has to withdraw the accessory, below).
             //
             // Applied in two phases so a SWAP CYCLE (desired [spec(1,
             // publishedAs indigo-106), spec(106, publishedAs indigo-1)]
@@ -761,28 +828,59 @@ export class EndpointRegistry {
             // time would have the first one's `#live.set()` overwrite the
             // entry the second one still needs to read. Phase 1 frees every
             // rekey's `fromDeviceId` key before phase 2 claims any target
-            // key, so by the time phase 2 runs every target key is provably
-            // free — the same device id twice in `desired` is refused by
-            // `parseEndpointSpecs`, and an identity that should have vacated
-            // a target key was removed above (or, if that removal FAILED, the
-            // occupied-key check in `rekeyOne` fails just this rekey).
+            // key, so by the time phase 2 runs every target key is free —
+            // unless the identity that held it could not be removed, in which
+            // case `rekeyOne`'s occupied-key check fails just that rekey.
             for (const { fromDeviceId } of rekeys) {
                 this.#live.delete(fromDeviceId);
             }
             for (const { spec, fromDeviceId, live } of rekeys) {
+                attempted += 1;
                 try {
                     await this.rekeyOne(fromDeviceId, spec, live);
                 } catch (error) {
                     if (this.#live.get(spec.indigoDeviceId) === live) {
-                        // Re-keyed, and only the trailing update failed.
-                        this.recordFailure(spec, FailureStage.update, error);
+                        // Re-keyed; only the trailing update failed. The rekey stands.
+                        fail(spec, FailureStage.update, error);
+                    } else if (!this.#live.has(fromDeviceId)) {
+                        // Not re-keyed: back under the device it drove before.
+                        this.#live.set(fromDeviceId, live);
+                        fail(spec, FailureStage.rekey, error);
                     } else {
-                        // Never re-keyed. Whatever path got here, the endpoint
-                        // must end up findable under the device it drove before.
-                        if (!this.#live.has(fromDeviceId)) {
-                            this.#live.set(fromDeviceId, live);
+                        // Not re-keyed, and the old key is taken too (a swap whose
+                        // first half landed): this endpoint cannot be tracked under
+                        // any device id, so it must not stay in the tree. Withdraw
+                        // it through the same teardown an un-export uses; its
+                        // identity stays in the endpoint map as orphaned, so the
+                        // next attach recreates it under the same number.
+                        try {
+                            await this.closeOne(fromDeviceId, live);
+                            mutated = true;
+                            fail(
+                                spec,
+                                FailureStage.rekey,
+                                new Error(
+                                    `the accessory was withdrawn because it could not be re-keyed (${describeError(error)}); ` +
+                                        "it returns at the next attach",
+                                ),
+                                false,
+                            );
+                        } catch (closeError) {
+                            this.#log(
+                                `Endpoint ${fromDeviceId} could not be re-keyed and could not be withdrawn: ` +
+                                    describeErrorWithStack(closeError),
+                            );
+                            fail(
+                                spec,
+                                FailureStage.rekey,
+                                new Error(
+                                    `could not be re-keyed (${describeError(error)}) and could not be withdrawn ` +
+                                        `(${describeError(closeError)}): the accessory is still published, but the ` +
+                                        "node no longer tracks it",
+                                ),
+                                true,
+                            );
                         }
-                        this.recordFailure(spec, FailureStage.rekey, error);
                     }
                 }
             }
@@ -792,57 +890,82 @@ export class EndpointRegistry {
                     const { stateError } = await this.build(spec, false);
                     mutated = true;
                     if (stateError !== undefined) {
-                        this.recordFailure(spec, FailureStage.state, this.stateNotApplied(spec, stateError));
+                        fail(spec, FailureStage.state, this.stateNotApplied(spec, stateError));
                     }
                 } catch (error) {
-                    this.recordFailure(spec, stage, error);
+                    fail(spec, stage, error);
                 }
             };
+            /** What stops a create: the device's key, or the identity itself, is already published. */
+            const blocker = (spec: EndpointSpec): string | undefined => {
+                const byDevice = this.#live.get(spec.indigoDeviceId);
+                if (byDevice !== undefined) {
+                    return `device ${spec.indigoDeviceId} is still publishing accessory identity ${byDevice.publishedAs}`;
+                }
+                const holder = this.deviceIdFor(spec.publishedAs);
+                return holder === undefined
+                    ? undefined
+                    : `accessory identity ${spec.publishedAs} is still published under device ${holder}`;
+            };
             for (const spec of plan.create) {
-                if (this.#live.has(spec.indigoDeviceId)) {
-                    // The device's old identity could not be removed, so its
-                    // endpoint is still live; adding a second one would
-                    // overwrite that entry and leave a zombie in the tree.
-                    // That failure is already on the list (as `remove`).
-                    if (!this.#failures.has(spec.indigoDeviceId)) {
-                        this.recordFailure(
-                            spec,
-                            FailureStage.create,
-                            new Error("a live endpoint already exists for this device"),
-                        );
-                    }
+                attempted += 1;
+                const blocked = blocker(spec);
+                if (blocked !== undefined) {
+                    // Adding a second endpoint would overwrite a live entry (or reuse an
+                    // `Endpoint.id`) and leave a zombie in the tree. The failure that left
+                    // the blocker standing is on the list under ITS identity.
+                    fail(spec, FailureStage.create, new Error(`not created: ${blocked}`));
                     continue;
                 }
                 await attemptCreate(spec, FailureStage.create);
             }
             for (const [index, spec] of plan.recreate.entries()) {
+                attempted += 1;
                 const removalError = removeFailures.get(recreateOldIds[index]!);
                 if (removalError !== undefined) {
                     // Old endpoint still published: skip the create so the same
                     // `Endpoint.id` is not added twice.
-                    this.recordFailure(spec, FailureStage.recreate, removalError);
+                    fail(spec, FailureStage.recreate, removalError, true);
+                    continue;
+                }
+                const blocked = blocker(spec);
+                if (blocked !== undefined) {
+                    fail(spec, FailureStage.recreate, new Error(`not recreated: ${blocked}`));
                     continue;
                 }
                 await attemptCreate(spec, FailureStage.recreate);
             }
             for (const spec of plan.update) {
+                attempted += 1;
                 try {
                     await this.update(spec);
                 } catch (error) {
-                    this.recordFailure(spec, FailureStage.update, error);
+                    fail(spec, FailureStage.update, error);
                 }
             }
+            // Every operation failing is not "N broken devices": it is a bridge that
+            // cannot do anything. One device failing alone is still reported as one.
+            if (attempted >= 2 && failed === attempted) {
+                throw new ProtocolError(
+                    ErrorCode.internal,
+                    `all ${attempted} operations failed; first: ${firstReason}`,
+                );
+            }
+            if (failed > 0) {
+                this.assertBridgeHealthy(failed);
+            }
         } catch (error) {
-            // Nothing above is expected to throw (every step catches its own),
-            // so reaching here is a bug. A part-applied reconcile still changed
-            // the bridged-node set, so controllers still need the nudge.
+            // Either a whole-bridge verdict above or something unexpected (every
+            // step catches its own failure). A part-applied reconcile still
+            // changed the bridged-node set, so controllers still need the nudge.
             if (mutated) {
                 await this.noteConfigurationChange();
             }
             this.#log(
-                `reconcile aborted unexpectedly; live set now ` +
+                `reconcile aborted: live set now ` +
                     `[${[...this.#live.keys()].sort((a, b) => a - b).join(", ")}] ` +
-                    `(requested [${desired.map(spec => spec.indigoDeviceId).join(", ")}])`,
+                    `(requested [${desired.map(spec => spec.indigoDeviceId).join(", ")}]): ` +
+                    describeErrorWithStack(error),
             );
             throw error;
         }
@@ -857,6 +980,17 @@ export class EndpointRegistry {
                 `${plan.recreate.length} recreated, ${plan.rekey.length} rekeyed, ${plan.remove.length} removed ` +
                 `(${this.#live.size} live${this.#failures.size > 0 ? `, ${this.#failures.size} failed` : ""})`,
         );
+    }
+
+    /** Throw the whole reconcile when the failures are the bridge's, not one device's. */
+    private assertBridgeHealthy(failures: number): void {
+        const problem = this.bridgeProblem();
+        if (problem !== undefined) {
+            throw new ProtocolError(
+                ErrorCode.internal,
+                `the bridge cannot take endpoints: ${problem} (${failures} operation(s) had failed)`,
+            );
+        }
     }
 
     /** §3.2 — create-or-update, idempotent, `role_change` on a role mismatch. */
@@ -937,11 +1071,10 @@ export class EndpointRegistry {
                     return { endpointNumber: Number(created.number) };
                 } catch (error) {
                     // `closeOne` already succeeded, so the bridged-node set
-                    // changed even though `create` never finished — the exact
-                    // case `reconcileNow`'s own catch handles above ("a
-                    // half-applied set becomes an invisible one"). Skipping
-                    // the bump here would leave every paired controller
-                    // believing the old accessory still exists.
+                    // changed even though `create` never finished: a half-applied
+                    // set must not become an invisible one. Skipping the bump here
+                    // would leave every paired controller believing the old
+                    // accessory still exists.
                     await this.noteConfigurationChange();
                     throw error;
                 }
@@ -952,7 +1085,7 @@ export class EndpointRegistry {
                 this.recordFailure(spec, FailureStage.update, error);
                 throw error;
             }
-            this.clearFailure(spec.indigoDeviceId);
+            this.clearFailure(spec.publishedAs);
             return { endpointNumber: Number(existing.endpoint.number) };
         });
     }
@@ -962,11 +1095,22 @@ export class EndpointRegistry {
         return this.serialize("remove_endpoint", async () => {
             const live = this.#live.get(indigoDeviceId);
             if (live === undefined) {
-                this.clearFailure(indigoDeviceId);
+                // Nothing to remove, but the plugin is saying the device is gone: an entry
+                // about it (a failed create, say) is no longer anything to act on.
+                this.clearFailuresFor(indigoDeviceId);
                 return { removed: false };
             }
-            await this.closeOne(indigoDeviceId, live);
-            this.clearFailure(indigoDeviceId);
+            try {
+                await this.closeOne(indigoDeviceId, live);
+            } catch (error) {
+                this.recordFailure(
+                    { indigoDeviceId, label: live.label, role: live.role, publishedAs: live.publishedAs },
+                    FailureStage.remove,
+                    error,
+                );
+                throw error;
+            }
+            this.clearFailuresFor(indigoDeviceId, live.publishedAs);
             await this.noteConfigurationChange();
             return { removed: true };
         });
@@ -1018,8 +1162,9 @@ export class EndpointRegistry {
     }
 
     /**
-     * {@link build}, throwing when the exported state did not land — the
-     * contract `restore` and `upsert_endpoint` have always had.
+     * {@link build}, throwing when the exported state did not land. Only `restore` uses
+     * it now: `upsert_endpoint` goes through {@link createOrRecord} and a reconcile
+     * through {@link build} itself, both of which record failures.
      */
     private async create(spec: EndpointSpec, restoring = false): Promise<Endpoint> {
         const { endpoint, stateError } = await this.build(spec, restoring);
@@ -1048,8 +1193,18 @@ export class EndpointRegistry {
             this.recordFailure(spec, FailureStage.state, error);
             throw error;
         }
-        this.clearFailure(spec.indigoDeviceId);
+        this.clearFailure(spec.publishedAs);
         return built.endpoint;
+    }
+
+    /** Close an endpoint that must not stay in the tree; the error to throw carries a failed close too. */
+    private async closeAfterFailedAdd(endpoint: Endpoint, error: unknown, what: string): Promise<unknown> {
+        try {
+            await endpoint.close();
+            return error;
+        } catch (closeError) {
+            return this.withCleanupFailure(error, closeError, what);
+        }
     }
 
     /**
@@ -1068,9 +1223,11 @@ export class EndpointRegistry {
 
     /**
      * Build, add, wire and register one endpoint. Throws when the endpoint could
-     * not be made live (nothing is left in the tree). When it IS live but its
-     * exported state did not apply, returns `stateError` instead of throwing, so
-     * a reconcile can record that and carry on.
+     * not be made live: it then ATTEMPTS to take the half-added endpoint back out of
+     * the tree, and if that cleanup fails too it says so (node log with stack, and the
+     * thrown error's message), because a half-added endpoint keeps its `Endpoint.id`
+     * claimed. When it IS live but its exported state did not apply, returns
+     * `stateError` instead of throwing, so a reconcile can record that and carry on.
      */
     private async build(
         spec: EndpointSpec,
@@ -1082,8 +1239,7 @@ export class EndpointRegistry {
         } catch (error) {
             // A half-added endpoint would keep its `Endpoint.id` claimed, and
             // the retry of this very device would then fail on it.
-            await endpoint.close().catch(() => undefined);
-            throw error;
+            throw await this.closeAfterFailedAdd(endpoint, error, "close the half-added endpoint");
         }
         if (!restoring) {
             // #203 — a fresh export has no countdown. matter.js keeps `onTime`
@@ -1093,8 +1249,7 @@ export class EndpointRegistry {
             try {
                 await zeroStaleOnTime(endpoint);
             } catch (error) {
-                await endpoint.close().catch(() => undefined);
-                throw error;
+                throw await this.closeAfterFailedAdd(endpoint, error, "close the endpoint");
             }
         }
         let unwatch: () => void;
@@ -1111,8 +1266,7 @@ export class EndpointRegistry {
             // `#live`: take it back out rather than leave an accessory the
             // registry does not know about (the same zombie {@link closeOne}
             // exists to prevent, from the other end).
-            await endpoint.close().catch(() => undefined);
-            throw error;
+            throw await this.closeAfterFailedAdd(endpoint, error, "close the endpoint");
         }
         this.#live.set(spec.indigoDeviceId, {
             endpoint, role: spec.role, label: spec.label, battery: spec.battery, publishedAs: spec.publishedAs, unwatch,
@@ -1169,10 +1323,9 @@ export class EndpointRegistry {
         // an attach), and `applyStates` below already clamps CT to the
         // endpoint's LIVE bounds, so continuing with the OLD bounds still
         // in place is safe. Left uncaught, one device's bad bounds would
-        // both lose that device's own state push AND abort the whole
-        // `reconcileNow` batch (its `plan.update` loop has no per-spec
-        // catch of its own), taking every other device in the batch down
-        // with it over an advisory write.
+        // lose that device's own state push and be reported as a failed
+        // `update` for an advisory write (and, from `upsert_endpoint`, as an
+        // `internal` error).
         try {
             await applyCtBoundsUpdate(live.endpoint, live.role, spec.options, spec.indigoDeviceId);
         } catch (error) {
@@ -1208,25 +1361,28 @@ export class EndpointRegistry {
      * lines because after the re-key `require(spec.indigoDeviceId)` resolves
      * to exactly this entry.
      *
-     * **The occupied-key check is defensive, not a real branch.** By the time
-     * this runs, `spec.indigoDeviceId` is provably free: removals ran before
-     * any rekey (`reconcileNow`), phase 1 already vacated every rekey's
-     * `fromDeviceId`, and `parseEndpointSpecs` refuses the same device id
-     * twice in one `desired` set. If it is occupied anyway, something this
-     * method cannot safely guess at has gone wrong — throw rather than let
-     * `#live.set()` silently overwrite the occupant, which is the exact
-     * swap-cycle corruption issue #246 exists to fix.
+     * **The occupied-key check is a real, reachable branch** (issue #379). Normally
+     * `spec.indigoDeviceId` is free by now: removals ran before any rekey
+     * (`reconcileNow`), phase 1 already vacated every rekey's `fromDeviceId`, and
+     * `parseEndpointSpecs` refuses the same device id twice in one `desired` set.
+     * But a removal can FAIL: when the target device's old identity would not close, its
+     * key is still taken. Throw rather than let `#live.set()` silently overwrite the
+     * occupant, which is the exact swap-cycle corruption issue #246 exists to fix.
      *
-     * **Restore-on-failure, matching {@link closeOne}'s order.** If
-     * re-watching throws, the OLD watcher (the one `fromDeviceId` used) is
-     * restored and `live` is put back in `#live` under `fromDeviceId` BEFORE
-     * this throws — the same order `closeOne` uses, and for the same reason:
-     * a caller that gets `internal` back must find the registry exactly as
-     * it was, not half-migrated with no watcher live under either device id.
+     * **Restore-on-failure, matching {@link closeOne}'s order.** If re-watching
+     * throws, the OLD watcher (the one `fromDeviceId` used) is re-wired BEFORE this
+     * throws, for the same reason `closeOne` does it. This method never touches the
+     * `#live` map on failure: the caller (`reconcileNow`) puts `live` back under
+     * `fromDeviceId` only when that key is still free, and otherwise withdraws the
+     * accessory, because an endpoint no device id can track must not stay in the tree.
+     *
+     * **A failure of the trailing `update` leaves the rekey APPLIED**: `live` is already
+     * under `spec.indigoDeviceId` and wired to it, and the caller can tell by looking at
+     * `#live`. Only the label/reachable/state write did not land.
      *
      * Nothing here creates, closes, or reallocates an `Endpoint` — the whole
-     * point. `reconcileNow` therefore never sets `mutated` for a rekey and
-     * never bumps `ConfigurationVersion` on its account: no paired ecosystem
+     * point. `reconcileNow` therefore does not set `mutated` for a rekey and
+     * does not bump `ConfigurationVersion` on its account: no paired ecosystem
      * has anything to re-read.
      */
     private async rekeyOne(fromDeviceId: number, spec: EndpointSpec, live: LiveEndpoint): Promise<void> {
@@ -1252,14 +1408,20 @@ export class EndpointRegistry {
             // that sees `internal` can retry against a registry that still
             // knows this endpoint, under the device id it drove before this
             // rekey was ever attempted.
-            live.unwatch = watchCommands(
-                live.endpoint,
-                { indigoDeviceId: fromDeviceId, role: live.role, publishedAs: live.publishedAs },
-                this.options.emit,
-                this.#log,
-                this.countdownHooksFor(live.publishedAs, fromDeviceId),
-            );
-            this.#live.set(fromDeviceId, live);
+            try {
+                live.unwatch = watchCommands(
+                    live.endpoint,
+                    { indigoDeviceId: fromDeviceId, role: live.role, publishedAs: live.publishedAs },
+                    this.options.emit,
+                    this.#log,
+                    this.countdownHooksFor(live.publishedAs, fromDeviceId),
+                );
+            } catch (restoreError) {
+                this.#log(
+                    `Endpoint ${fromDeviceId}: could not re-wire its original command watcher either: ` +
+                        describeErrorWithStack(restoreError),
+                );
+            }
             this.#log(
                 `Endpoint ${fromDeviceId} failed to re-key to device ${spec.indigoDeviceId} for accessory ` +
                     `identity ${spec.publishedAs}; watcher restored under device ${fromDeviceId}: ` +
@@ -1290,7 +1452,12 @@ export class EndpointRegistry {
      * gets `{removed: false}` — a §3.3-idempotent *success* — so nothing ever
      * reports the zombie. Closing first makes the failure a failure: the entry
      * stays, its listeners are put back, and the plugin sees `internal` on a
-     * call it can honestly retry.
+     * call it can honestly retry (inside a reconcile it sees a `remove` entry in
+     * `failedEndpoints` instead, issue #379).
+     *
+     * The entry is deleted only if it is still THIS endpoint's: `reconcileNow` also
+     * calls this to withdraw a rekeyed endpoint that is no longer in the map under
+     * `indigoDeviceId`, where that key may by now belong to someone else.
      */
     private async closeOne(indigoDeviceId: number, live: LiveEndpoint): Promise<void> {
         // Unwatch first so a close-time attribute change cannot emit a command
@@ -1315,7 +1482,9 @@ export class EndpointRegistry {
                 `endpoint ${indigoDeviceId} failed to close: ${describeError(error)}`,
             );
         }
-        this.#live.delete(indigoDeviceId);
+        if (this.#live.get(indigoDeviceId) === live) {
+            this.#live.delete(indigoDeviceId);
+        }
         // The marker dies with the endpoint (#203); a re-export starts clean.
         this.clearMarker(live.publishedAs);
         this.options.warn?.(`countdown:${live.publishedAs}`, undefined);

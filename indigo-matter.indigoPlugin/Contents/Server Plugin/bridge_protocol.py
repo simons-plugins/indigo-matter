@@ -134,7 +134,7 @@ FAILED_ENDPOINT_WARNING_PREFIX = "export failed for device"
 KEY_FAILED_ENDPOINTS = "failedEndpoints"
 
 #: #379 — the closed set of ``FailedEndpoint.stage`` values. Must equal ``FAILURE_STAGES``
-#: in ``bridge-node/src/protocol.ts``.
+#: in ``bridge-node/src/protocol.ts`` (``FailureStage``).
 STAGE_CREATE = "create"
 STAGE_STATE = "state"
 STAGE_UPDATE = "update"
@@ -554,10 +554,15 @@ class SessionHygiene:
 
 @dataclass
 class FailedEndpoint:
-    """One device an attach reconcile could not (fully) apply (§4.3, issue #379).
+    """One operation an attach reconcile could not (fully) apply (§4.3, issue #379).
 
-    ``live`` says whether the node's registry still holds an endpoint for the
-    device after the failure; ``stage`` is one of the ``STAGE_*`` values.
+    The entry is about one accessory IDENTITY: ``published_as``, ``label`` and ``role``
+    describe it, and ``indigo_device_id`` is the device the plugin asked for it under (a
+    device can have several entries). ``live`` says whether the node still PUBLISHES that
+    identity, under any device; whether a given DEVICE has an endpoint is read from
+    ``StatusReport.endpoints``, never from ``live``. ``stage`` is normally one of the
+    ``STAGE_*`` values; ``stage_known`` is False for any other string (a newer node may add
+    stages), which is kept rather than dropped because the failure is real.
     """
     indigo_device_id: int
     label: str
@@ -567,6 +572,7 @@ class FailedEndpoint:
     live: bool
     code: str
     reason: str
+    stage_known: bool = True
 
 
 @dataclass
@@ -599,12 +605,14 @@ class StatusReport:
     #: from an older node — which never sends this field — parses as
     #: ``checked=False``: it never looked, which is "unknown", never "healthy".
     session_hygiene: SessionHygiene = field(default_factory=SessionHygiene)
-    #: §4.3, issue #379 — devices the last reconcile could not apply. Additive
-    #: since bridge-node 0.19.0 with no ``protocolVersion`` bump. An empty list is
-    #: only "nothing failed" when ``failed_endpoints_sent`` is true: an older node
-    #: never sends the key and so never looked.
+    #: §4.3, issue #379 — operations the last reconcile could not apply, one per
+    #: accessory identity. Additive since bridge-node 0.19.0 with no ``protocolVersion``
+    #: bump. An empty list is only "nothing failed" when ``failed_endpoints_sent`` is true
+    #: and ``failed_endpoints_unreadable`` is 0: an older node never sends the key and so
+    #: never looked.
     failed_endpoints: list = field(default_factory=list)
-    #: False when the key was absent (an older node), so absence is not read as "none failed".
+    #: False ONLY when the key was absent (an older node). A present value that is not a
+    #: list (dict, string, number, null) is ``True`` with ``failed_endpoints_unreadable >= 1``.
     failed_endpoints_sent: bool = False
     #: Entries that arrived but could not be read (no int ``indigoDeviceId``, or no
     #: real bool ``live``). Counted, never dropped silently and never guessed at.
@@ -742,14 +750,19 @@ def _parse_failed_endpoint(item: Any) -> Optional[FailedEndpoint]:
         live=live,
         code=str(item.get("code", "") or ""),
         reason=str(item.get(KEY_REASON, "") or ""),
+        stage_known=item.get("stage") in FAILURE_STAGES,
     )
 
 
 def parse_failed_endpoints(data: Any) -> tuple:
-    """Normalise ``failedEndpoints`` to ``(entries, sent, unreadable_count)``."""
-    if data is None or not isinstance(data, list):
-        # Absent (an older node) or not a list at all: nothing was sent that can be read.
-        return [], False, 0
+    """Normalise a PRESENT ``failedEndpoints`` value to ``(entries, sent, unreadable_count)``.
+
+    A value that is not a list cannot be read at all: it is ``sent`` and counts as one
+    unreadable item, never as "an older node that did not send the key" (that case is the
+    key being absent, decided by :func:`parse_status`).
+    """
+    if not isinstance(data, list):
+        return [], True, 1
     entries = [_parse_failed_endpoint(item) for item in data]
     return [e for e in entries if e is not None], True, sum(1 for e in entries if e is None)
 
@@ -757,7 +770,10 @@ def parse_failed_endpoints(data: Any) -> tuple:
 def parse_status(result: Any) -> StatusReport:
     """Normalise a ``StatusReport`` payload (§4.3)."""
     data = result or {}
-    failed, failed_sent, failed_unreadable = parse_failed_endpoints(data.get(KEY_FAILED_ENDPOINTS))
+    if KEY_FAILED_ENDPOINTS in data:
+        failed, failed_sent, failed_unreadable = parse_failed_endpoints(data[KEY_FAILED_ENDPOINTS])
+    else:
+        failed, failed_sent, failed_unreadable = [], False, 0
     return StatusReport(
         commissioned=bool(data.get("commissioned", False)),
         fabrics=parse_fabrics(data.get("fabrics")),
