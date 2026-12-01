@@ -3,6 +3,22 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.11 — Bridge node 0.19.0 source: one bad device no longer stops an attach (not live yet)
+
+- Today, if one exported device fails while the bridge node is applying the list of devices
+  (for example it cannot be created), the node stops at that device, never tries the ones after it,
+  and answers the plugin with an error. The plugin then stays unattached, so the healthy devices
+  stop receiving updates. The bridge node's source now attempts every device, answers the plugin with
+  success, and lists the devices that failed (with the step each failed at and whether it is still
+  published) in a new `failedEndpoints` field of its status report. A plugin that does not read the
+  field still gets one warning per failed device. The plugin can read the new field (it is
+  parsed and tested), but nothing in the plugin acts on it yet.
+- **Nothing changes for any install until bridge node 0.19.0 is published to npm and the plugin's
+  pin is moved to it.** The plugin-side handling (staying attached, warning about each failed device
+  in the Indigo log) follows in a later change. The bridge-node version in `package.json` is now
+  0.19.0; the plugin still installs 0.18.0. The protocol version stays 2. (issue #379)
+- The bridge-node README no longer tells you to run `npm login`; it points at the repo's token rule.
+
 ## 2026.39.10 — A countdown ending sends Indigo one turn-off
 
 - When a timer (a Matter "on for a time" command) ran out while the bridge node was briefly held
