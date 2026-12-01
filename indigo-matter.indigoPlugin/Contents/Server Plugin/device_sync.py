@@ -77,13 +77,13 @@ import settings_report
 from device_names import device_log_name
 from protocol import MatterCommand
 
-# Device type ids for which SupportsPowerMeter/SupportsEnergyMeter are meaningful.
-# This mirrors exactly the handler types that inject these props at creation
-# (on_off → matterRelay, level_control → matterDimmer, color_control → matterColorDimmer).
 # Seconds after DeviceSync is built (plugin start) before a start-up "unknown" flag is
 # written even though no reconcile has completed (matter-server never connected), #405.
 UNREAD_FLAG_WAIT = 60.0
 
+# Device type ids for which SupportsPowerMeter/SupportsEnergyMeter are meaningful.
+# This mirrors exactly the handler types that inject these props at creation
+# (on_off → matterRelay, level_control → matterDimmer, color_control → matterColorDimmer).
 _METER_CAPABLE_TYPES = frozenset({"matterRelay", "matterDimmer", "matterColorDimmer"})
 
 #: Clusters that don't, by themselves, make an endpoint a *device*: utility /
