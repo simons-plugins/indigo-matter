@@ -191,6 +191,12 @@ export class EndpointRegistry {
      * structured list ({@link recordFailure}).
      */
     readonly #failures = new Map<string, FailedEndpoint>();
+    /**
+     * For an entry that {@link noteUnwired} rendered: the earliest NON-unwired reason it was built from
+     * (`base`) and the exact text it wrote (`text`), so a repeat is idempotent (never chained, never a
+     * warning re-raised) and a genuinely new failure for the same identity can be told apart.
+     */
+    readonly #unwiredRendered = new Map<string, { base: string | undefined; text: string }>();
 
     constructor(private readonly options: EndpointRegistryOptions) {
         this.#log = options.log ?? (() => {});
@@ -311,6 +317,7 @@ export class EndpointRegistry {
     }
 
     private clearFailure(publishedAs: string): void {
+        this.#unwiredRendered.delete(publishedAs);
         if (this.#failures.delete(publishedAs)) {
             this.options.warn?.(EndpointRegistry.failureWarningKey(publishedAs), undefined);
         }
@@ -773,6 +780,10 @@ export class EndpointRegistry {
         // (it is reported again below if that still fails), then: the list describes THIS reconcile.
         this.healWiring();
         for (const publishedAs of [...this.#failures.keys()]) {
+            const holder = this.deviceIdFor(publishedAs);
+            if (this.#unwiredRendered.has(publishedAs) && holder !== undefined && this.#live.get(holder)?.unwired) {
+                continue; // still deaf after the re-wire above: it is not "this reconcile's" to forget
+            }
             this.clearFailure(publishedAs);
         }
         let mutated = false;
@@ -1161,10 +1172,13 @@ export class EndpointRegistry {
                 await this.update(spec);
             } catch (error) {
                 this.recordFailure(spec, FailureStage.update, error);
+                if (existing.unwired === true) {
+                    this.noteUnwired(existing); // the update failure must not hide that it is deaf
+                }
                 throw error;
             }
             if (existing.unwired === true) {
-                this.noteUnwired(); // still not wired: keep saying so
+                this.noteUnwired(existing); // still not wired: keep saying so
             } else {
                 this.clearFailure(spec.publishedAs);
             }
@@ -1190,6 +1204,9 @@ export class EndpointRegistry {
                     FailureStage.remove,
                     error,
                 );
+                if (live.unwired === true) {
+                    this.noteUnwired(live); // the failed close's restore could not re-wire it either
+                }
                 throw error;
             }
             this.clearFailuresFor(indigoDeviceId, live.publishedAs);
@@ -1545,26 +1562,43 @@ export class EndpointRegistry {
     }
 
     /**
-     * Put an entry on the failure list for every tracked endpoint whose command watcher is not wired:
-     * it is published, but taps on it reach nobody, and nothing else would say so. Not counted as an
-     * operation failure; it replaces (and keeps the reason of) an earlier entry for the same identity.
+     * Put an entry on the failure list for every tracked endpoint whose command watcher is not wired
+     * (only `only`, if given): it is published, but taps on it reach nobody, and nothing else would
+     * say so. Not counted as an operation failure. The entry says "unwired" and keeps the EARLIEST
+     * other reason for the identity as one "(after: ...)", never chained, so calling this again is
+     * idempotent: same text, and no warning raised again when nothing changed.
      */
-    private noteUnwired(): void {
+    private noteUnwired(only?: LiveEndpoint): void {
         for (const [indigoDeviceId, live] of this.#live) {
-            if (live.unwired !== true) {
+            if (live.unwired !== true || (only !== undefined && live !== only)) {
                 continue;
             }
-            const earlier = this.#failures.get(live.publishedAs);
+            const pub = live.publishedAs;
+            const earlier = this.#failures.get(pub);
+            const rendered = this.#unwiredRendered.get(pub);
+            // An entry that is not the one we wrote is a new failure: it becomes the reason to keep.
+            const base = earlier !== undefined && earlier.reason !== rendered?.text ? earlier.reason : rendered?.base;
+            const text =
+                "the accessory is published, but its command watcher is not wired, so its commands do not " +
+                "reach Indigo until it is re-wired (it is retried at every attach)" +
+                (base === undefined ? "" : ` (after: ${base})`);
+            if (
+                earlier !== undefined &&
+                earlier.reason === text &&
+                earlier.live &&
+                earlier.indigoDeviceId === indigoDeviceId &&
+                earlier.stage === FailureStage.rekey
+            ) {
+                this.#unwiredRendered.set(pub, { base, text });
+                continue;
+            }
             this.recordFailure(
-                { indigoDeviceId, label: live.label, role: live.role, publishedAs: live.publishedAs },
+                { indigoDeviceId, label: live.label, role: live.role, publishedAs: pub },
                 FailureStage.rekey,
-                new Error(
-                    "the accessory is published, but its command watcher is not wired, so its commands do not " +
-                        "reach Indigo until it is re-wired (it is retried at every attach)" +
-                        (earlier === undefined ? "" : ` (after: ${earlier.reason})`),
-                ),
+                new Error(text),
                 true,
             );
+            this.#unwiredRendered.set(pub, { base, text });
         }
     }
 

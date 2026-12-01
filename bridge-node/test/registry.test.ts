@@ -7252,6 +7252,89 @@ describe("rekey chains, rollbacks and unwired accessories (issue #379 review, ad
         }
     });
 
+    /** Leave identity I2 published, tracked under device 3 and unwired (every later wiring of it keeps failing). */
+    async function deafI2(h: Harness, per: number): Promise<{ d: EndpointSpec[]; restore: () => void }> {
+        await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+        const d = [mv(2, 1), mv(3, 2), mv(1, 3)];
+        const first = failWiringOrdinals({ [U(3)]: [1], [U(2)]: [2, 3] }, per);
+        await h.registry.reconcile(d, false);
+        first();
+        const manyOrdinals = Array.from({ length: 40 }, (_, i) => i + 1);
+        return { d, restore: failWiringOrdinals({ [U(2)]: manyOrdinals }, per) };
+    }
+    const entryOf = (h: Harness, id: string) => h.registry.failedEndpoints().find(f => f.publishedAs === id)!;
+    const afters = (reason: string): number => reason.split("(after:").length - 1;
+
+    it("ADV5c repeated upserts and reconciles while an accessory stays unwired never chain the reason or re-raise the warning", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        let restore = (): void => {};
+        try {
+            const deaf = await deafI2(h, per);
+            restore = deaf.restore;
+            const key = `export-failed:${U(2)}`;
+            const reasons: string[] = [entryOf(h, U(2)).reason];
+            const raised = (): number => h.logs.filter(line => line.startsWith(`Accessory ${U(2)} `)).length;
+            const warning = h.warnings.get(key);
+            const raisedBefore = raised();
+            for (let i = 0; i < 3; i++) {
+                await h.registry.upsert(mv(3, 2));
+                reasons.push(entryOf(h, U(2)).reason);
+            }
+            for (let i = 0; i < 2; i++) {
+                await h.registry.reconcile(deaf.d, false);
+                reasons.push(entryOf(h, U(2)).reason);
+            }
+            assert.ok(reasons.every(r => r === reasons[0]), `the reason changed: ${JSON.stringify(reasons)}`);
+            assert.ok(afters(reasons[0]!) <= 1, reasons[0]);
+            assert.match(reasons[0]!, /not wired/);
+            assert.equal(h.warnings.get(key), warning, "the warning text did not grow");
+            assert.equal(raised(), raisedBefore, "and nothing was re-recorded when nothing changed");
+        } finally {
+            restore();
+            await h.close();
+        }
+    });
+
+    it("ADV5d an upsert whose update fails on an unwired accessory still says it is unwired", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        let restore = (): void => {};
+        let restoreSet = (): void => {};
+        try {
+            restore = (await deafI2(h, per)).restore;
+            restoreSet = failSet(U(2), "bridgedDeviceBasicInformation", "storage refused the rename");
+            await assert.rejects(() => h.registry.upsert(mv(3, 2, { label: "Renamed" })), /refused the rename/);
+            const entry = entryOf(h, U(2));
+            assert.deepEqual([entry.stage, entry.live], ["rekey", true]);
+            assert.match(entry.reason, /not wired/);
+            assert.match(entry.reason, /after: .*refused the rename/);
+            assert.equal(afters(entry.reason), 1);
+        } finally {
+            restoreSet();
+            restore();
+            await h.close();
+        }
+    });
+
+    it("ADV5e a remove_endpoint whose close fails and whose restore re-wire also fails says the endpoint is unwired", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        let restore = (): void => {};
+        try {
+            restore = (await deafI2(h, per)).restore;
+            breakClose(partOf(h, U(2)));
+            await rejects(() => h.registry.remove(3), ErrorCode.internal);
+            const entry = entryOf(h, U(2));
+            assert.match(entry.reason, /not wired/);
+            assert.match(entry.reason, /after: .*failed to close/);
+            assert.equal(entry.live, true);
+        } finally {
+            restore();
+            await h.close();
+        }
+    });
+
     it("ADV6 a landed rekey whose trailing update failed, rolled back by a later failure, converges", async () => {
         const per = await probeWiring();
         const h = await harness();
