@@ -3,6 +3,17 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.8 — A restart no longer moves "last successful communication" on an unreachable device with settings
+
+- A device that has a setting state (for example a plug with StartUpOnOff) and whose Matter node
+  matter-server reports as unavailable used to show a fresh "last successful communication" after
+  every plugin restart, although it was never heard from: the plugin wrote "unknown" to each
+  setting at start-up and then wrote the last known value back. It now writes nothing at
+  start-up. A setting is marked "unknown" only if it is still unread once the first reconcile
+  with matter-server has finished. (issue #405)
+- The limit: when matter-server never connects, settings are still marked "unknown" after 60
+  seconds, and that write does move the timestamp. This fix is unverified on hardware.
+
 ## 2026.39.7 — Actions that do nothing now say so
 
 - An action the plugin has no command for (for example Toggle on a window covering) used to

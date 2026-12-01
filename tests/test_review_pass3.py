@@ -281,6 +281,7 @@ def test_the_unknown_flag_uses_the_fresh_device_so_newly_added_states_are_seen(d
     ds._settings_primed.clear()
     stale = SimpleNamespace(id=fresh.id, deviceTypeId="matterLock", pluginProps=fresh.pluginProps,
                             states={"onOffState": True, "lockState": "locked"}, name="Side Gate")
+    ds._flagging_open = True                              # flagging is deferred until a reconcile has completed (#405)
     ds.flag_unread_settings(stale)
     assert fresh.states["autoRelockTime.ui"] == "unknown"
 

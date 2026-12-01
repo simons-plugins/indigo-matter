@@ -6299,6 +6299,7 @@ def test_unread_setting_states_are_flagged_unknown_and_a_reading_clears_it(ds, i
     del node["attributes"]["1/257/49"]
     ds.create_from_raw(node, "Side Gate")
     dev = devices[ds.lookup(0x39, 1)]
+    ds._flagging_open = True                              # flagging is deferred until a reconcile has completed (#405)
     ds.flag_unread_settings(dev)
     assert dev.states["userCodeTemporaryDisableTime.ui"] == "unknown"
     assert dev.states["autoRelockTime.ui"] == "30 seconds"  # a read one is left alone
@@ -6373,6 +6374,7 @@ def test_device_start_comm_flags_a_never_read_setting_unknown(plugin_cls, ds, in
     ds.create_from_raw(node, "Side Gate")
     dev = devices[ds.lookup(0x39, 1)]
     dev.pluginProps["createdTypeId"] = "matterLock"
+    ds._flagging_open = True                              # flagging is deferred until a reconcile has completed (#405)
     plugin_cls.deviceStartComm(_start_comm_stub(plugin_cls, ds, mock_logger), dev)
     assert dev.states["userCodeTemporaryDisableTime.ui"] == "unknown"
     assert dev.states["autoRelockTime"] == 30

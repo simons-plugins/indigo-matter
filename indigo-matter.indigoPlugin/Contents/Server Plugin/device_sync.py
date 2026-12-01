@@ -80,6 +80,10 @@ from protocol import MatterCommand
 # Device type ids for which SupportsPowerMeter/SupportsEnergyMeter are meaningful.
 # This mirrors exactly the handler types that inject these props at creation
 # (on_off → matterRelay, level_control → matterDimmer, color_control → matterColorDimmer).
+# Seconds after DeviceSync is built (plugin start) before a start-up "unknown" flag is
+# written even though no reconcile has completed (matter-server never connected), #405.
+UNREAD_FLAG_WAIT = 60.0
+
 _METER_CAPABLE_TYPES = frozenset({"matterRelay", "matterDimmer", "matterColorDimmer"})
 
 #: Clusters that don't, by themselves, make an endpoint a *device*: utility /
@@ -422,6 +426,12 @@ class DeviceSync:
         self._index: dict[tuple[int, int], dict[str, int]] = {}
         self._active: set[int] = set()
         self._lock = threading.RLock()
+        # Deferred "unknown" flagging (#405): until a reconcile completes this run (or
+        # UNREAD_FLAG_WAIT passes with none) flag_unread_settings only records the device
+        # here. Guarded by _lock.
+        self._flagging_open = False
+        self._unread_flag_pending: set[int] = set()
+        self._created_at = time.monotonic()
         # Meter-link maps for split-endpoint energy measurement (issue #79 —
         # e.g. IKEA GRILLPLATS: relay on ep1, ElectricalPower/Energy on ep2).
         # Deterministic from the node model, rebuilt by _resolve_meter_links on
@@ -3868,6 +3878,7 @@ class DeviceSync:
             self._safe_unreachable(dev_id)
         for nid in orphan_node_ids:
             self._write_node_reachable(nid, False)
+        self._open_unread_flagging()
 
     def _apply_reachability(self, node: NodeInfo) -> None:
         """Sync a node's Indigo devices to matter-server's reachability for it."""
@@ -4722,8 +4733,53 @@ class DeviceSync:
         only to states the device actually has - judged on a FRESH fetch, because the
         ``dev`` ``deviceStartComm`` was handed predates the state-list refresh that
         adds them.
+
+        Deferred until the first reconcile of this run has completed (#405): written at
+        start-up it would be overwritten a moment later by the reconcile's snapshot for an
+        unavailable node, two writes (each moving ``lastSuccessfulComm``) on a device never
+        heard from. Until then the device is only recorded; :meth:`reconcile_all` flags
+        what is still unread when it finishes, and :meth:`flush_pending_unread_flags` does
+        so after ``UNREAD_FLAG_WAIT`` when no reconcile ever completes.
         """
+        with self._lock:
+            if not self._flagging_open:
+                self._unread_flag_pending.add(int(dev.id))
+                return
         self._flag_unknown(dev, sorted(self._setting_keys(dev)))
+
+    def flush_pending_unread_flags(self) -> None:
+        """Fallback for a reconcile that never completes (matter-server not connecting):
+        once ``UNREAD_FLAG_WAIT`` has passed since start, flag what is pending and let
+        later device starts flag at once. A no-op once flagging is open. Called from
+        the plugin's periodic tick."""
+        with self._lock:
+            if self._flagging_open or time.monotonic() - self._created_at < UNREAD_FLAG_WAIT:
+                return
+        self._open_unread_flagging()
+
+    def _open_unread_flagging(self) -> None:
+        """Open flagging for this run and flag every pending device's still-unread settings.
+
+        The flag and the pending set change together under the lock; the Indigo writes
+        happen outside it. One device failing is warned about and does not stop the rest.
+        """
+        with self._lock:
+            self._flagging_open = True
+            pending, self._unread_flag_pending = sorted(self._unread_flag_pending), set()
+        for dev_id in pending:
+            try:
+                dev = indigo.devices[dev_id]
+            except KeyError:
+                continue                      # deleted while pending
+            except Exception as exc:  # pylint: disable=broad-except
+                self.logger.warning("could not flag the unread setting states of device %s (%s)",
+                                    dev_id, exc, exc_info=True)
+                continue
+            try:
+                self._flag_unknown(dev, sorted(self._setting_keys(dev)))
+            except Exception as exc:  # pylint: disable=broad-except
+                self.logger.warning("could not flag the unread setting states of device %s (%s)",
+                                    dev_id, exc, exc_info=True)
 
     def _flag_unknown(self, dev: Any, keys: list) -> None:
         try:
