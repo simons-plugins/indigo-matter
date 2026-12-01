@@ -332,10 +332,13 @@ attach leaves the previous `failedEndpoints` list as it was.
 bridge does not read as N broken devices. (1) The aggregator endpoint is unhealthy (destroyed,
 being destroyed, crashed or not ready: matter.js `EndpointLifecycle.isGone`/`isReady`), checked
 after the first failure and again at the end; the error names the cause. (2) The reconcile
-attempted at least two operations and EVERY one failed (`all N operations failed; first: ...`).
-Whatever had already been applied stays applied and `ConfigurationVersion` is bumped as usual. A
-single device failing alone, even if it is the only one in the attach, still succeeds with one
-entry.
+attempted at least two operations, EVERY one failed, AND nothing is published afterwards (the live set is
+empty): `all N operations failed; first: ...`. Refusing then costs no healthy device anything. With any
+endpoint still published (a swap that was rolled back, a blocked migrate beside its stuck removal, state
+failures on endpoints that were created) the attach RESOLVES with its entries, because failing it would
+leave the plugin unattached and those live devices stale. Whatever had already been applied stays applied
+and `ConfigurationVersion` is bumped as usual. A single device failing alone, even if it is the only one in
+the attach, still succeeds with one entry.
 
 **Work that follows the response (issue #203).** Once the attach response is written to
 the socket, and only then, the node runs one more step: it ends any timed-on countdown a

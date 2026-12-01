@@ -12,9 +12,9 @@ current version is `Info.plist`'s `PluginVersion`.
   and lists what failed in a new `failedEndpoints` field of its status report: one entry per accessory,
   with the step it failed at and whether the node still publishes that accessory (`live`). Whether a given
   Indigo device has an accessory is still read from the report's `endpoints`. A plugin that does not read
-  the field gets one warning per failed accessory. If every operation of an attach fails, or the bridge
-  itself is unhealthy, the attach is still refused as a whole, so a broken bridge does not look like
-  several broken devices.
+  the field gets one warning per failed accessory. If every operation of an attach fails and nothing is
+  published, or the bridge itself is unhealthy, the attach is still refused as a whole, so a broken bridge
+  does not look like several broken devices.
 - The plugin can read the new field (it is parsed and tested), but nothing in the plugin acts on it yet.
   **Nothing changes for any install until bridge node 0.19.0 is published to npm and the plugin's pin is
   moved to it, and the pin moves only after the plugin-side handling** (staying attached, warning about

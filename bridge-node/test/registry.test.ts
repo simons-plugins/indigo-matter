@@ -6443,6 +6443,26 @@ describe("an attach reconcile attempts every device and reports the ones that fa
         }
     });
 
+    it("10d. two state-apply failures on endpoints that WERE created still resolve: nothing is refused while devices are live", async () => {
+        const h = await harness();
+        const restore1 = failSet(uniqueIdFor(1), "levelControl", "no level");
+        const restore2 = failSet(uniqueIdFor(2), "levelControl", "no level");
+        try {
+            await h.registry.reconcile(
+                [1, 2].map(id => spec(id, Role.dimmableLight, { states: { onOff: true, level: 50 } })),
+                false,
+            );
+            restore1();
+            restore2();
+            assert.deepEqual(summary(h), [[1, "state", true], [2, "state", true]]);
+            assert.equal(h.registry.size, 2);
+        } finally {
+            restore1();
+            restore2();
+            await h.close();
+        }
+    });
+
     it("10c. an unhealthy aggregator fails the whole attach, naming the cause, even when not every operation failed", async () => {
         const h = await harness();
         try {
@@ -6549,18 +6569,15 @@ describe("failures are per accessory identity, and a rekey never leaves an untra
     it("2. a rekey into a key whose removal failed: the identity stays live under its old device and both entries name their own identity", async () => {
         const h = await harness();
         try {
-            await h.registry.reconcile([1, 5, 101].map(id => spec(id, Role.onOffLight)), false);
+            await h.registry.reconcile([1, 101].map(id => spec(id, Role.onOffLight)), false);
             breakClose(partOf(h, endpointIdFor(101)));
-            // Device 5's plain update keeps this from being "every operation failed" (a whole-attach error).
-            await h.registry.reconcile(
-                [spec(101, Role.onOffLight, { publishedAs: uniqueIdFor(1) }), spec(5, Role.onOffLight)],
-                false,
-            );
+            // Nothing but the blocked rekey and the stuck removal: both fail, yet endpoints are live,
+            // so the attach resolves with the entries.
+            await h.registry.reconcile([spec(101, Role.onOffLight, { publishedAs: uniqueIdFor(1) })], false);
             assert.deepEqual(
                 h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
                 [
                     [1, uniqueIdFor(1)],
-                    [5, uniqueIdFor(5)],
                     [101, uniqueIdFor(101)],
                 ],
                 "nothing moved",
@@ -6573,7 +6590,7 @@ describe("failures are per accessory identity, and a rekey never leaves an untra
                     [uniqueIdFor(101), 101, "remove", true],
                 ].sort((a, b) => (a[0] as string).localeCompare(b[0] as string)).sort((a, b) => (a[1] as number) - (b[1] as number)),
             );
-            assert.deepEqual(treeIds(h), idsOf(1, 5, 101));
+            assert.deepEqual(treeIds(h), idsOf(1, 101));
         } finally {
             await h.close();
         }
@@ -6641,25 +6658,22 @@ describe("failures are per accessory identity, and a rekey never leaves an untra
         return h.commands.map(c => c.indigoDeviceId);
     }
 
-    // Device 5's plain update rides along: were EVERY operation to fail the reconcile would be a
-    // whole-attach error (the "every operation failed" verdict), which is not what these tests are about.
     const swap = [
         spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(106) }),
         spec(106, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
-        spec(5, Role.onOffLight),
     ];
 
     it("3. a swap cycle whose second rekey cannot be wired is rolled back, not withdrawn: both identities stay with their ORIGINAL devices", async () => {
         const per = await probeWiring();
         const h = await harness();
         try {
-            await h.registry.reconcile([1, 5, 106].map(id => spec(id, Role.onOffLight)), false);
+            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
             const before = h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]);
             const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1] }, per);
             await h.registry.reconcile(swap, false);
             restore();
             assert.deepEqual(h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]), before);
-            assert.deepEqual(treeIds(h), idsOf(1, 5, 106), "nothing was withdrawn");
+            assert.deepEqual(treeIds(h), idsOf(1, 106), "nothing was withdrawn");
             assert.deepEqual(detail(h), [
                 [uniqueIdFor(1), 106, "rekey", true],
                 [uniqueIdFor(106), 1, "rekey", true],
@@ -6678,7 +6692,7 @@ describe("failures are per accessory identity, and a rekey never leaves an untra
         const per = await probeWiring();
         const h = await harness();
         try {
-            await h.registry.reconcile([1, 2, 3, 5].map(id => spec(id, Role.onOffLight)), false);
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
             const before = h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]);
             const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1] }, per);
             await h.registry.reconcile(
@@ -6686,13 +6700,12 @@ describe("failures are per accessory identity, and a rekey never leaves an untra
                     spec(2, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
                     spec(3, Role.onOffLight, { publishedAs: uniqueIdFor(2) }),
                     spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(3) }),
-                    spec(5, Role.onOffLight),
                 ],
                 false,
             );
             restore();
             assert.deepEqual(h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]), before);
-            assert.deepEqual(treeIds(h), idsOf(1, 2, 3, 5), "tree unchanged");
+            assert.deepEqual(treeIds(h), idsOf(1, 2, 3), "tree unchanged");
             assert.equal(h.registry.failedEndpoints().length, 3, JSON.stringify(detail(h)));
             assert.ok(h.registry.failedEndpoints().every(f => f.stage === "rekey" && f.live));
             assert.deepEqual(
@@ -6709,15 +6722,15 @@ describe("failures are per accessory identity, and a rekey never leaves an untra
         const per = await probeWiring();
         const h = await harness();
         try {
-            await h.registry.reconcile([1, 5, 106].map(id => spec(id, Role.onOffLight)), false);
+            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
             // indigo-106 lands (wiring 1); indigo-1 then fails its wiring and needs indigo-106 rolled back, but that re-wiring (2) fails too.
             const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1], [uniqueIdFor(106)]: [2] }, per);
             await h.registry.reconcile(swap, false);
             restore();
-            assert.deepEqual(treeIds(h), idsOf(5, 106), "the withdrawn endpoint is not left in the Matter tree");
+            assert.deepEqual(treeIds(h), idsOf(106), "the withdrawn endpoint is not left in the Matter tree");
             assert.deepEqual(
                 h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
-                [[1, uniqueIdFor(106)], [5, uniqueIdFor(5)]],
+                [[1, uniqueIdFor(106)]],
                 "and every endpoint in the tree is tracked",
             );
             const entry = h.registry.failedEndpoints().find(f => f.publishedAs === uniqueIdFor(1))!;
@@ -6738,7 +6751,7 @@ describe("failures are per accessory identity, and a rekey never leaves an untra
         const per = await probeWiring();
         const h = await harness();
         try {
-            await h.registry.reconcile([1, 5, 106].map(id => spec(id, Role.onOffLight)), false);
+            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
             breakClose(partOf(h, uniqueIdFor(1)));
             const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1], [uniqueIdFor(106)]: [2] }, per);
             await h.registry.reconcile(swap, false);

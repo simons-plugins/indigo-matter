@@ -1001,9 +1001,13 @@ export class EndpointRegistry {
                     fail(spec, FailureStage.update, error);
                 }
             }
-            // Every operation failing is not "N broken devices": it is a bridge that
-            // cannot do anything. One device failing alone is still reported as one.
-            if (attempted >= 2 && failed === attempted) {
+            // Every operation failing AND nothing published is not "N broken devices": it is a
+            // bridge that cannot do anything, and refusing the attach costs no healthy device
+            // anything. With any endpoint still live (a rolled-back swap, a blocked migrate, state
+            // failures on endpoints that were created) the attach must resolve with its entries, or
+            // the plugin stays unattached and those live devices go stale. One device failing alone
+            // is still reported as one.
+            if (attempted >= 2 && failed === attempted && this.#live.size === 0) {
                 throw new ProtocolError(
                     ErrorCode.internal,
                     `all ${attempted} operations failed; first: ${firstReason}`,

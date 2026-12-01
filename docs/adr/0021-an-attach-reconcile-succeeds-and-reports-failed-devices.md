@@ -78,8 +78,11 @@ failed, and needs no protocol version bump that would halt export on every insta
 * **A broken bridge must not read as N broken devices.** After the first failure and at the end the
   registry checks the aggregator endpoint's lifecycle (matter.js 0.18 `isGone`/`isReady`) and fails the
   whole attach with `internal` naming the cause when it is unhealthy; and a reconcile that attempted at
-  least two operations where every one failed fails the whole attach (`all N operations failed; first:
-  ...`). One device failing alone still succeeds with one entry.
+  least two operations, where every one failed AND nothing is published afterwards, fails the whole attach
+  (`all N operations failed; first: ...`): refusing then costs no healthy device anything. With any endpoint
+  still live the attach resolves with its entries, since refusing it would leave the plugin unattached and
+  those devices stale, which is the problem this decision exists to fix. One device failing alone still
+  succeeds with one entry.
 * For plugins that do not read the field, each failed operation raises one `warnings` entry keyed
   `export-failed:<publishedAs>`, text starting `export failed for device`, withdrawn on recovery.
 * `ConfigurationVersion` is bumped once if any add or close succeeded, whatever else failed.
@@ -97,8 +100,8 @@ failed, and needs no protocol version bump that would halt export on every insta
 * Bad, because "attach succeeded" now means "the reconcile ran"; a client must read the list.
 * Bad, because a refused attach leaves the previous list in place, so a client must read it alongside the
   attach outcome, not instead of it.
-* Bad, because a two-device attach in which both fail is now a whole-attach error even if the causes are
-  unrelated.
+* Bad, because a reconcile in which every operation fails and nothing ends up published (for example two
+  unrelated create failures on an empty bridge) is a whole-attach error even if the causes are unrelated.
 * Bad, because the node change reaches nobody until bridge-node 0.19.0 is published and the plugin pin
   moves, and the plugin does not act on the field until a follow-up change.
 
