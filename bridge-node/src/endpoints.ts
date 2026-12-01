@@ -36,7 +36,16 @@
  * the regression detector.
  */
 
-import { Endpoint, type EndpointType, Logger, type MaybePromise, type MutableEndpoint, VendorId } from "@matter/main";
+import {
+    Endpoint,
+    type EndpointType,
+    Logger,
+    type MaybePromise,
+    Millis,
+    type MutableEndpoint,
+    type Timer,
+    VendorId,
+} from "@matter/main";
 import { BridgedDeviceBasicInformationServer } from "@matter/main/behaviors/bridged-device-basic-information";
 import { ColorControlServer, xyToHsv } from "@matter/main/behaviors/color-control";
 import { DoorLockServer } from "@matter/main/behaviors/door-lock";
@@ -873,6 +882,66 @@ export class IndigoOnOffServer extends OnOffServer.with("Lighting") {
             countdownHooksFor(this.endpoint.id)?.clear();
         }
         return value ? super.on() : super.off();
+    }
+
+    /**
+     * #404 — the timed-on countdown timer, built so a tick that fired before the timer stopped cannot run
+     * after it.
+     *
+     * **Stock behaviour (matter.js 0.18.0, `OnOffServer.js:157-181`).** The timer is
+     * `Time.getPeriodicTimer("Timed on", 100 ms, this.callback(this.#timedOnTick, { lock: true }))`. A
+     * `callback` reactor QUEUES an emission that arrives while an earlier reaction is still running (or still
+     * waiting for the `onOff` lock) and drains that queue afterwards, without asking whether the timer has
+     * been stopped in between.
+     *
+     * **Why a tick outlives `stop()`.** If the tick before the last one is held up for more than one 100 ms
+     * interval (a slow fsync of the per-tick `onTime` write, or another transaction holding the lock), the
+     * interval fires again and queues a tick. The expiring tick then runs, stops the timer and calls `off()`;
+     * the queued tick runs after it anyway, reads `onTime` 0, computes -1 and calls `off()` a second time.
+     *
+     * **Why it matters here.** Stock `off()` is idempotent, so stock matter.js never shows this. Our
+     * {@link off} override emits an `onOff {value:false}` command to Indigo on every call, so Indigo was sent
+     * the turn-off twice or more (the CI failure in #404 was exactly two identical offs). A guard inside
+     * `off()` cannot tell a late tick from a real off, so the fix is to stop the late tick from running.
+     *
+     * **The fix.** `periodicReactorTimer` (matter.js 0.18 `BehaviorTimer`, `Behavior.js` `reactorTimer` doc)
+     * guarantees that once `stop()` has returned the reactor does not start, even if the timer expired and
+     * the reaction is waiting for a lock or an earlier reaction. It exposes the same `isRunning`/`start()`/
+     * `stop()` surface as the stock timer, which is all {@link timerRunning}, {@link applyIndigoOnOff},
+     * stock `#stopHeldTimer`, `off()` and `[Symbol.asyncDispose]` use.
+     *
+     * **Upgrade hazard — re-check on EVERY matter.js upgrade.** `#timedOnTick` below is a COPY of stock
+     * 0.18.0 `OnOffServer.#timedOnTick` (private, so it cannot be called), and this getter relies on the
+     * `internal.timedOnTimer` slot (shared with stock `#stopHeldTimer`, `off()` and dispose) and on
+     * `periodicReactorTimer` existing with that guarantee. If stock's tick body changes, this copy silently
+     * keeps the old one. `test/matter-version.test.ts` pins the audited version.
+     *
+     * `delayedOffTimer` has the same queued-tick pattern but is left stock: its tick only decrements
+     * `offWaitTime` (clamped at 0) and stops itself, and calls nothing we override, so a late fire is not
+     * observable (no command is emitted).
+     */
+    protected get timedOnTimer(): Timer {
+        const internal = (this as unknown as { internal: { timedOnTimer?: Timer } }).internal;
+        return (internal.timedOnTimer ??= this.periodicReactorTimer("Timed on", Millis(100), this.#timedOnTick, {
+            lock: true,
+        }));
+    }
+
+    /** Copy of stock matter.js 0.18.0 `OnOffServer.#timedOnTick`; see {@link timedOnTimer}. */
+    async #timedOnTick(): Promise<void> {
+        const internal = (this as unknown as { internal: { timedOnTimer?: Timer } }).internal;
+        if (this.state.onTime === 0xffff) {
+            internal.timedOnTimer?.stop();
+            return;
+        }
+        let time = (this.state.onTime ?? 0) - 1;
+        if (time <= 0) {
+            time = 0;
+            internal.timedOnTimer?.stop();
+            this.state.offWaitTime = 0;
+            await this.off();
+        }
+        this.state.onTime = time;
     }
 
     override initialize(): MaybePromise {

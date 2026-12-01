@@ -3677,6 +3677,48 @@ describe("a countdown across a node restart (issue #203)", () => {
         }
     });
 
+    // #404 — matter.js queues a countdown tick that fires while an earlier one is still running or waiting
+    // for the onOff lock, and (stock) runs it after the expiring tick has already stopped the timer. That
+    // late tick read onTime 0 and called off() again; ours emits to Indigo on every off(), so Indigo got the
+    // turn-off more than once. Holding the lock across the expiry makes the queueing deterministic.
+    describe("a countdown ending while the node is held up (#404)", () => {
+        const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+        /** Hold the onOff behaviour's transaction lock for `ms`, as any other transaction on it would. */
+        async function holdOnOffLock(endpoint: Endpoint, ms: number): Promise<void> {
+            await endpoint.act(async agent => {
+                const behavior = agent.get(OnOffLighting);
+                await behavior.context.transaction.lock(behavior as never);
+                await pause(ms);
+            });
+        }
+
+        for (const holdMs of [250, 600]) {
+            it(`sends Indigo exactly one off when the lock is held ${holdMs} ms across the expiry`, async () => {
+                const h = await harness();
+                try {
+                    await h.registry.reconcile([on(1)], false);
+                    h.recordIdentities();
+                    await h.registry.setState(1, { onOff: true });
+                    await startCountdown(part(h, 1), 1); // one tick, 100 ms
+                    h.commands.length = 0;
+                    await holdOnOffLock(part(h, 1), holdMs);
+                    await waitFor(() => h.commands.length > 0, 3000);
+                    // Any late tick has had its chance by now (~500 ms is five timer intervals).
+                    await pause(500);
+                    assert.deepEqual(
+                        h.commands,
+                        [{ indigoDeviceId: 1, command: "onOff", args: { value: false } }],
+                        "one turn-off for one countdown, however many ticks were queued behind the lock",
+                    );
+                    assert.equal(markerOf(h, 1), undefined, "a natural end clears the marker");
+                } finally {
+                    await h.close();
+                }
+            });
+        }
+    });
+
     describe("a controller writing OnTime mid-countdown (I1)", () => {
         // A write stops matter.js's timer for 0 and 0xFFFF (`#stopHeldTimer`) and re-targets a running one
         // for any other value. Either way the marker must follow, or a later reattach/restart acts on a
@@ -3906,6 +3948,7 @@ describe("a countdown across a node restart (issue #203)", () => {
             await startCountdown(endpoint, 3);
             assert.ok(markerOf(h, 1) !== undefined);
             await waitFor(() => markerOf(h, 1) === undefined, 3000);
+            assert.equal(markerOf(h, 1), undefined, "expiry");
         } finally {
             await h.close();
         }

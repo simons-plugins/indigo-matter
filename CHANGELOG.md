@@ -3,6 +3,15 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.10 — A countdown ending sends Indigo one turn-off
+
+- When a timer (a Matter "on for a time" command) ran out while the bridge node was briefly held
+  up, Indigo could be sent the turn-off more than once. The bridge node's source now drops a
+  timer tick that was queued behind the one that ended the countdown, so Indigo gets one
+  turn-off. This is fixed in the bridge node's source only: it is NOT in any install until a
+  bridge-node release is published and the plugin's pin is bumped. A test that waited for a
+  countdown to end without checking it had cleared its marker now checks it. (issue #404)
+
 ## 2026.39.9 — Fabric label and storage-lock messages tell the truth
 
 - The plugin used to log `fabric label set to "Indigo" (was server default)` on every
