@@ -313,17 +313,29 @@ against `endpoints` — creating, updating and removing as needed — so a fresh
 connection is always a full reconcile (PRD §5.4 `startup`).
 
 **A successful `attach` means the reconcile RAN, not that every device landed (issue #379,
-bridge-node 0.19.0).** Once mutation starts, each device is attempted on its own: a device
-that fails is recorded in the result's `failedEndpoints` (§4.3) and the reconcile carries on
-and resolves, so the plugin attaches, keeps pushing state for the devices that did work, and
-can warn about the ones that did not. A client MUST read `failedEndpoints` after a successful
-attach; an `attach` with a non-empty list is a partial success. Checks that can be made
-BEFORE anything is mutated stay whole-attach failures, unchanged: the version check, the
-envelope/duplicate/unknown-role checks of the `endpoints` list, an unsupported role, the
-mass-removal guard, refuse-to-start (§1.1) and a node that is not started. The same goes for
-a rekey whose source is not live (a planner/live disagreement): it is refused before any
-mutation. Removals and rekeys are isolated like creates and updates: a failed close leaves
-its endpoint published and the batch goes on.
+bridge-node 0.19.0).** Once mutation starts, each operation is attempted on its own: one that
+fails is recorded in the result's `failedEndpoints` (§4.3) and the reconcile carries on and
+resolves, so the plugin attaches, keeps pushing state for the devices that did work, and can warn
+about the ones that did not. A client MUST read `failedEndpoints` after a successful attach (the
+plugin does from part 2 of #379; plugin 2026.39.11 does not read it yet and behaves as an "old
+plugin" in §4.3). An `attach` with a non-empty list is a partial success. Removals and rekeys are
+isolated like creates and updates: a failed close leaves its endpoint published and the batch
+goes on.
+
+Checks that can be made BEFORE anything is mutated stay whole-attach failures, unchanged: the
+version check, the envelope/duplicate/unknown-role checks of the `endpoints` list, an unsupported
+role, the mass-removal guard, refuse-to-start (§1.1), a node that is not started, and a rekey whose
+source is not live or that is claimed by two rekeys at once (a planner/live disagreement). A refused
+attach leaves the previous `failedEndpoints` list as it was.
+
+**Two verdicts after mutation also fail the whole attach with `internal`**, so that a broken
+bridge does not read as N broken devices. (1) The aggregator endpoint is unhealthy (destroyed,
+being destroyed, crashed or not ready: matter.js `EndpointLifecycle.isGone`/`isReady`), checked
+after the first failure and again at the end; the error names the cause. (2) The reconcile
+attempted at least two operations and EVERY one failed (`all N operations failed; first: ...`).
+Whatever had already been applied stays applied and `ConfigurationVersion` is bumped as usual. A
+single device failing alone, even if it is the only one in the attach, still succeeds with one
+entry.
 
 **Work that follows the response (issue #203).** Once the attach response is written to
 the socket, and only then, the node runs one more step: it ends any timed-on countdown a
@@ -1014,7 +1026,7 @@ and is still never repaired. Each entry is a `DriftEntry`:
   when the fabric goes stable — the rolling window drains, or the piled-up
   sessions are reaped.
 
-- `failedEndpoints` — devices the last reconcile could not (fully) apply (issue #379).
+- `failedEndpoints` — operations the last reconcile could not (fully) apply (issue #379).
   Added in bridge-node 0.19.0 with **no `protocolVersion` bump**, the same additive precedent
   `driftChecked`, `warnings`, `subscriptionChurn` and `sessionHygiene` set (unknown fields are
   ignored within a version; a bump would halt export for every install until the node is
@@ -1028,34 +1040,52 @@ and is still never repaired. Each entry is a `DriftEntry`:
    "code": "internal", "reason": "<message, no stack>"}
   ```
 
-  `stage` is a closed set: `create` (build, `aggregator.add`, zeroing a stale onTime or wiring
-  the command watcher failed), `state` (the endpoint was created but its initial states did not
-  apply: it is live and may show stale state), `update` (label/reachable/states did not apply
-  to an existing endpoint, including the update that ends a successful rekey), `recreate`
-  (the old endpoint was closed and the new one not built, or the removal half failed so the
-  create was skipped), `rekey` (re-wiring failed; identity restored to the old device) and
-  `remove` (`close()` failed; the endpoint is still published). `live` says whether the node
-  holds an endpoint for `indigoDeviceId` after the failure. `code` is the §1.1 error code the
-  failure would have aborted the attach with before 0.19.0; `reason` is prose for logs and
+  **One entry per failed operation, about one accessory IDENTITY.** `publishedAs`, `label` and
+  `role` describe the identity the operation was about (the requested one for `create`, `state`,
+  `update`, `rekey` and `recreate`; the endpoint being closed for `remove`), and `indigoDeviceId`
+  is the device the plugin asked for it under (for `remove`: the device it was live under). A
+  device can therefore have several entries: a migrate onto an exported device whose old identity
+  will not close yields a `remove` entry for the old identity and a `create` entry for the new one.
+  `live` means **"the node still publishes THIS identity"**, under any device; whether a given
+  DEVICE has an endpoint is read from `endpoints`, never from `live`. `code` is the §1.1 error code
+  the failure would have aborted the attach with before 0.19.0; `reason` is prose for logs and
   carries no stack.
 
-  The list is **current, not historical**: each reconcile replaces it, a successful
-  `upsert_endpoint` clears its device's entry (a failed one sets it), `remove_endpoint`
-  clears it, and it lives in memory only (a node restart starts empty). `attach`, `get_status`
-  and every other command that returns a StatusReport carry it.
+  `stage` is a closed set: `create` (build, `aggregator.add`, zeroing a stale onTime or wiring the
+  command watcher failed; also a create that was blocked because the device, or the identity, is
+  still published by an endpoint that could not be removed, with `live: false`), `state` (the
+  endpoint was created but its initial states did not apply: it is live and may show stale state),
+  `update` (label/reachable/states did not apply to an existing endpoint, including the update that
+  ends a successful rekey, which STAYS applied), `recreate` (the old endpoint was closed and the new
+  one not built, or the removal half failed so the create was skipped, `live: true`), `rekey` (the
+  re-key was not applied: either the re-wiring failed, and the identity is back under the device it
+  drove before, `live: true`, or the target device still had a live endpoint; if the identity could
+  not be tracked under either device it is withdrawn from the Matter tree like an un-export,
+  `live: false`, and returns at the next attach under the same number; if even that close fails the
+  entry says the accessory is still published and untracked, `live: true`) and `remove` (`close()`
+  failed; the endpoint is still published). A client must tolerate a `stage` it does not know.
 
-  For a plugin that does not read the field, each failed device also raises one `warnings`
-  entry, keyed `export-failed:<indigoDeviceId>`, whose text starts with
-  `export failed for device` and is withdrawn when the device recovers or leaves. The prefix is
-  a shared constant (`FAILED_ENDPOINT_WARNING_PREFIX`, pinned by a test on each side).
+  The list is **current, not historical**: a reconcile that reaches mutation replaces it (a refused
+  attach leaves the previous list), a successful `upsert_endpoint` clears the entry of the identity
+  it touched and a failed one sets it (`create`, `state`, `update`, or `recreate` for a battery-gain
+  recreate), `remove_endpoint` clears the entries of the device it removed (a failed close records
+  `remove`), and it lives in memory only (a node restart starts empty). `attach`, `get_status` and
+  every other command that returns a StatusReport carry it. For the wire, `upsert_endpoint` and
+  `remove_endpoint` are unchanged: they still answer `internal` on these failures.
 
-  **Two rollback caveats for an OLD plugin against a 0.19.0 node.** An old plugin sees every
-  attach as a success and cannot tell what a success hides. Most of the time that is harmless
-  (it used to get a refusal that left it unattached), but two failure shapes are invisible to
-  it, and each defeats a rollback it performs on a refused attach: a `remove`-stage failure
-  under `intent: "replace_all"` (the plugin believes the un-export happened, the endpoint is
-  still published) and a `rekey`-stage failure (the plugin believes a migrate landed, the
-  identity is still driven by the old device). Both still raise the `warnings` entry above.
+  For a plugin that does not read the field, each failed operation also raises one `warnings`
+  entry, keyed `export-failed:<publishedAs>`, whose text starts with `export failed for device` and
+  is withdrawn when the identity recovers or leaves. The prefix is a shared constant
+  (`FAILED_ENDPOINT_WARNING_PREFIX` in `protocol.ts`, `bridge_protocol.py`); the Python suite pins it
+  against `protocol.ts`, and the two sides agree on the warning text through the shared golden frames.
+
+  **Caveats for an OLD plugin against a 0.19.0 node** (plugin 2026.39.11 is one until part 2 of #379
+  ships). An old plugin sees every attach as a success and cannot tell what a success hides. Two
+  failure shapes matter: under `intent: "replace_all"` a `remove`-stage failure leaves the endpoint
+  published while the plugin clears its un-export debt as if it had gone (and the plugin stops the
+  node right after such an attach, so the memory-only `warnings` entry is never read); and a
+  `rekey`-stage failure leaves the identity driven by the old device while the plugin confirms the
+  migrate. Both still raise the `warnings` entry above for as long as the node is running.
 
 - `sessionHygiene` — app-level CASE session hygiene against this bridge
   (issue #283 "Finding 2"). Added in bridge-node 0.17.0 with **no
@@ -1394,5 +1424,6 @@ A frame change that only updates one side fails that side's suite.
 The `failedEndpoints` family (issue #379) is covered by `attach_with_failed_endpoint` (three
 specs, one `create` failure, with its prefixed `warnings` line) and `get_status_failed_endpoints`
 (one entry per stage). Every existing StatusReport frame carries `"failedEndpoints": []`, and
-each suite checks that every stage appears in a golden frame and that the warning prefix agrees
-between `protocol.ts` and `bridge_protocol.py`.
+each suite checks that every stage appears in a golden frame; the Python suite also checks that the
+warning prefix and stage strings appear in `protocol.ts`. `get_status_failed_endpoints` includes two
+entries for one device (a `remove` and a blocked `create`).

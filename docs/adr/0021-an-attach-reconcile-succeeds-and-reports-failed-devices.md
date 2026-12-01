@@ -36,51 +36,78 @@ still threw one error at the end, which changed nothing about that outcome.
 
 ## Decision Outcome
 
-Chosen option: "Succeed, and report the failures in a new additive field".
+Chosen option: "Succeed, and report the failures in a new additive field", because it is the only
+option that keeps the plugin attached and the healthy devices fresh, tells the plugin exactly what
+failed, and needs no protocol version bump that would halt export on every install.
 
-* An attach reconcile attempts EVERY device, resolves, and returns a StatusReport whose
-  `failedEndpoints` lists each failure: device, label, role, `publishedAs`, a `stage` from a closed set
-  (`create`, `state`, `update`, `recreate`, `rekey`, `remove`), whether the node still holds an endpoint
-  for it (`live`), the error `code` it would have produced, and a prose `reason`. The list is current
-  (each reconcile replaces it, `upsert_endpoint` sets or clears its device's entry,
-  `remove_endpoint` clears it) and memory only. Every StatusReport carries it, empty when none failed.
+* An attach reconcile attempts EVERY operation, resolves, and returns a StatusReport whose
+  `failedEndpoints` lists each failure. **The list is per accessory identity**: one entry per failed
+  operation, keyed on `publishedAs`, with `publishedAs`, `label` and `role` describing the identity
+  the operation was about and `indigoDeviceId` the device it was asked for under. A device may have
+  several entries (a migrate onto an exported device whose old identity will not close fails once per
+  identity); for one identity the latest wins. `stage` is a closed set (`create`, `state`, `update`,
+  `recreate`, `rekey`, `remove`), `live` means "the node still publishes THIS identity" (whether a
+  device has an endpoint is read from `endpoints`), `code` is the error it would have produced, and
+  `reason` is prose. The list is current (a reconcile that reaches mutation replaces it, a refused
+  attach leaves the previous one; `upsert_endpoint` sets or clears the identity it touched;
+  `remove_endpoint` clears the removed device's entries) and memory only. Every StatusReport carries it.
 * `protocolVersion` stays 2. The field is additive, the precedent `driftChecked`, `warnings`,
   `subscriptionChurn` and `sessionHygiene` set: unknown fields are ignored within a version. A bump
   would make every install refuse to attach until the node was updated by hand.
 * Checks that can be made BEFORE any mutation stay whole-attach failures: the version check, the
   envelope/duplicate/unknown-role checks, `assertSupported`, the mass-removal guard, refuse-to-start,
-  a node that is not started, and a rekey whose source is not live.
+  a node that is not started, and a rekey whose source is not live or is claimed twice.
 * Removals and rekeys are isolated like creates and updates: a failed close keeps its endpoint and the
-  batch goes on (a recreate whose removal failed skips its create); a failed rekey restores the old
-  identity.
-* For plugins that do not read the field, each failed device raises one `warnings` entry keyed
-  `export-failed:<id>`, text starting `export failed for device`, withdrawn on recovery.
+  batch goes on (a recreate whose removal failed, and a create blocked by an endpoint that would not
+  close, are skipped rather than adding a second endpoint). A failed rekey puts the identity back under
+  the device it drove before only if that key is free; otherwise the accessory is withdrawn from the
+  tree through the same teardown an un-export uses (its identity stays in the map as orphaned, so the
+  next attach recreates it under the same number), so the node never leaves an endpoint in the tree that
+  no device id tracks. A failure of a rekey's trailing update leaves the rekey applied (ADR-0011).
+* **A broken bridge must not read as N broken devices.** After the first failure and at the end the
+  registry checks the aggregator endpoint's lifecycle (matter.js 0.18 `isGone`/`isReady`) and fails the
+  whole attach with `internal` naming the cause when it is unhealthy; and a reconcile that attempted at
+  least two operations where every one failed fails the whole attach (`all N operations failed; first:
+  ...`). One device failing alone still succeeds with one entry.
+* For plugins that do not read the field, each failed operation raises one `warnings` entry keyed
+  `export-failed:<publishedAs>`, text starting `export failed for device`, withdrawn on recovery.
 * `ConfigurationVersion` is bumped once if any add or close succeeded, whatever else failed.
 
 ### Consequences
 
 * Good, because the plugin stays attached and the other devices keep receiving state.
-* Good, because the failure is named and structured, and old plugins still see a warning.
-* Bad, because an old plugin sees every attach as a success: a `remove`-stage failure under
-  `replace_all` and a `rekey`-stage failure are invisible to it and defeat a rollback it does on a
-  refused attach (BRIDGE_PROTOCOL §4.3).
+* Good, because the failure is named, structured and attributed to the right identity, and old plugins
+  still see a warning.
+* Bad, because an old plugin (plugin 2026.39.11 until the plugin-side handling ships) sees every attach
+  as a success: under `replace_all` a `remove`-stage failure leaves the endpoint published while the
+  plugin clears its un-export debt (and stops the node, so the memory-only warning is never read), and a
+  `rekey`-stage failure leaves the identity driven by the old device while the plugin confirms the
+  migrate.
 * Bad, because "attach succeeded" now means "the reconcile ran"; a client must read the list.
-* Bad, because the node change reaches nobody until bridge-node 0.19.0 is published and the plugin
-  pin moves, and the plugin does not act on the field until a follow-up change.
+* Bad, because a refused attach leaves the previous list in place, so a client must read it alongside the
+  attach outcome, not instead of it.
+* Bad, because a two-device attach in which both fail is now a whole-attach error even if the causes are
+  unrelated.
+* Bad, because the node change reaches nobody until bridge-node 0.19.0 is published and the plugin pin
+  moves, and the plugin does not act on the field until a follow-up change.
 
 ### Confirmation
 
-`bridge-node/test/registry.test.ts` ("an attach reconcile attempts every device ..."),
-`bridge-node/test/protocol.test.ts`, `bridge-node/test/fixtures.test.ts`, `bridge-node/test/restore.test.ts`,
+`bridge-node/test/registry.test.ts` ("an attach reconcile attempts every device ..." and "failures are
+per accessory identity ..."), `bridge-node/test/protocol.test.ts`, `bridge-node/test/fixtures.test.ts`,
+`bridge-node/test/restore.test.ts`, `bridge-node/test/persistence.test.ts`,
 `tests/test_bridge_protocol_frames.py`, and the golden frames `attach_with_failed_endpoint` and
 `get_status_failed_endpoints`.
 
 ## More Information
 
-Issue #379. BRIDGE_PROTOCOL.md §3.1 and §4.3.
+Issue #379. BRIDGE_PROTOCOL.md §3.1 and §4.3. Builds on repo ADR-0011 (a driving-device
+change is a reconcile rekey) and ADR-0014 (advisory bounds failures are logged, not fatal, which is why a
+bounds failure is still not a `failedEndpoints` entry).
 
 ## For AI agents
 - DO: read `failedEndpoints` after any successful attach or status read, and treat an absent key as
   "unknown" (an older node), never as "none failed".
+- DO: read whether a DEVICE has an endpoint from `endpoints`; `live` is about the identity.
 - DON'T: bump `protocolVersion` for an additive field, or turn a per-device failure back into a
   whole-attach error.
