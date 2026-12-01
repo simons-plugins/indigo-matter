@@ -103,9 +103,10 @@ KEY_FABRIC_LABEL = "fabric_label"
 # ``available`` check gives, rather than the generic "a window may already be
 # open" guess every other refusal code gets.
 ERR_NODE_NOT_EXISTS = 5
-# InvalidCommand: what a server that does not know a command is expected to answer
-# (ServerErrorCode 9 above). Used only to tell "get_fabric_label unsupported" from every
-# other failure; the exact frame an old server sends was NOT observed live (#397).
+# InvalidCommand: what a server answers to a command it does not know. Measured on 1.6.1
+# (#397): {"error_code": 9, "details": "Unknown command: <name>"}. Used only to tell
+# "get_fabric_label unsupported" from every other failure; what a server OLDER than 1.6.1
+# answers was not observed.
 ERR_INVALID_COMMAND = 9
 ERR_NODE_NOT_READY = 3
 ERR_NODE_NOT_RESOLVING = 4
