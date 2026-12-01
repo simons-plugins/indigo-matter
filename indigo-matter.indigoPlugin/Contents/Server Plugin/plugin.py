@@ -413,6 +413,11 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         # (running, pinned) pairs the matter-server version check has already reported (#75),
         # so reconnect churn doesn't repeat a line; a different running version is heard again.
         self._drift_reported: set[tuple[str, str]] = set()
+        # Fabric label (#397): labels the server kept after a set it answered with success
+        # (warn once per distinct observed label, not per reconnect), and whether the one
+        # unverifiable set per run has been spent (label unreadable or malformed).
+        self._fabric_label_unapplied_reported: set[str] = set()
+        self._fabric_label_blind_set_done = False
         # Same, for the bridge agent (#187) — a SEPARATE pair of state variables
         # because the two agents start/stop on unrelated triggers (serverLocation
         # vs the export allow-list) and must not silence each other's verdicts.
@@ -955,30 +960,81 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             self.runtime.stop()
             self.runtime = None
 
+    async def _read_fabric_label(self) -> tuple[str, Optional[str]]:
+        """Read the server's fabric label. Returns ``(outcome, label)``; outcome is one of
+
+        * ``"ok"`` — ``label`` is the server's current label;
+        * ``"unsupported"`` — the server answered InvalidCommand: it has no ``get_fabric_label``;
+        * ``"malformed"`` — it answered, but not with ``{"fabric_label": <str>}``;
+        * ``"failed"`` — the read itself failed (connection, timeout, any other error code).
+
+        Kept apart because they mean different things: only "ok" tells us what the label is.
+        """
+        try:
+            result = await self.matter.get_fabric_label()
+        except Exception as exc:  # pylint: disable=broad-except
+            if protocol.is_unknown_command(exc):
+                self.logger.debug("get_fabric_label not supported (older matter-server?): %s", exc)
+                return "unsupported", None
+            self.logger.debug("could not read the fabric label: %s", exc)
+            return "failed", None
+        label = protocol.parse_fabric_label(result)
+        if label is None:
+            self.logger.debug("get_fabric_label answered with an unusable result: %r", result)
+            return "malformed", None
+        return "ok", label
+
     async def _assert_fabric_label(self) -> None:
         """Name the Indigo fabric on devices (matter-server's default label is
         'HomeAssistant' — vendor apps would list us as Home Assistant).
 
-        Sent only when the server's current label differs: set_default_fabric_label
-        pushes UpdateFabricLabel to every connected node, so re-asserting an
-        unchanged label on each reconnect would be pointless per-device writes.
-        Cosmetic — failure (e.g. an older matter-server without the command) must
-        never block reconcile.
+        The label is read with ``get_fabric_label`` (``server_info`` has no such key, #397).
+        Sent only when it differs: set_default_fabric_label pushes UpdateFabricLabel to every
+        connected node, so re-asserting an unchanged label on each reconnect would be
+        pointless per-device writes. After a set the label is read back, because the server
+        answers success without applying it when it is pinned by ``--default-fabric-label``
+        or owned by another connection; that is warned about once per distinct observed label.
+
+        Read outcomes (see :meth:`_read_fabric_label`): unsupported (older server) falls back
+        to the old behaviour, a set on every connect; an unreadable-shape answer sets ONCE per
+        run; a failed read sends nothing. In every case where the label could not be verified
+        nothing is logged at info, since nothing is known to have changed.
+
+        Cosmetic — nothing here may raise, so it can never block the reconcile that follows.
         """
         desired = str(self.pluginPrefs.get("fabricLabel", "Indigo")).strip()[:32] or "Indigo"
         try:
-            current = (self.matter.server_info or {}).get("fabric_label")
-            if current == desired:
+            outcome, current = await self._read_fabric_label()
+            if outcome == "ok" and current == desired:
+                self.logger.debug('fabric label already "%s"', desired)
                 return
+            if outcome == "failed":
+                return
+            if outcome == "malformed":
+                if self._fabric_label_blind_set_done:
+                    return
+                self._fabric_label_blind_set_done = True
             await self.matter.set_default_fabric_label(desired)
-            self.logger.info('fabric label set to "%s" (was %s)', desired, current or "server default")
+            if outcome != "ok":
+                self.logger.debug('fabric label "%s" sent but could not be verified (%s)', desired, outcome)
+                return
+            outcome, applied = await self._read_fabric_label()
+            if outcome != "ok":
+                self.logger.debug('fabric label "%s" sent but could not be read back', desired)
+            elif applied == desired:
+                self.logger.info('fabric label set to "%s" (was %s)', desired, current or "server default")
+            elif applied not in self._fabric_label_unapplied_reported:
+                self._fabric_label_unapplied_reported.add(applied)
+                self.logger.warning(
+                    'fabric label: matter-server accepted the request to set "%s" but the label is still "%s". '
+                    "It is probably pinned by matter-server's --default-fabric-label option, or owned by "
+                    "another connection.", desired, applied)
         except Exception as exc:  # pylint: disable=broad-except
-            # Absorbing: a matter-server too old to know set_default_fabric_label.
-            # Safe because the label is cosmetic and this runs BEFORE _resync's own
-            # try — raising here would mean no reconcile at all. Level chosen
-            # deliberately in d91573e ("Cosmetic: failure logs at debug, never blocks
-            # reconcile") and pinned by test_fabric_label_failure_does_not_block_reconcile.
-            self.logger.debug("could not set fabric label (older matter-server?): %s", exc)
+            # Absorbing: the label is cosmetic and this runs BEFORE _resync's own try —
+            # raising here would mean no reconcile at all. Level chosen deliberately in
+            # d91573e ("Cosmetic: failure logs at debug, never blocks reconcile") and
+            # pinned by test_fabric_label_set_failure_does_not_block_reconcile.
+            self.logger.debug("could not set fabric label: %s", exc)
 
     def _warn_if_server_outdated(self) -> None:
         """Say once if the running matter-server is behind (or ahead of) this release's pin (#75).

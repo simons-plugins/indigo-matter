@@ -58,6 +58,8 @@ def plug(plugin_mod):
     p._last_bridge_port_conflict = None
     # Mirrors Plugin.__init__: the (running, pinned) pairs the version-drift check has already reported (#75).
     p._drift_reported = set()
+    p._fabric_label_unapplied_reported = set()
+    p._fabric_label_blind_set_done = False
     return p
 
 
@@ -1726,17 +1728,42 @@ def test_menu_commission_manually_not_ready_surfaces_dialog_error(plug):
 # Fabric label (set_default_fabric_label on connect)
 # ---------------------------------------------------------------------------
 class LabelMatter:
-    """Async matter fake for the _resync/_assert_fabric_label path."""
+    """Async matter fake for the _resync/_assert_fabric_label path.
 
-    def __init__(self, server_label):
-        self.server_info = {"fabric_label": server_label}
+    Models the real server (1.2.2 / 1.6.1, measured for #397): ``server_info`` carries NO
+    fabric_label key; the label is read with the ``get_fabric_label`` command, which answers
+    ``{"fabric_label": <value>}``. ``applies=False`` models a server that answers the set
+    with success but keeps its label (pinned by ``--default-fabric-label`` or owned by
+    another connection).
+    """
+
+    def __init__(self, server_label, applies=True):
+        self.server_info = {"sdk_version": "matter-server/1.6.1 (matter.js/0.18.1)"}
+        self.label = server_label
+        self.applies = applies
         self.label_calls = []
+        self.get_calls = 0
+
+    async def get_fabric_label(self):
+        self.get_calls += 1
+        return {"fabric_label": self.label}
 
     async def set_default_fabric_label(self, label):
         self.label_calls.append(label)
+        if self.applies:
+            self.label = label
 
     async def get_nodes(self):
         return []
+
+
+def _info_texts(plug):
+    return [c.args[0] % c.args[1:] if len(c.args) > 1 else c.args[0] for c in plug.logger.info.call_args_list]
+
+
+def _label_warnings(plug):
+    return [c.args[0] % c.args[1:] if len(c.args) > 1 else c.args[0] for c in plug.logger.warning.call_args_list
+            if "fabric label" in c.args[0]]
 
 
 def test_fabric_label_set_when_server_differs(plug):
@@ -1748,12 +1775,33 @@ def test_fabric_label_set_when_server_differs(plug):
     plug.device_sync.reconcile_all.assert_called_once()  # and reconcile still ran
 
 
+def test_fabric_label_differing_logs_the_true_previous_value(plug):
+    plug.matter = LabelMatter("HomeAssistant")
+    asyncio.run(plug._resync())
+    assert ['fabric label set to "Indigo" (was HomeAssistant)'] == [
+        t for t in _info_texts(plug) if "fabric label" in t]
+    assert _label_warnings(plug) == []
+
+
 def test_fabric_label_not_resent_when_already_correct(plug):
     # set_default_fabric_label pushes UpdateFabricLabel to every node — don't
-    # spam per-device writes on every reconnect when nothing changed.
+    # spam per-device writes on every reconnect when nothing changed. Make the
+    # set FATAL so a regression raises instead of being absorbed by the broad except.
     plug.matter = LabelMatter("Indigo")
+    plug.matter.set_default_fabric_label = AsyncMock(side_effect=AssertionError("set must not be sent"))
     asyncio.run(plug._resync())
-    assert plug.matter.label_calls == []
+    plug.matter.set_default_fabric_label.assert_not_called()
+    assert [t for t in _info_texts(plug) if "fabric label" in t] == []
+    assert _label_warnings(plug) == []
+
+
+def test_fabric_label_not_read_from_server_info(plug):
+    # The real server_info has no fabric_label key; a stale/invented one must not
+    # be believed over get_fabric_label.
+    plug.matter = LabelMatter("HomeAssistant")
+    plug.matter.server_info["fabric_label"] = "Indigo"
+    asyncio.run(plug._resync())
+    assert plug.matter.label_calls == ["Indigo"]
 
 
 def test_fabric_label_pref_respected_truncated_and_blank_falls_back(plug):
@@ -1767,17 +1815,115 @@ def test_fabric_label_pref_respected_truncated_and_blank_falls_back(plug):
     assert plug.matter.label_calls == ["Indigo"]
 
 
-def test_fabric_label_failure_does_not_block_reconcile(plug):
-    # Cosmetic op on an older matter-server without the command: log at debug,
-    # never block the reconcile that makes devices work.
+def test_fabric_label_accepted_but_not_applied_warns_once_across_connects(plug):
+    plug.matter = LabelMatter("HomeAssistant", applies=False)
+    asyncio.run(plug._resync())
+    asyncio.run(plug._resync())
+    warnings = _label_warnings(plug)
+    assert len(warnings) == 1
+    assert '"HomeAssistant"' in warnings[0] and "--default-fabric-label" in warnings[0]
+    assert "another connection" in warnings[0]
+    assert [t for t in _info_texts(plug) if "fabric label set" in t] == []   # never claims success
+    plug.device_sync.reconcile_all.assert_called()
+
+
+def test_fabric_label_not_applied_warns_again_for_a_different_observed_label(plug):
+    plug.matter = LabelMatter("HomeAssistant", applies=False)
+    asyncio.run(plug._resync())
+    plug.matter.label = "Other"
+    asyncio.run(plug._resync())
+    assert len(_label_warnings(plug)) == 2
+
+
+def test_fabric_label_unknown_command_falls_back_to_old_behaviour(plug):
+    # InvalidCommand (9): a matter-server that does not know get_fabric_label.
+    from protocol import ProtocolError
+
     class OldMatter(LabelMatter):
-        async def set_default_fabric_label(self, label):
-            raise RuntimeError("unknown command")
+        async def get_fabric_label(self):
+            raise ProtocolError(9, "Unknown command: get_fabric_label")
 
     plug.matter = OldMatter("HomeAssistant")
     asyncio.run(plug._resync())
+    asyncio.run(plug._resync())
+    assert plug.matter.label_calls == ["Indigo", "Indigo"]        # old behaviour: set each connect
+    assert [t for t in _info_texts(plug) if "fabric label" in t] == []   # cannot claim success
+    assert _label_warnings(plug) == []
+    assert any("could not be verified" in str(c) for c in plug.logger.debug.call_args_list)
+    plug.device_sync.reconcile_all.assert_called()
+
+
+def test_fabric_label_unknown_command_code_as_string_still_matches(plug):
+    from protocol import ProtocolError
+
+    class OldMatter(LabelMatter):
+        async def get_fabric_label(self):
+            raise ProtocolError("9", "Unknown command")
+
+    plug.matter = OldMatter("HomeAssistant")
+    asyncio.run(plug._resync())
+    assert plug.matter.label_calls == ["Indigo"]
+
+
+@pytest.mark.parametrize("exc", [asyncio.TimeoutError(), ConnectionError("lost"), RuntimeError("boom"),
+                                 __import__("protocol").ProtocolError(0, "UnknownError")])
+def test_fabric_label_other_read_failure_sends_nothing_and_never_blocks_reconcile(plug, exc):
+    # A transient failure is NOT "unknown command": we cannot tell whether the label
+    # differs, so we send nothing (no per-node UpdateFabricLabel storm) and say so at debug.
+    class FlakyMatter(LabelMatter):
+        async def get_fabric_label(self):
+            raise exc
+
+    plug.matter = FlakyMatter("HomeAssistant")
+    asyncio.run(plug._resync())
+    assert plug.matter.label_calls == []
     plug.device_sync.reconcile_all.assert_called_once()
     plug.logger.debug.assert_called()
+    assert _label_warnings(plug) == []
+
+
+@pytest.mark.parametrize("result", [None, "Indigo", ["Indigo"], {}, {"fabric_label": None}, {"fabric_label": 7},
+                                    {"other": "Indigo"}])
+def test_fabric_label_malformed_read_sets_once_per_run_and_never_claims_success(plug, result):
+    class OddMatter(LabelMatter):
+        async def get_fabric_label(self):
+            return result
+
+    plug.matter = OddMatter("HomeAssistant")
+    asyncio.run(plug._resync())
+    asyncio.run(plug._resync())
+    assert plug.matter.label_calls == ["Indigo"]                  # once per run, not per connect
+    assert [t for t in _info_texts(plug) if "fabric label" in t] == []
+    assert _label_warnings(plug) == []
+    plug.device_sync.reconcile_all.assert_called()
+
+
+def test_fabric_label_set_failure_does_not_block_reconcile(plug):
+    # Cosmetic op: log at debug, never block the reconcile that makes devices work.
+    class BadSet(LabelMatter):
+        async def set_default_fabric_label(self, label):
+            raise RuntimeError("boom")
+
+    plug.matter = BadSet("HomeAssistant")
+    asyncio.run(plug._resync())
+    plug.device_sync.reconcile_all.assert_called_once()
+    plug.logger.debug.assert_called()
+    assert [t for t in _info_texts(plug) if "fabric label" in t] == []
+
+
+def test_fabric_label_readback_failure_after_set_does_not_claim_success(plug):
+    class NoReadBack(LabelMatter):
+        async def get_fabric_label(self):
+            self.get_calls += 1
+            if self.get_calls > 1:
+                raise ConnectionError("lost")
+            return {"fabric_label": self.label}
+
+    plug.matter = NoReadBack("HomeAssistant")
+    asyncio.run(plug._resync())
+    assert plug.matter.label_calls == ["Indigo"]
+    assert [t for t in _info_texts(plug) if "fabric label" in t] == []
+    plug.device_sync.reconcile_all.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -3325,7 +3471,7 @@ def _drift_plug(plug, sdk_version, managed=True):
     plug._pinned = PINNED_VERSION
     plug.matter = LabelMatter("Indigo")
     plug.matter.uri = "ws://nas.local:5580/ws"
-    plug.matter.server_info = {"fabric_label": "Indigo"}
+    plug.matter.server_info = {}
     if sdk_version is not None:
         plug.matter.server_info["sdk_version"] = sdk_version
     plug.server_process = Mock() if managed else None
@@ -3432,8 +3578,9 @@ def test_drift_warns_even_when_reconcile_cannot_list_nodes(plug):
 def test_drift_runs_after_fabric_label_and_before_reconcile(plug):
     order = []
     _drift_plug(plug, OLD)
-    plug.matter.set_default_fabric_label = AsyncMock(side_effect=lambda *_: order.append("label"))
-    plug.matter.server_info["fabric_label"] = "HomeAssistant"
+    plug.matter.label = "HomeAssistant"
+    plug.matter.set_default_fabric_label = AsyncMock(
+        side_effect=lambda label: (order.append("label"), setattr(plug.matter, "label", label)))
     plug.logger.warning.side_effect = lambda *_a, **_k: order.append("drift")
     plug.device_sync.reconcile_all.side_effect = lambda *_a, **_k: order.append("reconcile")
     asyncio.run(plug._resync())

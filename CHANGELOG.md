@@ -3,6 +3,22 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.9 — Fabric label and storage-lock messages tell the truth
+
+- The plugin used to log `fabric label set to "Indigo" (was server default)` on every
+  connection, whether or not anything changed, and it re-sent the label every time. It now reads
+  the label from matter-server first and sends nothing when it already matches. When it does
+  change the label it reads it back, and logs the real previous value. If matter-server accepts
+  the request but keeps its old label (for example because it was started with
+  `--default-fabric-label`, or another connection owns it), the plugin now warns once per label
+  instead of claiming success. An older matter-server that cannot report its label is still sent
+  the label, with nothing logged beyond the debug log. (issue #397)
+- When matter-server fails to start because its storage is locked, the Event Log message used to
+  say the pid file was missing even when it was not, because it looked in the wrong folder.
+  It now reads the lock files in the storage subfolders (`config/`, `server-1-fff1/` and so on),
+  names the folder when different folders disagree, and says "could not be read" instead of
+  "missing" when a pid file exists but cannot be opened. (issue #397)
+
 ## 2026.39.7 — Actions that do nothing now say so
 
 - An action the plugin has no command for (for example Toggle on a window covering) used to

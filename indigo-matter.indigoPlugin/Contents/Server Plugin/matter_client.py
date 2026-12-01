@@ -327,6 +327,13 @@ class MatterClient(WsJsonClient):
     async def interview_node(self, node_id: int) -> Any:
         return await self.request(protocol.CMD_INTERVIEW, {"node_id": node_id})
 
+    async def get_fabric_label(self) -> Any:
+        """The server's current default fabric label: ``{"fabric_label": <str>}``.
+
+        ``server_info`` does not carry the label (1.2.2 and 1.6.1), so this is how it is read.
+        """
+        return await self.request(protocol.CMD_GET_FABRIC_LABEL)
+
     async def set_default_fabric_label(self, label: str) -> Any:
         # Persists the label for future commissions AND pushes UpdateFabricLabel
         # to already-commissioned nodes (matter-server calls updateFabricLabel).

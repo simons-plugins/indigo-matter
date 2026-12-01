@@ -396,3 +396,25 @@ _OK = {"Path": {"EndpointId": 1}, "Status": 0}
 ])
 def test_classify_write_result_table(result, expected):
     assert protocol.classify_write_result(result) == expected
+
+
+# ---------------------------------------------------------------------------
+# is_unknown_command / parse_fabric_label (issue #397)
+# ---------------------------------------------------------------------------
+def test_is_unknown_command_only_for_invalid_command_code():
+    assert protocol.is_unknown_command(protocol.ProtocolError(9, "x"))
+    assert protocol.is_unknown_command(protocol.ProtocolError("9", "x"))
+    for code in (0, 5, 8, "boom", None):
+        assert not protocol.is_unknown_command(protocol.ProtocolError(code, "x"))
+    assert not protocol.is_unknown_command(ConnectionError("offline"))
+
+
+@pytest.mark.parametrize("result", [None, "Indigo", ["Indigo"], {}, {"fabric_label": None},
+                                    {"fabric_label": 7}, {"label": "Indigo"}])
+def test_parse_fabric_label_unusable_shapes_are_none(result):
+    assert protocol.parse_fabric_label(result) is None
+
+
+def test_parse_fabric_label_reads_a_string_including_empty():
+    assert protocol.parse_fabric_label({"fabric_label": "Indigo"}) == "Indigo"
+    assert protocol.parse_fabric_label({"fabric_label": ""}) == ""

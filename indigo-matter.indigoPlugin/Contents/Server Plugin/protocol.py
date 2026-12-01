@@ -78,6 +78,10 @@ CMD_WRITE_ATTR = "write_attribute"
 CMD_DEVICE = "device_command"            # invoke a cluster command
 CMD_START_LISTENING = "start_listening"
 CMD_SET_FABRIC_LABEL = "set_default_fabric_label"  # persists + pushes UpdateFabricLabel to nodes
+# No args; answers {"fabric_label": <str>}. Measured on 1.6.1 (#397): server_info carries NO
+# fabric_label key, so this command is the only way to read the label back.
+CMD_GET_FABRIC_LABEL = "get_fabric_label"
+KEY_FABRIC_LABEL = "fabric_label"
 
 # matter-server's ServerErrorCode. VERIFIED against ws-controller 1.2.2 and 1.6.1
 # (@matter-server/ws-controller/src/types/WebSocketMessageTypes.ts: UnknownError 0,
@@ -99,6 +103,10 @@ CMD_SET_FABRIC_LABEL = "set_default_fabric_label"  # persists + pushes UpdateFab
 # ``available`` check gives, rather than the generic "a window may already be
 # open" guess every other refusal code gets.
 ERR_NODE_NOT_EXISTS = 5
+# InvalidCommand: what a server that does not know a command is expected to answer
+# (ServerErrorCode 9 above). Used only to tell "get_fabric_label unsupported" from every
+# other failure; the exact frame an old server sends was NOT observed live (#397).
+ERR_INVALID_COMMAND = 9
 ERR_NODE_NOT_READY = 3
 ERR_NODE_NOT_RESOLVING = 4
 
@@ -385,6 +393,34 @@ def is_node_not_exists(exc: Exception) -> bool:
         return _to_int(code) == ERR_NODE_NOT_EXISTS
     except (TypeError, ValueError):
         return False
+
+
+def is_unknown_command(exc: Exception) -> bool:
+    """True when matter-server answered a request with InvalidCommand (code 9).
+
+    Same coercion discipline as :func:`is_node_not_exists`: a code we cannot read as
+    :data:`ERR_INVALID_COMMAND` is deliberately False, so a transient failure is never
+    mistaken for "this server does not have the command".
+    """
+    code = getattr(exc, "code", None)
+    if code is None:
+        return False
+    try:
+        return _to_int(code) == ERR_INVALID_COMMAND
+    except (TypeError, ValueError):
+        return False
+
+
+def parse_fabric_label(result: Any) -> Optional[str]:
+    """The label from a ``get_fabric_label`` answer, or None when the shape is unusable.
+
+    None means "could not read" — a non-dict, a missing key, a null or non-string label —
+    and must never be treated as "the label is empty/different".
+    """
+    if not isinstance(result, dict):
+        return None
+    label = result.get(KEY_FABRIC_LABEL)
+    return label if isinstance(label, str) else None
 
 
 def is_node_unreachable(exc: Exception) -> bool:
