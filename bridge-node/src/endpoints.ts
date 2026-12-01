@@ -716,14 +716,13 @@ function emitCommand(
  * **There is no context guard in `on()`/`off()`, and there must not be one.**
  * The obvious echo guard — `isEcosystemChange(this.context)`, mirroring the
  * attribute watcher — is broken by a *third* caller of `off()` that is also
- * offline: the countdown timer's own expiry. `OnOffServer.js:163` builds the
- * timer as `this.callback(this.#timedOnTick, { lock: true })`;
- * `Behavior.callback` hands back a bare emitter with no context argument, so
- * inside matter.js's `Reactors` the trailing-context lookup finds nothing and
- * the reaction falls through to `LocalActorContext.act(...)`, which freezes
- * `offline: true`. So `#timedOnTick`'s `await this.off()`
- * (`OnOffServer.js:178`) runs with `this.context.offline === true` —
- * indistinguishable from a plugin push under {@link isEcosystemChange}.
+ * offline: the countdown timer's own expiry. Stock built the timer with
+ * `this.callback(this.#timedOnTick, { lock: true })` (`OnOffServer.js:163`); ours is
+ * `periodicReactorTimer` (`timedOnTimer` below, #404), whose `BehaviorTimer` emits its run observable with
+ * no arguments, exactly as stock's callback did. So inside matter.js's `Reactors` the trailing-context
+ * lookup finds nothing and the reaction falls through to `LocalActorContext.act(...)`, which freezes
+ * `offline: true`. So the tick's `await this.off()` (`#timedOnTick`, stock `OnOffServer.js:178`) runs with
+ * `this.context.offline === true` — indistinguishable from a plugin push under {@link isEcosystemChange}.
  * Guarding `off()` on the context would silently swallow the
  * countdown-expiry emission. (`hasRemoteActor`, the guard stock
  * `offWithEffect` uses at `OnOffServer.js:112`, fails the same way on the
@@ -830,8 +829,8 @@ export class IndigoOnOffServer extends OnOffServer.with("Lighting") {
      */
     async applyIndigoOnOff(value: boolean): Promise<void> {
         // #338: take the `onOff.state` lock ASYNCHRONOUSLY before anything
-        // below reads or writes. `timedOnTimer` and `delayedOffTimer` are
-        // `{lock: true}` callbacks that hold this lock across an async commit
+        // below reads or writes. `timedOnTimer` (a `periodicReactorTimer`) and
+        // `delayedOffTimer` (a `callback`) are both `{lock: true}` and hold this lock across an async commit
         // every 100 ms, and the `super.on()`/`super.off()` writes below are
         // synchronous ones, which throw `SynchronousTransactionConflictError`
         // instead of waiting — leaving Indigo off and the ecosystem on. Both
@@ -894,31 +893,39 @@ export class IndigoOnOffServer extends OnOffServer.with("Lighting") {
      * waiting for the `onOff` lock) and drains that queue afterwards, without asking whether the timer has
      * been stopped in between.
      *
-     * **Why a tick outlives `stop()`.** If the tick before the last one is held up for more than one 100 ms
-     * interval (a slow fsync of the per-tick `onTime` write, or another transaction holding the lock), the
-     * interval fires again and queues a tick. The expiring tick then runs, stops the timer and calls `off()`;
-     * the queued tick runs after it anyway, reads `onTime` 0, computes -1 and calls `off()` a second time.
+     * **Why a tick outlives `stop()`.** A fire that arrives while an earlier tick is still running, or still
+     * waiting for the `onOff` lock, is queued. A late tick therefore needs a fire queued behind the EXPIRING
+     * tick: either the expiring tick is itself stuck (a lock held, or the slow write of its own `onTime`
+     * commit, with `onTime` 1: the case the #404 test pins) or the tick before it was held up for more than
+     * one 100 ms interval, so two fires queued. Causes are a slow fsync of the per-tick `onTime` write or
+     * another transaction holding the lock. The expiring tick runs, stops the timer and calls `off()`; the
+     * queued tick runs after it anyway, reads `onTime` 0, computes -1 and calls `off()` a second time.
      *
-     * **Why it matters here.** Stock `off()` is idempotent, so stock matter.js never shows this. Our
-     * {@link off} override emits an `onOff {value:false}` command to Indigo on every call, so Indigo was sent
-     * the turn-off twice or more (the CI failure in #404 was exactly two identical offs). A guard inside
-     * `off()` cannot tell a late tick from a real off, so the fix is to stop the late tick from running.
+     * **Why it matters here.** Stock `off()` is idempotent, so stock matter.js never shows a duplicate
+     * effect (the late tick still runs there). Our {@link off} override emits an `onOff {value:false}`
+     * command to Indigo on every call, so Indigo was sent the turn-off twice or more (the CI failure in #404
+     * was exactly two identical offs). A guard inside `off()` cannot tell a late tick from a real off, so the
+     * fix is to stop the late tick from running.
      *
-     * **The fix.** `periodicReactorTimer` (matter.js 0.18 `BehaviorTimer`, `Behavior.js` `reactorTimer` doc)
-     * guarantees that once `stop()` has returned the reactor does not start, even if the timer expired and
-     * the reaction is waiting for a lock or an earlier reaction. It exposes the same `isRunning`/`start()`/
-     * `stop()` surface as the stock timer, which is all {@link timerRunning}, {@link applyIndigoOnOff},
-     * stock `#stopHeldTimer`, `off()` and `[Symbol.asyncDispose]` use.
+     * **The fix.** `periodicReactorTimer` (`Behavior.js`, implemented by `BehaviorTimer.js`) guarantees that
+     * once `stop()` has returned the reactor does not start, even if the timer expired and the reaction is
+     * waiting for a lock or an earlier reaction. It exposes the same `isRunning`/`start()`/`stop()` surface
+     * as the stock timer. Users of that surface: stock `onWithTimedOff()` (starts the timer) and `off()`,
+     * both reaching it through this overridable getter; stock `#stopHeldTimer` and
+     * `[Symbol.asyncDispose]`, which read the `internal.timedOnTimer` slot directly; and our
+     * {@link timerRunning} / {@link applyIndigoOnOff}.
      *
-     * **Upgrade hazard — re-check on EVERY matter.js upgrade.** `#timedOnTick` below is a COPY of stock
-     * 0.18.0 `OnOffServer.#timedOnTick` (private, so it cannot be called), and this getter relies on the
-     * `internal.timedOnTimer` slot (shared with stock `#stopHeldTimer`, `off()` and dispose) and on
-     * `periodicReactorTimer` existing with that guarantee. If stock's tick body changes, this copy silently
-     * keeps the old one. `test/matter-version.test.ts` pins the audited version.
+     * **Upgrade hazard: re-check on EVERY matter.js upgrade.** `#timedOnTick` below is a COPY of stock
+     * 0.18.0 `OnOffServer.#timedOnTick` (private, so it cannot be called). This depends on three things:
+     * (1) stock `off()`/`onWithTimedOff()` still reaching the timer through this overridable getter;
+     * (2) stock `#stopHeldTimer`/dispose still reading the same `internal.timedOnTimer` slot; (3)
+     * `periodicReactorTimer` existing with the stop guarantee. If stock's tick body changes, this copy
+     * silently keeps the old one. `test/matter-version.test.ts` pins the audited version. A queued tick from
+     * an earlier run is also dropped across a restart, because `BehaviorTimer.start()` stops first.
      *
      * `delayedOffTimer` has the same queued-tick pattern but is left stock: its tick only decrements
-     * `offWaitTime` (clamped at 0) and stops itself, and calls nothing we override, so a late fire is not
-     * observable (no command is emitted).
+     * `offWaitTime` (clamped at 0) and stops itself, and calls nothing we override, so a late fire emits
+     * nothing to Indigo (at worst it shortens a restarted hold by one 100 ms step).
      */
     protected get timedOnTimer(): Timer {
         const internal = (this as unknown as { internal: { timedOnTimer?: Timer } }).internal;
