@@ -280,6 +280,16 @@ def _salvage_node_id(raw: Any) -> Optional[int]:
     return None
 
 
+class NoHandlerForDevice(Exception):
+    """``DeviceSync.build_command`` was asked about a device type no handler serves (issue #401).
+
+    A plugin fault that would repeat for every action, so it is not an "unsupported action"."""
+
+    def __init__(self, type_id: Any) -> None:
+        super().__init__(f"no handler for device type {type_id}")
+        self.type_id = type_id
+
+
 class NodeDeviceTombstones:
     """Which nodes' synthetic ``matterNode`` device the user has deliberately
     deleted (issue #204, ADR-0008), so a later reconcile does not silently
@@ -4785,7 +4795,9 @@ class DeviceSync:
     # Indigo action → Matter command (B1 path)
     # ------------------------------------------------------------------
     def build_command(self, dev: Any, action: Any) -> Optional[MatterCommand]:
+        """The handler's command(s) for an Indigo action; ``None``/``[]`` mean the handler has
+        none for it. Raises :class:`NoHandlerForDevice` when the device type has no handler."""
         handler = self.registry.handler_for_device(dev)
         if handler is None:
-            return None
+            raise NoHandlerForDevice(getattr(dev, "deviceTypeId", None))
         return handler.handle_indigo_action(dev, action)

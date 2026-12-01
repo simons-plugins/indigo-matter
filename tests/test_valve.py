@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 
 from matter_model import parse_node
+from matter_handlers.base import NothingSentLogged
 from matter_handlers.registry import HandlerRegistry
 from matter_handlers.valve import (
     ATTR_CURRENT_STATE,
@@ -198,8 +199,8 @@ def test_toggle_from_closed_sends_open(mock_indigo_base):
     assert cmd.command == CMD_OPEN
 
 
-def test_toggle_with_unknown_state_returns_none(mock_indigo_base):
-    """Toggle must return None when onState is absent — never guess a valve's direction."""
+def test_toggle_with_unknown_state_sends_nothing(mock_indigo_base):
+    """Toggle sends nothing when onState is absent — never guess a valve's direction."""
     import indigo
     handler = ValveHandler()
 
@@ -209,11 +210,11 @@ def test_toggle_with_unknown_state_returns_none(mock_indigo_base):
 
     dev = _DevNoState()
     action = _Action(indigo.kDeviceAction.Toggle)
-    assert handler.handle_indigo_action(dev, action) is None
+    assert isinstance(handler.handle_indigo_action(dev, action), NothingSentLogged)  # sent nothing, already logged (#401)
 
 
-def test_toggle_with_none_state_returns_none(mock_indigo_base):
-    """Toggle must return None when onState is explicitly None."""
+def test_toggle_with_none_state_sends_nothing(mock_indigo_base):
+    """Toggle sends nothing when onState is explicitly None."""
     import indigo
     handler = ValveHandler()
 
@@ -223,7 +224,7 @@ def test_toggle_with_none_state_returns_none(mock_indigo_base):
 
     dev = _DevNoneState()
     action = _Action(indigo.kDeviceAction.Toggle)
-    assert handler.handle_indigo_action(dev, action) is None
+    assert isinstance(handler.handle_indigo_action(dev, action), NothingSentLogged)  # sent nothing, already logged (#401)
 
 
 def test_unmapped_action_returns_none(mock_indigo_base):

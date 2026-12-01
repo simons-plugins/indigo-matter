@@ -3,6 +3,42 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.7 — Actions that do nothing now say so
+
+- An action the plugin has no command for (for example Toggle on a window covering) used to
+  vanish without a log line. It now logs a warning:
+  `"<device>": the Matter plugin has no command for <action> on this device; nothing was sent`.
+  A water valve's Toggle with an unknown on/off state keeps its own, more specific line; there
+  is still one line per press. (issue #401)
+- A device type the plugin has no handler for now logs an error
+  (`... has no handler for device type <type>; nothing was sent`) instead of the warning above,
+  because that is a plugin fault that would repeat for every action. (issue #401)
+- A device that has not been set up against a Matter node yet (no node or endpoint saved) used
+  to reach Indigo as a bare traceback. It now logs
+  `"<device>": <action> was not sent: the device has not been set up against a Matter node yet`
+  and sends nothing. This covers the device and thermostat action callbacks. (issue #401)
+- A command that could not be built for any other reason (for example a value that is not a
+  number) now logs an error with the traceback and marks the device "cmd failed", like any
+  other failed command. (issue #401)
+- A thermostat's own status requests (Request Status All, Mode, Setpoints and the rest) now
+  refresh the device instead of doing nothing. (issue #401)
+- When matter-server reports the device's own Matter status for a failed request, that status
+  number (and cluster status) is now part of the error text. (issue #401)
+- When a setting write is refused by the device, both the Edit Device dialog and the Set
+  Sensitivity Level action now say what the device answered (for example `Status 136`). The
+  read-back still decides whether a setting was applied; if the device already held the value,
+  the message says it refused the write but already held that value. (issue #401)
+- Request Status / Energy Update skipped because the plugin is still starting, or the device
+  has no node yet, is now a warning rather than a debug line. Beep, and any other universal
+  action the plugin does not handle, logs `"<device>": <action> is not supported by the Matter
+  plugin; nothing was sent` at info, naming the device; the plugin sends nothing for it. (issue #401)
+
+What was checked: the test suite, plus two measurements on Indigo 2026.1: action names print as
+`TurnOn` and so on, and a missing key in a device's props raises `KeyError` with the text
+`key nodeId not found in dict`. Nothing else was tried on a device. Whether matter-server can
+return a refused cluster command (not an attribute write) as a normal result with a status is
+still unobserved, so nothing handles that shape.
+
 ## 2026.39.6 — A flapping server is reported, and a halted connection can recover
 
 - A matter-server (or bridge) that sent one message and then dropped, over and over, used

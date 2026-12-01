@@ -126,6 +126,7 @@ def test_error_frame_with_1_6_1_extra_keys_still_raises_with_code_and_details(pr
     assert exc.value.code == 1 and exc.value.details == "Commission failed: x"
     assert exc.value.reason == "not-discovered"
     assert (exc.value.status, exc.value.cluster_status) == (135, 2)
+    assert str(exc.value).endswith("(Matter status 135, cluster status 2)")   # issue #401
 
 
 def test_an_error_frame_without_the_new_keys_leaves_them_none(proto):
@@ -368,3 +369,30 @@ def test_parse_commissioning_window_ignores_unknown_extra_keys():
         "some_future_field": "whatever",
     })
     assert window.manual_code == "34970112332"
+
+
+# ----------------------------------------------------------------------
+# classify_write_result: what matter-server's answer to a write means (issues #395, #401)
+# ----------------------------------------------------------------------
+_OK = {"Path": {"EndpointId": 1}, "Status": 0}
+
+
+@pytest.mark.parametrize("result, expected", [
+    pytest.param(None, ("unrecognised", None), id="none"),
+    pytest.param([], ("unrecognised", None), id="empty-list"),
+    pytest.param([_OK], ("accepted", None), id="ok"),
+    pytest.param([{"Status": 0, "ClusterStatus": None}], ("accepted", None), id="null-cluster-status"),
+    pytest.param([{"Status": 0, "ClusterStatus": 0}], ("accepted", None), id="zero-cluster-status"),
+    pytest.param([{"Status": True}], ("unrecognised", None), id="bool-status"),
+    pytest.param(["junk"], ("unrecognised", None), id="junk-entry"),
+    pytest.param([{"Path": {}}], ("unrecognised", None), id="no-status"),
+    pytest.param([{"Status": 136}], ("refused", "Status 136"), id="refused"),
+    pytest.param([{"Status": 0, "ClusterStatus": 2}], ("refused", "ClusterStatus 2"), id="cluster-refused"),
+    pytest.param([_OK, {"Status": 136}], ("refused", "Status 136"), id="refused-after-ok"),
+    pytest.param([{"Status": 136}, _OK], ("refused", "Status 136"), id="ok-after-refused"),
+    pytest.param({"Status": 136}, ("refused", "Status 136"), id="bare-dict-refused"),
+    pytest.param({"Status": 0}, ("unrecognised", None), id="bare-dict-ok-is-not-a-list"),
+    pytest.param([{"Status": "136"}], ("refused", "Status '136'"), id="string-status"),
+])
+def test_classify_write_result_table(result, expected):
+    assert protocol.classify_write_result(result) == expected

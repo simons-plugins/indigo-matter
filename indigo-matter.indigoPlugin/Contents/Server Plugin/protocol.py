@@ -295,12 +295,57 @@ class ProtocolError(Exception):
 
     def __init__(self, code: Any, details: str = "", *, reason: Optional[str] = None,
                  status: Any = None, cluster_status: Any = None) -> None:
-        super().__init__(f"matter-server error {code}: {details or reason or ''}")
+        # matter-server may attach the device's Matter status/cluster status to an error frame
+        # (any request, not only commands); it is the most direct clue to why a request failed,
+        # so print it when present (issue #401). Numbers only: there is no name table.
+        shown = [f"{label} {value}" for label, value in
+                 (("status", status), ("cluster status", cluster_status)) if value is not None]
+        suffix = f" (Matter {', '.join(shown)})" if shown else ""
+        super().__init__(f"matter-server error {code}: {details or reason or ''}{suffix}")
         self.code = code
         self.details = details
         self.reason = reason
         self.status = status
         self.cluster_status = cluster_status
+
+
+WRITE_ACCEPTED, WRITE_REFUSED, WRITE_UNRECOGNISED = "accepted", "refused", "unrecognised"
+
+
+def classify_write_result(result: Any) -> tuple[str, Optional[str]]:
+    """Say what matter-server's answer to a write_attribute means (issues #395, #401).
+
+    Returns ``(outcome, detail)``. matter-server answers a unicast write as a NORMAL
+    result, a list with one ``{"Path": {...}, "Status": <int>, "ClusterStatus": <int,
+    optional>}`` per path (ws-controller ``#handleWriteAttribute``; ``Status: status ?? 0``),
+    and a device refusal arrives the same way, e.g. ``Status: 136`` for a read-only
+    attribute (captured live from 1.6.1). Three outcomes:
+
+    * accepted: a non-empty list whose every entry is a dict with ``Status`` int 0 and
+      ``ClusterStatus`` absent, null or int 0 (a bool is not an int here);
+    * refused: ANY entry (or a bare dict) with a non-zero int status, or a status that is
+      present but not an int or bool (a string, a dict: safer called refused than accepted);
+      every entry is scanned, so a refusal after an OK entry is caught;
+    * unrecognised: anything else (None, [], entries with no Status, a bool status). We
+      cannot tell whether the write worked, so the caller warns and leaves the flag alone.
+    """
+    entries = result if isinstance(result, list) else [result] if isinstance(result, dict) else []
+    accepted = isinstance(result, list) and bool(result)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            accepted = False
+            continue
+        if "Status" not in entry:
+            accepted = False
+        for key in ("Status", "ClusterStatus"):
+            if key not in entry or (key == "ClusterStatus" and entry[key] is None):
+                continue
+            status = entry[key]
+            if isinstance(status, bool):
+                accepted = False
+            elif not isinstance(status, int) or status != 0:
+                return WRITE_REFUSED, f"{key} {status!r}"
+    return (WRITE_ACCEPTED if accepted else WRITE_UNRECOGNISED), None
 
 
 def _to_int(value: Any) -> int:

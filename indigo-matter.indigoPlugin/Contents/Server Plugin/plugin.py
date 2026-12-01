@@ -42,7 +42,7 @@ import ct_bounds
 from ct_calibration import CTCalibrationEngine
 import device_settings
 from device_names import device_log_name as _device_log_name
-from device_sync import DeviceSync, NodeDeviceTombstones
+from device_sync import DeviceSync, NoHandlerForDevice, NodeDeviceTombstones
 from diagnostics_menu_mixin import DiagnosticsMenuMixin, MatterUnavailable
 import bridge_health
 import export_bridge
@@ -56,6 +56,7 @@ from http_handlers import HttpApi
 from launch_agent import (RESPAWN_LOOP_PHRASE, RESPAWN_UNDECIDED, STARTUP_GRACE_SECONDS, VERDICT_CONFLICT_FREE,
                           VERDICT_DEAD, VERDICT_RESPAWNING)
 from matter_client import MatterClient
+from matter_handlers.base import NothingSentLogged
 from matter_handlers.door_lock import PIN_FAILURE_NOTE
 from matter_handlers.registry import HandlerRegistry
 from node_replace_menu_mixin import NodeReplaceMenuMixin
@@ -212,6 +213,78 @@ def _record_setting_outcome(plugin, dev_id, plan, cause) -> None:
         # the ERROR line already said what failed; this says the state did not follow
         plugin.logger.warning("%s: could not update the settings error (%s)",
                               _device_log_name(dev_id), exc)
+
+
+#: kThermostatAction members that ask the thermostat for values rather than change it.
+_THERMOSTAT_REQUEST_ACTIONS = ("RequestStatusAll", "RequestMode", "RequestEquipmentState",
+                               "RequestTemperatures", "RequestHumidities", "RequestDeadbands",
+                               "RequestSetpoints")
+
+
+def _indigo_action_name(action, *attrs: str) -> str:
+    """The action in the words Indigo uses (``TurnOn``, ``SetFanMode``), for a log line. Never raises.
+
+    Reads the first of ``action.<attrs>`` that is set and takes the enum's ``name``, falling
+    back to its ``str``; ``"that action"`` when none is set. Measured on Indigo 2026.1: an
+    action enum's ``.name`` and ``str()`` both give the bare name (``TurnOn``)."""
+    try:
+        value = next((v for v in (getattr(action, a, None) for a in attrs) if v is not None), None)
+        if value is None:
+            return "that action"
+        name = getattr(value, "name", None)
+        return name if isinstance(name, str) and name else str(value)
+    except Exception:  # pylint: disable=broad-except
+        # Absorbing: this only decorates a log line that must still be written.
+        return "that action"
+
+
+def _build_and_send(plugin, dev, action, *attrs: str) -> None:
+    """Build an Indigo device action's Matter command(s) and send them (issue #401).
+
+    Every way this can end without a command is said out loud, naming the device and the action:
+
+    * the device has no node/endpoint props yet (not set up against a Matter node): an ERROR
+      line, checked BEFORE building so no handler is asked to read props that are not there;
+    * no handler exists for the device type: an ERROR (a plugin fault, true of every action);
+    * the handler has no command for this action (``None``/``[]``): a WARNING;
+    * the handler already logged why it sent nothing (``NothingSentLogged``): no second line;
+    * building raised: an ERROR with the traceback, and the device is marked "cmd failed" like
+      any other failed command.
+
+    The first, third and fourth are skips and leave the device's error state alone. Only
+    BUILDING is guarded; sending keeps its own handling.
+    """
+    name = _indigo_action_name(action, *attrs)
+    props = dev.pluginProps
+    if props.get("nodeId") in (None, "") or props.get("endpointId") in (None, ""):
+        plugin.logger.error('"%s": %s was not sent: the device has not been set up against a Matter '
+                            "node yet", dev.name, name)
+        return
+    try:
+        commands = plugin.device_sync.build_command(dev, action)
+    except NoHandlerForDevice as exc:
+        plugin.logger.error('"%s": the Matter plugin has no handler for device type %s; nothing was sent',
+                            dev.name, exc.type_id)
+        return
+    except Exception as exc:  # pylint: disable=broad-except
+        # Absorbing: anything a handler raises while building (a value that is not a number).
+        # Safe because it is reported at ERROR naming the device and the action, with the
+        # traceback, and the device is marked; it only keeps Indigo from printing a bare traceback.
+        plugin.logger.error('"%s": could not build the Matter command for %s: %s',
+                            dev.name, name, exc, exc_info=True)
+        try:
+            dev.setErrorStateOnServer("cmd failed")
+        except Exception as flag_exc:  # pylint: disable=broad-except
+            # Absorbing: the error line above already told the user; flagging is a bonus.
+            plugin.logger.warning('"%s": could not mark the device after that failure: %s', dev.name, flag_exc)
+        return
+    if isinstance(commands, NothingSentLogged):
+        return  # the handler already said why; one line per press
+    if commands is None or (isinstance(commands, list) and not commands):
+        plugin.logger.warning('"%s": the Matter plugin has no command for %s on this device; nothing was sent',
+                              dev.name, name)
+        return
+    plugin._send_built_commands(commands, dev)  # pylint: disable=protected-access
 
 
 def _prune_unoffered_failures(plugin, dev_id, typeId, props) -> None:
@@ -2464,10 +2537,16 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
     # Device actions → Matter commands (bridged onto the loop, 5s ack)
     # ------------------------------------------------------------------
     def actionControlDevice(self, action, dev):  # noqa: N802
-        self._send_built_commands(self.device_sync.build_command(dev, action), dev)
+        _build_and_send(self, dev, action, "deviceAction")
 
     def actionControlThermostat(self, action, dev):  # noqa: N802
-        self._send_built_commands(self.device_sync.build_command(dev, action), dev)
+        # A thermostat's own status requests (the SDK thermostat example's list) are a node
+        # refresh here, like the universal Request Status (issue #401).
+        thermostat = indigo.kThermostatAction
+        if action.thermostatAction in tuple(getattr(thermostat, n) for n in _THERMOSTAT_REQUEST_ACTIONS):
+            self._refresh_node(dev)
+            return
+        _build_and_send(self, dev, action, "thermostatAction", "deviceAction")
 
     def _send_built_commands(self, commands, dev) -> None:
         """Send a handler's command(s). Handlers may return one MatterAction or
@@ -2476,9 +2555,10 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         failure surfaces on the device exactly as a single command's would. Every
         command is sent; but a later success may clear the flag an earlier failure set, so
         if any command failed and the last one succeeded the device is flagged again
-        ("cmd failed" - the failure's own "timeout" is not kept) (issue #390)."""
-        if commands is None:
-            return
+        ("cmd failed" - the failure's own "timeout" is not kept) (issue #390).
+
+        Callers handle "nothing to send" first (``_build_and_send`` logs it); ``commands`` is
+        one command or a non-empty list."""
         if not isinstance(commands, list):
             commands = [commands]
         failed = False
@@ -2502,7 +2582,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         Energy Reset is surfaced as unsupported: Matter's accumulated energy is
         cumulative on the device and there is no Matter command to zero it (and
         silently bouncing the Indigo state to 0 would be undone by the device's
-        next report). Beep / any other action are ignored."""
+        next report). Beep, and any other universal action not handled above, sends nothing and
+        says so at info (Matter has Identify, but this plugin does not send it)."""
         universal = indigo.kUniversalAction
         cmd = action.deviceAction
         if cmd in (universal.RequestStatus, universal.EnergyUpdate):
@@ -2512,7 +2593,10 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 '"%s": Matter accumulated energy is cumulative on the device and '
                 "cannot be reset from Indigo (no Matter command exists for it).", dev.name)
         else:
-            self.logger.debug('ignored universal action %r for "%s"', cmd, dev.name)
+            # This plugin sends nothing for Beep (Beep is the one universal action Indigo offers
+            # every device) or any universal action not handled above (issue #401)
+            self.logger.info('"%s": %s is not supported by the Matter plugin; nothing was sent',
+                             dev.name, _indigo_action_name(action, "deviceAction"))
 
     def getSensitivityLevels(self, filter="", valuesDict=None, typeId="", targetId=0):  # noqa: N802, A002, ARG002
         """List-callback populating the Set Sensitivity Level action's picker.
@@ -2757,14 +2841,14 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         NOTE: the interview ⇒ node_updated emission is matter-server behaviour,
         not guaranteed here — if it stops firing, a refresh becomes a no-op.
         Like _send_matter_command: visible error state on timeout/failure, cleared
-        on success. Unlike it, a skip because the plugin is not fully started is only
-        a debug line here, where a dropped command logs a warning."""
+        on success. A skip is a warning, as for a dropped command (issues #383, #401)."""
         if self.runtime is None or self.matter is None:
-            self.logger.debug('refresh skipped for "%s" — plugin not fully started', dev.name)
+            self.logger.warning('Refresh of "%s" was not sent: the Matter connection is not started', dev.name)
             return
         node_id = dev.pluginProps.get("nodeId")
         if not node_id:
-            self.logger.debug('refresh skipped for "%s" — no nodeId (device not yet reconciled)', dev.name)
+            self.logger.warning('Refresh of "%s" was not sent: the device has not been set up '
+                                "against a Matter node yet", dev.name)
             return
         try:
             self.runtime.submit(self.matter.interview_node(int(node_id))).result(timeout=COMMAND_TIMEOUT)
@@ -2784,7 +2868,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             self.logger.error('refresh of "%s" failed: %s', dev.name, exc)
             dev.setErrorStateOnServer("cmd failed")
 
-    _WRITE_ACCEPTED, _WRITE_REFUSED, _WRITE_UNRECOGNISED = "accepted", "refused", "unrecognised"
+    _WRITE_ACCEPTED, _WRITE_REFUSED, _WRITE_UNRECOGNISED = (
+        protocol.WRITE_ACCEPTED, protocol.WRITE_REFUSED, protocol.WRITE_UNRECOGNISED)
 
     @staticmethod
     def _action_label(action) -> str:
@@ -2797,37 +2882,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
     def _classify_write_result(cls, result):
         """Say what matter-server's answer to a write_attribute means (issue #395).
 
-        Returns ``(outcome, detail)``. matter-server answers a unicast write as a NORMAL
-        result, a list with one ``{"Path": {...}, "Status": <int>, "ClusterStatus": <int,
-        optional>}`` per path (ws-controller ``#handleWriteAttribute``; ``Status: status ?? 0``),
-        and a device refusal arrives the same way, e.g. ``Status: 136`` for a read-only
-        attribute (captured live from 1.6.1). Three outcomes:
-
-        * accepted: a non-empty list whose every entry is a dict with ``Status`` int 0 and
-          ``ClusterStatus`` absent, null or int 0 (a bool is not an int here);
-        * refused: ANY entry (or a bare dict) with a non-zero int status, or a status that is
-          present but not an int or bool (a string, a dict: safer called refused than accepted);
-          every entry is scanned, so a refusal after an OK entry is caught;
-        * unrecognised: anything else (None, [], entries with no Status, a bool status). We
-          cannot tell whether the write worked, so the caller warns and leaves the flag alone.
-        """
-        entries = result if isinstance(result, list) else [result] if isinstance(result, dict) else []
-        accepted = isinstance(result, list) and bool(result)
-        for entry in entries:
-            if not isinstance(entry, dict):
-                accepted = False
-                continue
-            if "Status" not in entry:
-                accepted = False
-            for key in ("Status", "ClusterStatus"):
-                if key not in entry or (key == "ClusterStatus" and entry[key] is None):
-                    continue
-                status = entry[key]
-                if isinstance(status, bool):
-                    accepted = False
-                elif not isinstance(status, int) or status != 0:
-                    return cls._WRITE_REFUSED, f"{key} {status!r}"
-        return (cls._WRITE_ACCEPTED if accepted else cls._WRITE_UNRECOGNISED), None
+        The rules live in :func:`protocol.classify_write_result`, shared with the settings
+        write path (issue #401); this is the plugin's seam for it."""
+        return protocol.classify_write_result(result)
 
     def _write_outcome(self, action, dev, result) -> str:
         """Classify a write's answer and log it. A classifier bug is UNRECOGNISED, never a device failure."""
