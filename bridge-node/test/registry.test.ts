@@ -526,10 +526,7 @@ describe("reconcile (§3.1)", () => {
             assert.equal(version(), start + 1, "a part-applied reconcile still changed the bridged-node set");
             const aborted = h.logs.filter(line => line.startsWith("reconcile aborted after"));
             assert.equal(aborted.length, 1, h.logs.join("\n"));
-            // 2/3: the removal of 2 and the update of 1 landed; only the create of 3
-            // failed. Before #379 the failed create stopped the batch, so 1's update
-            // was never attempted and this read 1/3.
-            assert.equal(aborted[0], "reconcile aborted after 2/3 operations; live set now [1] (requested [1, 3])");
+            assert.equal(aborted[0], "reconcile aborted after 1/3 operations; live set now [1] (requested [1, 3])");
         } finally {
             await h.close();
         }
@@ -5903,120 +5900,6 @@ describe("PowerSource / battery (issue #220)", () => {
             // evidence right now", never a removal.
             assert.ok(descriptorOf(endpoint).serverList.map(Number).includes(47));
         } finally {
-            await h.close();
-        }
-    });
-});
-
-describe("one device failing in the attach reconcile does not affect the others (issue #379)", () => {
-    const labelOf = (h: Harness, id: number): string | undefined =>
-        (
-            [...h.aggregator.parts]
-                .find(part => part.id === endpointIdFor(id))
-                ?.stateOf("bridgedDeviceBasicInformation") as { nodeLabel?: string } | undefined
-        )?.nodeLabel;
-
-    it("a create that throws is named in the response, and the devices either side of it are still live", async () => {
-        const h = await harness();
-        const aggregator = h.aggregator as unknown as { add: (...args: unknown[]) => Promise<unknown> };
-        const realAdd = aggregator.add.bind(h.aggregator);
-        try {
-            aggregator.add = (...args: unknown[]): Promise<unknown> => {
-                if ((args[0] as Endpoint).id === endpointIdFor(2)) {
-                    return Promise.reject(new Error("matter.js refused to add the endpoint"));
-                }
-                return realAdd(...args);
-            };
-            const error = await rejects(
-                () => h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false),
-                ErrorCode.internal,
-            );
-            aggregator.add = realAdd;
-            assert.match(error.message, /device 2/, "the failure must name the device that failed");
-            assert.doesNotMatch(error.message, /device [13]\b/, "and only that device");
-            assert.deepEqual(
-                h.registry.summaries().map(s => s.indigoDeviceId).sort(),
-                [1, 3],
-                "the devices before and after the failing one are live",
-            );
-            assert.deepEqual(
-                [...h.aggregator.parts].map(part => part.id).sort(),
-                [endpointIdFor(1), endpointIdFor(3)].sort(),
-                "and are in the Matter tree",
-            );
-        } finally {
-            aggregator.add = realAdd;
-            await h.close();
-        }
-    });
-
-    it("a create-time state-apply failure is named in the response, and every other device is created with its state applied", async () => {
-        const h = await harness();
-        const proto = Endpoint.prototype as unknown as { set: (...args: unknown[]) => Promise<void> };
-        const originalSet = proto.set;
-        try {
-            proto.set = function (this: Endpoint, ...args: unknown[]): Promise<void> {
-                const values = args[0] as Record<string, unknown> | undefined;
-                if (this.id === uniqueIdFor(2) && values?.levelControl !== undefined) {
-                    return Promise.reject(new Error("storage refused the create-time level"));
-                }
-                return originalSet.apply(this, args);
-            };
-            const error = await rejects(
-                () =>
-                    h.registry.reconcile(
-                        [1, 2, 3].map(id => spec(id, Role.dimmableLight, { states: { onOff: true, level: 40 + id } })),
-                        false,
-                    ),
-                ErrorCode.internal,
-            );
-            proto.set = originalSet;
-            assert.match(error.message, /device 2/);
-            assert.match(error.message, /storage refused the create-time level/);
-            assert.doesNotMatch(error.message, /device [13]\b/);
-            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId).sort(), [1, 2, 3]);
-            for (const id of [1, 3]) {
-                const part = [...h.aggregator.parts].find(p => p.id === endpointIdFor(id));
-                assert.ok(part !== undefined, `device ${id} is in the Matter tree`);
-                assert.equal(part.stateOf("onOff").onOff, true, `device ${id} onOff applied`);
-                assert.equal(
-                    part.stateOf("levelControl").currentLevel,
-                    Math.round(((40 + id) / 100) * 254),
-                    `device ${id} level applied`,
-                );
-            }
-        } finally {
-            proto.set = originalSet;
-            await h.close();
-        }
-    });
-
-    it("an update that throws is named in the response, and the other already-live devices are still updated", async () => {
-        const h = await harness();
-        const proto = Endpoint.prototype as unknown as { set: (...args: unknown[]) => Promise<void> };
-        const originalSet = proto.set;
-        try {
-            const ids = [1, 2, 3];
-            await h.registry.reconcile(ids.map(id => spec(id, Role.onOffLight)), false);
-            proto.set = function (this: Endpoint, ...args: unknown[]): Promise<void> {
-                const values = args[0] as Record<string, unknown> | undefined;
-                if (this.id === uniqueIdFor(2) && values?.bridgedDeviceBasicInformation !== undefined) {
-                    return Promise.reject(new Error("storage refused the rename"));
-                }
-                return originalSet.apply(this, args);
-            };
-            const error = await rejects(
-                () => h.registry.reconcile(ids.map(id => spec(id, Role.onOffLight, { label: `Renamed ${id}` })), false),
-                ErrorCode.internal,
-            );
-            proto.set = originalSet;
-            assert.match(error.message, /device 2/);
-            assert.match(error.message, /storage refused the rename/);
-            assert.doesNotMatch(error.message, /device [13]\b/);
-            assert.equal(labelOf(h, 1), "Renamed 1");
-            assert.equal(labelOf(h, 3), "Renamed 3");
-        } finally {
-            proto.set = originalSet;
             await h.close();
         }
     });

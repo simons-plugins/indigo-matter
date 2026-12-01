@@ -93,29 +93,6 @@ export interface EndpointIdentity {
 }
 
 /**
- * Issue #379 — the single error a reconcile throws after attempting every
- * create/update, so the response names each failed device. One failure keeps
- * its own code (a `malformed_args` stays `malformed_args`); several collapse to
- * `internal`, because no one code is true of all of them.
- */
-function namedReconcileFailure(failures: readonly { spec: EndpointSpec; error: unknown }[]): ProtocolError {
-    const named = failures.map(({ spec, error }) => {
-        const text = describeError(error);
-        return text.includes(`device ${spec.indigoDeviceId}`)
-            ? text
-            : `device ${spec.indigoDeviceId} (${spec.role}): ${text}`;
-    });
-    const only = failures.length === 1 ? failures[0]!.error : undefined;
-    const code = only instanceof ProtocolError ? only.code : ErrorCode.internal;
-    return new ProtocolError(
-        code,
-        failures.length === 1
-            ? named[0]!
-            : `${failures.length} devices failed in the reconcile (the others were applied): ${named.join("; ")}`,
-    );
-}
-
-/**
  * #203 — where the registry keeps each endpoint's timed-on countdown marker,
  * keyed on the published identity. {@link CountdownStore} (`countdowns.json`, its
  * own file beside the endpoint map, written atomically) is the real one; the
@@ -718,32 +695,14 @@ export class EndpointRegistry {
                 await this.rekeyOne(fromDeviceId, spec, live);
                 done += 1;
             }
-            // Issue #379 — one device failing here must not stop the others.
-            // Each create/update is attempted regardless of its neighbours'
-            // fate, the failures are collected naming their device, and the
-            // reconcile reports them together once everything else has been
-            // given its chance. (Removals and rekeys above stay fail-fast:
-            // they are ordered and a later step depends on an earlier one.)
-            const failures: { spec: EndpointSpec; error: unknown }[] = [];
             for (const spec of [...plan.create, ...plan.recreate]) {
-                try {
-                    await this.create(spec);
-                    mutated = true;
-                    done += 1;
-                } catch (error) {
-                    failures.push({ spec, error });
-                }
+                await this.create(spec);
+                mutated = true;
+                done += 1;
             }
             for (const spec of plan.update) {
-                try {
-                    await this.update(spec);
-                    done += 1;
-                } catch (error) {
-                    failures.push({ spec, error });
-                }
-            }
-            if (failures.length > 0) {
-                throw namedReconcileFailure(failures);
+                await this.update(spec);
+                done += 1;
             }
         } catch (error) {
             // A part-applied reconcile still changed the bridged-node set, so
