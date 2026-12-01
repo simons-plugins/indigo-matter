@@ -378,6 +378,7 @@ def test_deviceStartComm_sees_states_the_refresh_adds_on_a_pre_refresh_snapshot(
                                stateListOrDisplayStateIdChanged=fresh.stateListOrDisplayStateIdChanged)
     assert "autoRelockTime" not in snapshot.states
     stub = SimpleNamespace(logger=mock_logger, device_sync=ds, _prime_retired_on_time_state=lambda d: None)
+    ds._flagging_open = True                                   # flagging is deferred until a reconcile has completed (#405)
     plugin_cls.deviceStartComm(stub, snapshot)
     assert fresh.states["autoRelockTime.ui"] == "unknown"      # judged on the FRESH device
 
