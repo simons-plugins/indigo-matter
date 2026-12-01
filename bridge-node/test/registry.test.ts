@@ -3660,19 +3660,46 @@ describe("a countdown across a node restart (issue #203)", () => {
     });
 
     it("a plugin-only reattach while the countdown timer is still running sends nothing and leaves it running", async () => {
+        // Issue #404. This used to start a 5 s (50 ds) countdown and then wait for its REAL expiry in the same test.
+        // matter.js counts `onTime` down with a 100 ms periodic timer on the real clock, which the harness's fake
+        // `clock` does not touch, so any pause of more than ~5 s between the start and the first assertion (a starved
+        // CI runner) let the countdown end on its own and put an unexpected `value: false` push in `h.commands`. A
+        // 10-minute countdown cannot end inside a test. "Still running" is proved by watching it tick down instead.
         const h = await harness();
         try {
             await h.registry.reconcile([on(1)], false);
             h.recordIdentities();
             await h.registry.setState(1, { onOff: true });
-            await startCountdown(part(h, 1), 50);
+            await startCountdown(part(h, 1), 6000);
+            assert.equal(markerOf(h, 1), h.clock.now + 600_000, "the countdown must leave a marker");
             h.commands.length = 0;
             await h.registry.reconcile([on(1)], false);
-            h.clock.now += 3_600_000;
+            h.clock.now += 3_600_000; // far past the recorded deadline, so only the running-timer check protects it
             await h.registry.sweepCountdowns();
             assert.deepEqual(h.commands, [], "the timer is running: nothing is stranded");
-            assert.ok((onTimeOf(part(h, 1)) as number) > 0);
-            await waitFor(() => h.commands.length > 0, 6000);
+            // Not compared with the start value: each onTime tick re-syncs the marker, so it legitimately moves.
+            assert.ok(markerOf(h, 1) !== undefined, "the reattach and the sweep left the marker in place");
+            await waitFor(() => (onTimeOf(part(h, 1)) as number) < 6000, 3000);
+            const left = onTimeOf(part(h, 1)) as number;
+            assert.ok(left > 0 && left < 6000, `the timer is still ticking down after the reattach (onTime ${left})`);
+            assert.deepEqual(h.commands, [], "and still nothing was sent");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("a countdown that runs out by itself sends an off with no reason and clears its marker", async () => {
+        // The natural-expiry half of the test above, on its own (#404): nothing else happens while it counts, so
+        // there is no window for a slow runner to land the expiry in. It only waits, up to a generous cap.
+        const h = await harness();
+        try {
+            await h.registry.reconcile([on(1)], false);
+            h.recordIdentities();
+            await h.registry.setState(1, { onOff: true });
+            await startCountdown(part(h, 1), 5); // 0.5 s
+            assert.ok(markerOf(h, 1) !== undefined, "the countdown must leave a marker");
+            h.commands.length = 0; // the start itself reports the ON; only the expiry is under test
+            await waitFor(() => h.commands.length > 0, 10_000);
             assert.deepEqual(h.commands, [{ indigoDeviceId: 1, command: "onOff", args: { value: false } }], "the real expiry, no reason");
             assert.equal(markerOf(h, 1), undefined, "a natural end clears the marker");
         } finally {
@@ -3889,13 +3916,13 @@ describe("a countdown across a node restart (issue #203)", () => {
             await h.registry.setState(1, { onOff: true });
             const endpoint = part(h, 1);
 
-            await startCountdown(endpoint, 50);
-            assert.equal(markerOf(h, 1), h.clock.now + 5000);
+            await startCountdown(endpoint, 6000); // long: this step never waits for expiry (#404)
+            assert.equal(markerOf(h, 1), h.clock.now + 600_000);
             await h.registry.setState(1, { onOff: false });
             assert.equal(markerOf(h, 1), undefined, "Indigo off");
 
             await h.registry.setState(1, { onOff: true });
-            await startCountdown(endpoint, 50);
+            await startCountdown(endpoint, 6000);
             await endpoint.act(agent => agent.get(OnOffLighting).off()); // an ecosystem Off command
             assert.equal(markerOf(h, 1), undefined, "ecosystem off");
 
