@@ -1161,6 +1161,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             pass
 
     def _health_tick(self) -> None:
+        # First, and before the early return: it needs no runtime, and a dead runtime means
+        # no reconcile will ever open flagging (#405).
+        self._flush_unread_flags_tick()
         if self.runtime is not None and not self.runtime.is_running:
             self.logger.warning("async runtime is not running")
             return
@@ -1205,6 +1208,14 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             self.export_bridge.health_tick()
         self._resubscribe_tick()
         self._port_conflict_tick()
+
+    def _flush_unread_flags_tick(self) -> None:
+        """Fallback for #405: flag the setting states a start-up deferred when no reconcile
+        has completed after ``UNREAD_FLAG_WAIT``. Never lets a failure stop the tick."""
+        try:
+            self.device_sync.flush_pending_unread_flags()
+        except Exception as exc:  # pylint: disable=broad-except
+            self.logger.warning("could not flag the unread setting states (%s)", exc, exc_info=True)
 
     def _port_conflict_tick(self) -> None:
         """Periodically re-check that our launchd-managed processes still own their
@@ -2373,7 +2384,11 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         # introduced exists now - but a reconcile may already have tried to prime it
         # and been dropped by the handler's "state exists?" guard. Re-prime from the
         # cached readings, then show "unknown" for whatever is still unread (Indigo's
-        # bare 0 would look like a value; ADR-0007's uiValue convention). A cosmetic,
+        # bare 0 would look like a value; ADR-0007's uiValue convention). At plugin
+        # start the "unknown" is DEFERRED (#405): flag_unread_settings only records the
+        # device until the first reconcile has completed (or a wait has passed with none),
+        # because writing it first and the snapshot value back after is two writes, each
+        # moving lastSuccessfulComm, on an unreachable device. A cosmetic,
         # self-healing step: it must never stop a device starting.
         try:
             self.device_sync.reprime_settings(dev)
@@ -2532,6 +2547,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
 
     def deviceStopComm(self, dev):  # noqa: N802
         self.device_sync.set_active(dev.id, False)
+        self.device_sync.discard_pending_unread_flag(dev.id)
 
     # ------------------------------------------------------------------
     # Device actions → Matter commands (bridged onto the loop, 5s ack)
