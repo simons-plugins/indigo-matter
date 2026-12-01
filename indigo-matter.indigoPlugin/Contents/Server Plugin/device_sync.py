@@ -77,8 +77,9 @@ import settings_report
 from device_names import device_log_name
 from protocol import MatterCommand
 
-# Seconds after DeviceSync is built (plugin start) before a start-up "unknown" flag is
-# written even though no reconcile has completed (matter-server never connected), #405.
+# Seconds, counted from the first health tick, before a start-up "unknown" flag is written
+# even though no reconcile completed (matter-server never connected, or every resync
+# failed), #405.
 UNREAD_FLAG_WAIT = 60.0
 
 # Device type ids for which SupportsPowerMeter/SupportsEnergyMeter are meaningful.
@@ -428,10 +429,13 @@ class DeviceSync:
         self._lock = threading.RLock()
         # Deferred "unknown" flagging (#405): until a reconcile completes this run (or
         # UNREAD_FLAG_WAIT passes with none) flag_unread_settings only records the device
-        # here. Guarded by _lock.
+        # here. Guarded by _lock. _flag_wait_started is None until the first
+        # flush_pending_unread_flags call (the first health tick, after startup()
+        # returns); _reconciling is True while reconcile_all runs.
         self._flagging_open = False
         self._unread_flag_pending: set[int] = set()
-        self._created_at = time.monotonic()
+        self._flag_wait_started: float | None = None
+        self._reconciling = False
         # Meter-link maps for split-endpoint energy measurement (issue #79 —
         # e.g. IKEA GRILLPLATS: relay on ep1, ElectricalPower/Energy on ep2).
         # Deterministic from the node model, rebuilt by _resolve_meter_links on
@@ -3768,6 +3772,15 @@ class DeviceSync:
     # Reconciliation (startup)
     # ------------------------------------------------------------------
     def reconcile_all(self, raw_nodes: list) -> None:
+        with self._lock:
+            self._reconciling = True        # reconcile_all is never re-entered
+        try:
+            self._reconcile_nodes(raw_nodes)
+        finally:
+            with self._lock:
+                self._reconciling = False
+
+    def _reconcile_nodes(self, raw_nodes: list) -> None:
         self.rebuild_index()
         live: set[tuple[int, int]] = set()
         seen_nodes: set[int] = set()
@@ -3878,7 +3891,10 @@ class DeviceSync:
             self._safe_unreachable(dev_id)
         for nid in orphan_node_ids:
             self._write_node_reachable(nid, False)
-        self._open_unread_flagging()
+        # An EMPTY list is the transient empty get_nodes() the comments above describe, not a
+        # completed reconcile: leave flagging to the fallback rather than flag on no evidence.
+        if raw_nodes:
+            self._open_unread_flagging()
 
     def _apply_reachability(self, node: NodeInfo) -> None:
         """Sync a node's Indigo devices to matter-server's reachability for it."""
@@ -4739,7 +4755,7 @@ class DeviceSync:
         unavailable node, two writes (each moving ``lastSuccessfulComm``) on a device never
         heard from. Until then the device is only recorded; :meth:`reconcile_all` flags
         what is still unread when it finishes, and :meth:`flush_pending_unread_flags` does
-        so after ``UNREAD_FLAG_WAIT`` when no reconcile ever completes.
+        so after ``UNREAD_FLAG_WAIT`` when no reconcile completes.
         """
         with self._lock:
             if not self._flagging_open:
@@ -4748,20 +4764,37 @@ class DeviceSync:
         self._flag_unknown(dev, sorted(self._setting_keys(dev)))
 
     def flush_pending_unread_flags(self) -> None:
-        """Fallback for a reconcile that never completes (matter-server not connecting):
-        once ``UNREAD_FLAG_WAIT`` has passed since start, flag what is pending and let
-        later device starts flag at once. A no-op once flagging is open. Called from
-        the plugin's periodic tick."""
+        """Fallback for when no reconcile completes (matter-server never connected, or every
+        resync failed): once ``UNREAD_FLAG_WAIT`` has passed since the FIRST call (the first
+        health tick, so a slow ``startup()`` does not eat the wait), flag what is pending
+        and let later device starts flag at once. A no-op once flagging is open, and while
+        a reconcile is in progress (it opens flagging itself). Called from the plugin's
+        periodic tick."""
         with self._lock:
-            if self._flagging_open or time.monotonic() - self._created_at < UNREAD_FLAG_WAIT:
+            if self._flagging_open or self._reconciling:
                 return
-        self._open_unread_flagging()
+            now = time.monotonic()
+            if self._flag_wait_started is None:
+                self._flag_wait_started = now
+                return
+            if now - self._flag_wait_started < UNREAD_FLAG_WAIT:
+                return
+        pending = self._open_unread_flagging()
+        if pending:
+            self.logger.info('no Matter reconcile completed within %d s of start-up; marking the '
+                             'unread settings of %d device(s) "unknown"', int(UNREAD_FLAG_WAIT), pending)
 
-    def _open_unread_flagging(self) -> None:
+    def discard_pending_unread_flag(self, dev_id: int) -> None:
+        """A device that stopped must not be written to when flagging opens later."""
+        with self._lock:
+            self._unread_flag_pending.discard(int(dev_id))
+
+    def _open_unread_flagging(self) -> int:
         """Open flagging for this run and flag every pending device's still-unread settings.
 
         The flag and the pending set change together under the lock; the Indigo writes
         happen outside it. One device failing is warned about and does not stop the rest.
+        Returns how many devices were pending.
         """
         with self._lock:
             self._flagging_open = True
@@ -4772,7 +4805,9 @@ class DeviceSync:
             except KeyError:
                 continue                      # deleted while pending
             except Exception as exc:  # pylint: disable=broad-except
-                self.logger.warning("could not flag the unread setting states of device %s (%s)",
+                # Not retried: this device's unread settings stay unmarked until it next restarts.
+                self.logger.warning("could not look up device %s, so its unread setting states stay "
+                                    "unmarked until that device next restarts (%s)",
                                     dev_id, exc, exc_info=True)
                 continue
             try:
@@ -4780,6 +4815,7 @@ class DeviceSync:
             except Exception as exc:  # pylint: disable=broad-except
                 self.logger.warning("could not flag the unread setting states of device %s (%s)",
                                     dev_id, exc, exc_info=True)
+        return len(pending)
 
     def _flag_unknown(self, dev: Any, keys: list) -> None:
         try:

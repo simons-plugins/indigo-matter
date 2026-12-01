@@ -1161,6 +1161,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             pass
 
     def _health_tick(self) -> None:
+        # First, and before the early return: it needs no runtime, and a dead runtime means
+        # no reconcile will ever open flagging (#405).
+        self._flush_unread_flags_tick()
         if self.runtime is not None and not self.runtime.is_running:
             self.logger.warning("async runtime is not running")
             return
@@ -1205,7 +1208,6 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             self.export_bridge.health_tick()
         self._resubscribe_tick()
         self._port_conflict_tick()
-        self._flush_unread_flags_tick()
 
     def _flush_unread_flags_tick(self) -> None:
         """Fallback for #405: flag the setting states a start-up deferred when no reconcile
@@ -2545,6 +2547,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
 
     def deviceStopComm(self, dev):  # noqa: N802
         self.device_sync.set_active(dev.id, False)
+        self.device_sync.discard_pending_unread_flag(dev.id)
 
     # ------------------------------------------------------------------
     # Device actions → Matter commands (bridged onto the loop, 5s ack)

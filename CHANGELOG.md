@@ -8,11 +8,14 @@ current version is `Info.plist`'s `PluginVersion`.
 - A device that has a setting state (for example a plug with StartUpOnOff) and whose Matter node
   matter-server reports as unavailable used to show a fresh "last successful communication" after
   every plugin restart, although it was never heard from: the plugin wrote "unknown" to each
-  setting at start-up and then wrote the last known value back. It now writes nothing at
+  setting at start-up and then wrote the last known value back. It no longer writes "unknown" at
   start-up. A setting is marked "unknown" only if it is still unread once the first reconcile
   with matter-server has finished. (issue #405)
-- The limit: when matter-server never connects, settings are still marked "unknown" after 60
-  seconds, and that write does move the timestamp. This fix is unverified on hardware.
+- The limit: whenever no reconcile completes (matter-server never connects, or every resync
+  fails), settings are still marked "unknown" about a minute after start-up, and that write does
+  move the timestamp. A setting the node's stored snapshot does not carry is likewise still
+  marked "unknown" after the first reconcile, which is one write. This fix is unverified on
+  hardware.
 
 ## 2026.39.7 — Actions that do nothing now say so
 
