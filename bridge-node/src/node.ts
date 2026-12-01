@@ -717,6 +717,13 @@ export class BridgeNode implements BridgeFacade {
         );
         try {
             await this.registry.reconcile([], true);
+            if (this.registry.size > 0) {
+                // A reconcile no longer throws for a device that would not close (#379).
+                this.log(
+                    `Could not withdraw all the restored endpoints; ${this.registry.size} remain in the Matter ` +
+                        "tree even though the node is refusing to serve",
+                );
+            }
         } catch (error) {
             this.log(
                 `Could not withdraw the restored endpoints (${describeError(error)}); ${this.registry.size} ` +
@@ -1434,6 +1441,8 @@ export class BridgeNode implements BridgeFacade {
             warnings: [...this.#warnings.values(), ...this.#endpointMap.warnings],
             subscriptionChurn,
             sessionHygiene,
+            // #379 — owned by the registry, which records it as it mutates.
+            failedEndpoints: this.#registry?.failedEndpoints() ?? [],
         };
     }
 

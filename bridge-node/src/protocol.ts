@@ -340,6 +340,54 @@ export interface RemoveResult {
 export const STATE_NOT_APPLIED_PHRASE = "the endpoint is live, but its exported state could not be applied";
 
 /**
+ * #379 — the closed set of {@link FailedEndpoint.stage} values: which step of an
+ * attach reconcile (or `upsert_endpoint`/`remove_endpoint`) a device failed at.
+ * `bridge_protocol.FAILURE_STAGES` must name exactly these; a golden-frame test
+ * on each side pins both.
+ */
+export const FailureStage = {
+    /** Build, `aggregator.add`, zeroing a stale onTime, or wiring the command watcher failed. */
+    create: "create",
+    /** The endpoint was created, but its initial states did not apply. */
+    state: "state",
+    /** Label/reachable/states did not apply to an existing endpoint (also the tail of a rekey). */
+    update: "update",
+    /** The old endpoint was closed and the new one not built, or the removal half failed. */
+    recreate: "recreate",
+    /** Re-wiring failed; identity restored to the old device. */
+    rekey: "rekey",
+    /** `close()` failed; the endpoint is still published. */
+    remove: "remove",
+} as const;
+
+export type FailureStageValue = (typeof FailureStage)[keyof typeof FailureStage];
+
+/**
+ * #379 — the start of the `warnings` entry raised for each failed device, so a
+ * plugin that does not read `failedEndpoints` still hears about it.
+ * `bridge_protocol.FAILED_ENDPOINT_WARNING_PREFIX` must equal it.
+ */
+export const FAILED_ENDPOINT_WARNING_PREFIX = "export failed for device";
+
+/**
+ * #379 §4.3 — one device an attach reconcile could not (fully) apply.
+ *
+ * `live` is whether the registry still holds an endpoint for `indigoDeviceId`
+ * after the failure; `code` is the protocol error the failure used to abort the
+ * whole attach with; `reason` is prose for logs and carries no stack.
+ */
+export interface FailedEndpoint {
+    indigoDeviceId: number;
+    label: string;
+    role: RoleValue;
+    publishedAs: string;
+    stage: FailureStageValue;
+    live: boolean;
+    code: ErrorCodeValue;
+    reason: string;
+}
+
+/**
  * #203 — the `reason` the node puts in the `args` of an `onOff` command it
  * raises ITSELF (not an ecosystem), to end a timed-on countdown a node restart
  * lost. Additive and ignorable: a plugin that does not read it just turns the
@@ -537,6 +585,15 @@ export interface StatusReport {
      * precedent `subscriptionChurn` set.
      */
     sessionHygiene: SessionHygiene;
+    /**
+     * Devices the last reconcile could not apply (issue #379). Additive since
+     * 0.19.0 with no `protocolVersion` bump, the precedent `sessionHygiene` set.
+     * Always present, empty when none failed. Current, not historical: each
+     * reconcile replaces it, `upsert_endpoint` sets or clears its own device's
+     * entry, `remove_endpoint` clears it. A client reading an older node (key
+     * absent) must not take that as "none failed".
+     */
+    failedEndpoints: FailedEndpoint[];
 }
 
 export interface EndpointSummary {

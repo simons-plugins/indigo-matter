@@ -81,7 +81,8 @@
             "dead": 0,
             "rotated": 0
           }
-        }
+        },
+        "failedEndpoints": []
       }
     }
   },
@@ -173,7 +174,8 @@
             "dead": 0,
             "rotated": 0
           }
-        }
+        },
+        "failedEndpoints": []
       }
     }
   },
@@ -247,7 +249,8 @@
             "dead": 0,
             "rotated": 0
           }
-        }
+        },
+        "failedEndpoints": []
       }
     }
   },
@@ -450,7 +453,238 @@
             "dead": 0,
             "rotated": 0
           }
-        }
+        },
+        "failedEndpoints": []
+      }
+    }
+  },
+  "attach_with_failed_endpoint": {
+    "request": {
+      "message_id": "m78",
+      "command": "attach",
+      "args": {
+        "protocolVersion": 2,
+        "pluginVersion": "2026.8.1",
+        "endpoints": [
+          {
+            "indigoDeviceId": 123456789,
+            "role": "onOffLight",
+            "label": "Kitchen Lamp",
+            "reachable": true,
+            "states": {
+              "onOff": true
+            },
+            "options": {}
+          },
+          {
+            "indigoDeviceId": 123456790,
+            "role": "dimmableLight",
+            "label": "Lounge Lamp",
+            "reachable": true,
+            "states": {
+              "onOff": true,
+              "level": 60
+            },
+            "options": {}
+          },
+          {
+            "indigoDeviceId": 123456791,
+            "role": "dimmableLight",
+            "label": "Porch Light",
+            "reachable": true,
+            "states": {
+              "onOff": true,
+              "level": 40
+            },
+            "options": {}
+          }
+        ]
+      }
+    },
+    "response": {
+      "message_id": "m78",
+      "result": {
+        "commissioned": true,
+        "fabrics": [
+          {
+            "fabricIndex": 1,
+            "label": "Apple Home",
+            "vendorId": 4937
+          }
+        ],
+        "endpointCount": 2,
+        "endpoints": [
+          {
+            "indigoDeviceId": 123456789,
+            "endpointNumber": 2,
+            "publishedAs": "indigo-123456789",
+            "role": "onOffLight"
+          },
+          {
+            "indigoDeviceId": 123456790,
+            "endpointNumber": 3,
+            "publishedAs": "indigo-123456790",
+            "role": "dimmableLight"
+          }
+        ],
+        "drift": [],
+        "driftChecked": false,
+        "warnings": [
+          "export failed for device 123456791 (Porch Light) at stage create: aggregator.add failed: endpoint id already in use"
+        ],
+        "subscriptionChurn": {
+          "checked": true,
+          "active": false,
+          "peers": []
+        },
+        "sessionHygiene": {
+          "checked": true,
+          "peers": [],
+          "closed": {
+            "superseded": 0,
+            "dead": 0,
+            "rotated": 0
+          }
+        },
+        "failedEndpoints": [
+          {
+            "indigoDeviceId": 123456791,
+            "label": "Porch Light",
+            "role": "dimmableLight",
+            "publishedAs": "indigo-123456791",
+            "stage": "create",
+            "live": false,
+            "code": "internal",
+            "reason": "aggregator.add failed: endpoint id already in use"
+          }
+        ]
+      }
+    }
+  },
+  "get_status_failed_endpoints": {
+    "request": {
+      "message_id": "m79",
+      "command": "get_status",
+      "args": {}
+    },
+    "response": {
+      "message_id": "m79",
+      "result": {
+        "commissioned": true,
+        "fabrics": [
+          {
+            "fabricIndex": 1,
+            "label": "Apple Home",
+            "vendorId": 4937
+          }
+        ],
+        "endpointCount": 3,
+        "endpoints": [
+          {
+            "indigoDeviceId": 123456792,
+            "endpointNumber": 4,
+            "publishedAs": "indigo-123456792",
+            "role": "dimmableLight"
+          },
+          {
+            "indigoDeviceId": 123456793,
+            "endpointNumber": 5,
+            "publishedAs": "indigo-123456793",
+            "role": "onOffLight"
+          },
+          {
+            "indigoDeviceId": 123456796,
+            "endpointNumber": 6,
+            "publishedAs": "indigo-123456796",
+            "role": "onOffPlugInUnit"
+          }
+        ],
+        "drift": [],
+        "driftChecked": false,
+        "warnings": [
+          "export failed for device 123456791 (Porch Light) at stage create: aggregator.add failed: endpoint id already in use",
+          "export failed for device 123456792 (Hall Light) at stage state: device 123456792 (dimmableLight): the endpoint is live, but its exported state could not be applied and it may show stale state until the plugin pushes it again: level out of range",
+          "export failed for device 123456793 (Study Lamp) at stage update: label write failed",
+          "export failed for device 123456794 (Shed Light) at stage recreate: aggregator.add failed after the old endpoint was closed",
+          "export failed for device 123456795 (Cellar Light) at stage rekey: command watcher could not be re-wired",
+          "export failed for device 123456796 (Garage Plug) at stage remove: endpoint 123456796 failed to close: close failed"
+        ],
+        "subscriptionChurn": {
+          "checked": true,
+          "active": false,
+          "peers": []
+        },
+        "sessionHygiene": {
+          "checked": true,
+          "peers": [],
+          "closed": {
+            "superseded": 0,
+            "dead": 0,
+            "rotated": 0
+          }
+        },
+        "failedEndpoints": [
+          {
+            "indigoDeviceId": 123456791,
+            "label": "Porch Light",
+            "role": "dimmableLight",
+            "publishedAs": "indigo-123456791",
+            "stage": "create",
+            "live": false,
+            "code": "internal",
+            "reason": "aggregator.add failed: endpoint id already in use"
+          },
+          {
+            "indigoDeviceId": 123456792,
+            "label": "Hall Light",
+            "role": "dimmableLight",
+            "publishedAs": "indigo-123456792",
+            "stage": "state",
+            "live": true,
+            "code": "internal",
+            "reason": "device 123456792 (dimmableLight): the endpoint is live, but its exported state could not be applied and it may show stale state until the plugin pushes it again: level out of range"
+          },
+          {
+            "indigoDeviceId": 123456793,
+            "label": "Study Lamp",
+            "role": "onOffLight",
+            "publishedAs": "indigo-123456793",
+            "stage": "update",
+            "live": true,
+            "code": "internal",
+            "reason": "label write failed"
+          },
+          {
+            "indigoDeviceId": 123456794,
+            "label": "Shed Light",
+            "role": "onOffLight",
+            "publishedAs": "indigo-123456794",
+            "stage": "recreate",
+            "live": false,
+            "code": "internal",
+            "reason": "aggregator.add failed after the old endpoint was closed"
+          },
+          {
+            "indigoDeviceId": 123456795,
+            "label": "Cellar Light",
+            "role": "onOffLight",
+            "publishedAs": "indigo-123456795",
+            "stage": "rekey",
+            "live": false,
+            "code": "internal",
+            "reason": "command watcher could not be re-wired"
+          },
+          {
+            "indigoDeviceId": 123456796,
+            "label": "Garage Plug",
+            "role": "onOffPlugInUnit",
+            "publishedAs": "indigo-123456796",
+            "stage": "remove",
+            "live": true,
+            "code": "internal",
+            "reason": "endpoint 123456796 failed to close: close failed"
+          }
+        ]
       }
     }
   },
@@ -494,7 +728,8 @@
             "dead": 0,
             "rotated": 0
           }
-        }
+        },
+        "failedEndpoints": []
       }
     }
   },
@@ -1260,7 +1495,8 @@
             "dead": 0,
             "rotated": 0
           }
-        }
+        },
+        "failedEndpoints": []
       }
     }
   },
@@ -1622,7 +1858,8 @@
             "dead": 0,
             "rotated": 0
           }
-        }
+        },
+        "failedEndpoints": []
       }
     }
   },

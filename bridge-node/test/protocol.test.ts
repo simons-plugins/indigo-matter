@@ -104,6 +104,33 @@ describe("attach (§3.1)", () => {
         client.close();
     });
 
+    it("answers an attach whose reconcile failed one device with a RESULT carrying failedEndpoints (#379)", async () => {
+        await withColdBridge(async (cold, connectCold) => {
+            cold.injectedFailures.set(123456791, {
+                stage: "create",
+                reason: "aggregator.add failed: endpoint id already in use",
+            });
+            const client = await connectCold();
+            const response = await client.request(golden.attach_with_failed_endpoint.request);
+            assert.ok(!("error_code" in response), "a failed device must not fail the attach");
+            assert.deepEqual(
+                (response.result as Record<string, unknown>).failedEndpoints,
+                (golden.attach_with_failed_endpoint.response.result as Record<string, unknown>).failedEndpoints,
+            );
+            assert.equal((response.result as { endpointCount: number }).endpointCount, 2);
+            // The post-attach step (the countdown sweep, #203) must still run.
+            await new Promise(resolve => setTimeout(resolve, 20));
+            assert.equal(cold.afterAttachCalls, 1);
+            // get_status carries the same list.
+            const status = await client.request(golden.get_status.request);
+            assert.deepEqual(
+                (status.result as Record<string, unknown>).failedEndpoints,
+                (golden.attach_with_failed_endpoint.response.result as Record<string, unknown>).failedEndpoints,
+            );
+            client.close();
+        });
+    });
+
     it("answers an empty desired set with an empty live set", async () => {
         // The golden `attach` pair: nothing live, nothing desired. The
         // mass-removal guard cannot fire — there is nothing to remove.

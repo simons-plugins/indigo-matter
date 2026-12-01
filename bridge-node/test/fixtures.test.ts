@@ -10,7 +10,15 @@ import { describe, it } from "node:test";
 
 import { churnWarning } from "../src/churn.js";
 import { rejectedStateKeys } from "../src/endpoints.js";
-import { type EndpointSpec, EventName, Role, type RoleValue, type StatusReport } from "../src/protocol.js";
+import {
+    type EndpointSpec,
+    EventName,
+    FAILED_ENDPOINT_WARNING_PREFIX,
+    FailureStage,
+    Role,
+    type RoleValue,
+    type StatusReport,
+} from "../src/protocol.js";
 import * as shapes from "./fixture-shapes.js";
 import type { GoldenEvent, GoldenExchange } from "./stub-bridge.js";
 import { golden } from "./stub-bridge.js";
@@ -42,6 +50,10 @@ describe("golden fixtures match their typed mirror", () => {
         ["get_status (churning) result", golden.get_status_churning.response.result,
             shapes.statusChurning],
         ["attach_with_endpoints result", golden.attach_with_endpoints.response.result, shapes.status],
+        ["attach_with_failed_endpoint result", golden.attach_with_failed_endpoint.response.result,
+            shapes.statusWithFailedEndpoint],
+        ["get_status_failed_endpoints result", golden.get_status_failed_endpoints.response.result,
+            shapes.statusFailedEndpoints],
         ["attach_replace_all result", golden.attach_replace_all.response.result, shapes.statusReplaceAll],
         ["attach mass_removal_refused", golden.attach_mass_removal_refused.response, shapes.massRemovalRefused],
         ["upsert_endpoint result", golden.upsert_endpoint.response.result, shapes.upsertResult],
@@ -100,6 +112,40 @@ describe("golden fixtures match their typed mirror", () => {
         // Python suite also reads.
         const result = golden.get_status_churning.response.result as StatusReport;
         assert.equal(result.warnings[0], churnWarning(result.subscriptionChurn));
+    });
+
+    describe("§4.3 failedEndpoints (#379), from the golden frames", () => {
+        /** Every StatusReport-shaped result in the file, found by shape so a new frame is swept at once. */
+        const reports = Object.entries(golden as Record<string, unknown>).flatMap(([name, value]) => {
+            const result = (value as GoldenExchange | undefined)?.response?.result as
+                | Record<string, unknown>
+                | undefined;
+            return result !== undefined && "sessionHygiene" in result ? [[name, result] as const] : [];
+        });
+
+        it("every StatusReport carries failedEndpoints", () => {
+            assert.ok(reports.length > 0);
+            for (const [name, result] of reports) {
+                assert.ok(Array.isArray(result.failedEndpoints), `${name} has no failedEndpoints array`);
+            }
+        });
+
+        it("every failure stage appears in a golden frame", () => {
+            const seen = new Set(
+                reports.flatMap(([, result]) =>
+                    (result as unknown as StatusReport).failedEndpoints.map(entry => entry.stage),
+                ),
+            );
+            assert.deepEqual([...seen].sort(), Object.values(FailureStage).sort());
+        });
+
+        it("every golden failed device also raises a prefixed warning", () => {
+            const result = golden.get_status_failed_endpoints.response.result as unknown as StatusReport;
+            assert.equal(result.warnings.length, result.failedEndpoints.length);
+            for (const warning of result.warnings) {
+                assert.ok(warning.startsWith(FAILED_ENDPOINT_WARNING_PREFIX), warning);
+            }
+        });
     });
 
     describe("the §4.2 role table, from the golden frames", () => {

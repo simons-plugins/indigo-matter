@@ -17,6 +17,8 @@ import {
     type EndpointSpec,
     ErrorCode,
     type FabricInfo,
+    type FailedEndpoint,
+    type FailureStageValue,
     type PairingReport,
     ProtocolError,
     type RemoveFabricResult,
@@ -68,6 +70,10 @@ export interface GoldenFrames {
     command_set_color_temp: GoldenEvent;
     command_set_color: GoldenEvent;
     attach_with_endpoints: GoldenExchange;
+    /** #379 — an attach that succeeds while one of three devices failed. */
+    attach_with_failed_endpoint: GoldenExchange;
+    /** #379 — one `failedEndpoints` entry per stage. */
+    get_status_failed_endpoints: GoldenExchange;
     attach_replace_all: GoldenExchange;
     attach_mass_removal_refused: GoldenExchange;
     upsert_endpoint: GoldenExchange;
@@ -198,7 +204,7 @@ class EndpointModel {
         return this.#endpoints.has(indigoDeviceId);
     }
 
-    reconcile(desired: readonly EndpointSpec[], replaceAll: boolean): void {
+    reconcile(desired: readonly EndpointSpec[], replaceAll: boolean, failing: ReadonlySet<number> = new Set()): void {
         const plan = planReconcile(this.composition(), desired, replaceAll);
         for (const publishedAs of plan.remove) {
             const indigoDeviceId = this.deviceIdFor(publishedAs);
@@ -208,6 +214,9 @@ class EndpointModel {
         }
         for (const spec of [...plan.create, ...plan.recreate]) {
             this.#endpoints.delete(spec.indigoDeviceId);
+            if (failing.has(spec.indigoDeviceId)) {
+                continue; // #379: a device the test told the double to fail is simply not built
+            }
             this.add(spec);
         }
     }
@@ -281,6 +290,15 @@ export class StubBridge implements BridgeFacade {
      */
     poisonStatus = false;
 
+    /**
+     * #379 failure injection: an attach reconcile does not build these devices
+     * and reports them in {@link failedEndpoints} with the stage given, while
+     * the attach itself still succeeds — what a real node does.
+     */
+    readonly injectedFailures = new Map<number, { stage: FailureStageValue; reason: string }>();
+    /** §4.3 — what `get_status` reports as failed; a reconcile replaces it. */
+    failedEndpoints: FailedEndpoint[] = [];
+
     /** §4.3 — what `get_status` reports; the drift tests set these. */
     drift: DriftEntry[] = [];
     driftChecked = false;
@@ -321,6 +339,7 @@ export class StubBridge implements BridgeFacade {
             warnings: [...this.warnings],
             subscriptionChurn: structuredClone(this.subscriptionChurn),
             sessionHygiene: structuredClone(this.sessionHygiene),
+            failedEndpoints: structuredClone(this.failedEndpoints),
         };
     }
 
@@ -390,7 +409,22 @@ export class StubBridge implements BridgeFacade {
     }
 
     async reconcile(endpoints: readonly EndpointSpec[], replaceAll: boolean): Promise<StatusReport> {
-        this.model.reconcile(endpoints, replaceAll);
+        const failing = new Set(
+            endpoints.filter(spec => this.injectedFailures.has(spec.indigoDeviceId)).map(spec => spec.indigoDeviceId),
+        );
+        this.model.reconcile(endpoints, replaceAll, failing);
+        this.failedEndpoints = endpoints
+            .filter(spec => failing.has(spec.indigoDeviceId))
+            .map(spec => ({
+                indigoDeviceId: spec.indigoDeviceId,
+                label: spec.label,
+                role: spec.role,
+                publishedAs: spec.publishedAs,
+                stage: this.injectedFailures.get(spec.indigoDeviceId)!.stage,
+                live: false,
+                code: "internal" as const,
+                reason: this.injectedFailures.get(spec.indigoDeviceId)!.reason,
+            }));
         return this.getStatus();
     }
 

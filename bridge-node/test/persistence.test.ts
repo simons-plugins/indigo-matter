@@ -711,7 +711,7 @@ describe("noteLastFabricGone voids the endpoint map too (issue #140)", () => {
 });
 
 describe("the drift check runs on every path that can move a number", () => {
-    it("runs after a reconcile that failed part-way through", async () => {
+    it("runs after a reconcile that part-applied (one device failed, #379)", async () => {
         // The `finally` is load-bearing and nothing held it there: moving the
         // check onto the success path broke no test at all. A part-applied
         // reconcile (registry.ts is explicit that there is no transaction
@@ -721,8 +721,9 @@ describe("the drift check runs on every path that can move a number", () => {
         const storagePath = storage();
         const session = await boot(storagePath);
         try {
-            await assert.rejects(
-                session.bridge.reconcile(
+            // Since #379 the reconcile RESOLVES and names the device; the
+            // detector must still run over what was built.
+            const status = await session.bridge.reconcile(
                     [
                         ENDPOINTS[0]!,
                         // A label past Matter's NodeLabel limit: the registry
@@ -733,8 +734,10 @@ describe("the drift check runs on every path that can move a number", () => {
                         { ...ENDPOINTS[1]!, label: "x".repeat(300) },
                     ] as never,
                     false,
-                ),
-            );
+                );
+            assert.deepEqual(status.failedEndpoints.map(f => [f.indigoDeviceId, f.stage]), [
+                [(ENDPOINTS[1] as { indigoDeviceId: number }).indigoDeviceId, "create"],
+            ]);
 
             // The first endpoint IS there, and `driftChecked` is the
             // observable: on the success path only, the throw skips the
