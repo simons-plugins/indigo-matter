@@ -83,6 +83,13 @@ interface LiveEndpoint {
     publishedAs: string;
     /** Reassigned when a failed close forces the listeners to be restored. */
     unwatch: () => void;
+    /**
+     * True when this endpoint's command watcher could not be (re-)wired: it is published and tracked,
+     * but taps on it reach nobody. Set by {@link EndpointRegistry.rewatchUnder} before it tries, cleared
+     * on success; every reconcile and `upsert_endpoint` that touches the endpoint re-wires it first, and
+     * until then the failure list carries an entry for it ({@link EndpointRegistry.noteUnwired}).
+     */
+    unwired?: boolean;
 }
 
 /** What `endpoint-map.json` needs to know about one live endpoint (issue #141). */
@@ -762,7 +769,9 @@ export class EndpointRegistry {
             rekeys.push({ spec, fromDeviceId, live: fromLive });
         }
 
-        // Mutation starts here: the list describes THIS reconcile from now on.
+        // Mutation starts here. First re-wire anything a previous pass left with no command watcher
+        // (it is reported again below if that still fails), then: the list describes THIS reconcile.
+        this.healWiring();
         for (const publishedAs of [...this.#failures.keys()]) {
             this.clearFailure(publishedAs);
         }
@@ -893,6 +902,8 @@ export class EndpointRegistry {
                         }
                     } else if (rekeyError !== undefined) {
                         const placed = await this.placeBack(r, landed);
+                        // Before any `fail()`, which may throw a whole-bridge verdict.
+                        mutated ||= placed.outcome === "withdrawn";
                         for (const rolled of placed.rolledBack) {
                             fail(
                                 rolled.spec,
@@ -907,7 +918,6 @@ export class EndpointRegistry {
                         if (placed.outcome === "restored") {
                             fail(spec, FailureStage.rekey, rekeyError);
                         } else if (placed.outcome === "withdrawn") {
-                            mutated = true;
                             fail(
                                 spec,
                                 FailureStage.rekey,
@@ -1001,6 +1011,7 @@ export class EndpointRegistry {
                     fail(spec, FailureStage.update, error);
                 }
             }
+            this.noteUnwired();
             // Every operation failing AND nothing published is not "N broken devices": it is a
             // bridge that cannot do anything, and refusing the attach costs no healthy device
             // anything. With any endpoint still live (a rolled-back swap, a blocked migrate, state
@@ -1020,6 +1031,7 @@ export class EndpointRegistry {
             // Either a whole-bridge verdict above or something unexpected (every
             // step catches its own failure). A part-applied reconcile still
             // changed the bridged-node set, so controllers still need the nudge.
+            this.noteUnwired();
             if (mutated) {
                 await this.noteConfigurationChange();
             }
@@ -1060,6 +1072,10 @@ export class EndpointRegistry {
         return this.serialize("upsert_endpoint", async () => {
             this.assertSupported(spec.role);
             const existing = this.#live.get(spec.indigoDeviceId);
+            if (existing !== undefined) {
+                // A watcher a previous pass could not wire is retried before anything else touches the endpoint.
+                this.healWiring(existing);
+            }
             if (existing === undefined) {
                 const claimedBy = this.deviceIdFor(spec.publishedAs);
                 if (claimedBy !== undefined) {
@@ -1147,7 +1163,11 @@ export class EndpointRegistry {
                 this.recordFailure(spec, FailureStage.update, error);
                 throw error;
             }
-            this.clearFailure(spec.publishedAs);
+            if (existing.unwired === true) {
+                this.noteUnwired(); // still not wired: keep saying so
+            } else {
+                this.clearFailure(spec.publishedAs);
+            }
             return { endpointNumber: Number(existing.endpoint.number) };
         });
     }
@@ -1456,32 +1476,20 @@ export class EndpointRegistry {
                     "plan and the live set disagree about who is free to take this identity",
             );
         }
-        live.unwatch();
         try {
-            live.unwatch = watchCommands(
-                live.endpoint,
-                spec,
-                this.options.emit,
-                this.#log,
-                this.countdownHooksFor(live.publishedAs, spec.indigoDeviceId),
-            );
+            this.rewatchUnder(live, spec.indigoDeviceId);
         } catch (error) {
             // Restore first, log, THEN throw — closeOne's order, so a caller
             // that sees `internal` can retry against a registry that still
             // knows this endpoint, under the device id it drove before this
-            // rekey was ever attempted.
+            // rekey was ever attempted. If even that wiring fails the endpoint is
+            // left `unwired`, which the reconcile reports and retries.
             try {
-                live.unwatch = watchCommands(
-                    live.endpoint,
-                    { indigoDeviceId: fromDeviceId, role: live.role, publishedAs: live.publishedAs },
-                    this.options.emit,
-                    this.#log,
-                    this.countdownHooksFor(live.publishedAs, fromDeviceId),
-                );
+                this.rewatchUnder(live, fromDeviceId);
             } catch (restoreError) {
                 this.#log(
-                    `Endpoint ${fromDeviceId}: could not re-wire its original command watcher either: ` +
-                        describeErrorWithStack(restoreError),
+                    `Endpoint ${fromDeviceId}: could not re-wire its original command watcher either, so its ` +
+                        `commands reach nobody until it is re-wired: ${describeErrorWithStack(restoreError)}`,
                 );
             }
             this.#log(
@@ -1504,9 +1512,10 @@ export class EndpointRegistry {
         );
     }
 
-    /** Re-wire a live endpoint's command watcher under `indigoDeviceId`. Throws if the wiring does. */
+    /** Re-wire a live endpoint's command watcher under `indigoDeviceId`. Throws if the wiring does (`unwired` stays set). */
     private rewatchUnder(live: LiveEndpoint, indigoDeviceId: number): void {
         live.unwatch();
+        live.unwired = true;
         live.unwatch = watchCommands(
             live.endpoint,
             { indigoDeviceId, role: live.role, publishedAs: live.publishedAs },
@@ -1514,14 +1523,83 @@ export class EndpointRegistry {
             this.#log,
             this.countdownHooksFor(live.publishedAs, indigoDeviceId),
         );
+        live.unwired = false;
+    }
+
+    /** Try to re-wire every tracked endpoint whose watcher is not wired (the touched one only, if given). */
+    private healWiring(only?: LiveEndpoint): void {
+        for (const [indigoDeviceId, live] of this.#live) {
+            if (live.unwired !== true || (only !== undefined && live !== only)) {
+                continue;
+            }
+            try {
+                this.rewatchUnder(live, indigoDeviceId);
+                this.#log(`Endpoint ${indigoDeviceId} (${live.publishedAs}): its command watcher is wired again`);
+            } catch (error) {
+                this.#log(
+                    `Endpoint ${indigoDeviceId} (${live.publishedAs}): its command watcher still cannot be wired: ` +
+                        describeErrorWithStack(error),
+                );
+            }
+        }
+    }
+
+    /**
+     * Put an entry on the failure list for every tracked endpoint whose command watcher is not wired:
+     * it is published, but taps on it reach nobody, and nothing else would say so. Not counted as an
+     * operation failure; it replaces (and keeps the reason of) an earlier entry for the same identity.
+     */
+    private noteUnwired(): void {
+        for (const [indigoDeviceId, live] of this.#live) {
+            if (live.unwired !== true) {
+                continue;
+            }
+            const earlier = this.#failures.get(live.publishedAs);
+            this.recordFailure(
+                { indigoDeviceId, label: live.label, role: live.role, publishedAs: live.publishedAs },
+                FailureStage.rekey,
+                new Error(
+                    "the accessory is published, but its command watcher is not wired, so its commands do not " +
+                        "reach Indigo until it is re-wired (it is retried at every attach)" +
+                        (earlier === undefined ? "" : ` (after: ${earlier.reason})`),
+                ),
+                true,
+            );
+        }
+    }
+
+    /**
+     * The rekeys that landed in this pass that would have to be rolled back, innermost first, to make
+     * `key` free; `undefined` if that is impossible (a holder that is not a landed rekey, or too deep).
+     * Pure: decided BEFORE anything is re-wired, so a chain that cannot be undone disturbs nothing.
+     */
+    private planRollbacks(
+        key: number,
+        landed: { spec: EndpointSpec; fromDeviceId: number; live: LiveEndpoint }[],
+        budget: { left: number },
+    ): { spec: EndpointSpec; fromDeviceId: number; live: LiveEndpoint }[] | undefined {
+        const holder = this.#live.get(key);
+        if (holder === undefined) {
+            return [];
+        }
+        const rekey = landed.find(r => r.live === holder && r.spec.indigoDeviceId === key);
+        if (rekey === undefined || budget.left <= 0) {
+            return undefined;
+        }
+        budget.left -= 1;
+        const inner = this.planRollbacks(rekey.fromDeviceId, landed, budget);
+        return inner === undefined ? undefined : [...inner, rekey];
     }
 
     /**
      * Make `key` free in `#live` WITHOUT destroying anything: if a rekey that landed in this pass
-     * holds it, roll that rekey back to its own source key (recursively freeing that key first).
-     * Returns whether the key is now free; `rolledBack` collects the rekeys it undid. A step that
-     * cannot be undone (its re-wiring throws) stops the chain and returns false, leaving every
-     * endpoint tracked and wired (a failed rollback re-wires the endpoint where it was).
+     * holds it, roll that rekey back to its own source key (first freeing that key the same way).
+     * The whole chain is checked ({@link planRollbacks}) before any endpoint is re-wired, so a chain
+     * that cannot be undone leaves everything as it was. A re-wiring that fails PART-WAY cannot be
+     * predicted: the endpoint is re-wired where it was (marked `unwired` if that fails too, which
+     * {@link noteUnwired} then reports), rollbacks already done stay done and are returned in
+     * `rolledBack` for the caller to report, and the result is false. Withdrawing an accessory therefore
+     * needs two independent wiring failures in one pass.
      */
     private freeKey(
         key: number,
@@ -1529,39 +1607,34 @@ export class EndpointRegistry {
         rolledBack: { spec: EndpointSpec; fromDeviceId: number; live: LiveEndpoint }[],
         budget: { left: number },
     ): boolean {
-        const holder = this.#live.get(key);
-        if (holder === undefined) {
-            return true;
-        }
-        const rekey = landed.find(r => r.live === holder && r.spec.indigoDeviceId === key);
-        if (rekey === undefined || budget.left <= 0) {
+        const plan = this.planRollbacks(key, landed, budget);
+        if (plan === undefined) {
             return false;
         }
-        budget.left -= 1;
-        if (!this.freeKey(rekey.fromDeviceId, landed, rolledBack, budget)) {
-            return false;
-        }
-        try {
-            this.rewatchUnder(rekey.live, rekey.fromDeviceId);
-        } catch (error) {
-            this.#log(
-                `Endpoint ${key}: rolling its rekey back to device ${rekey.fromDeviceId} failed: ` +
-                    describeErrorWithStack(error),
-            );
+        for (const rekey of plan) {
+            const at = rekey.spec.indigoDeviceId;
             try {
-                this.rewatchUnder(rekey.live, key);
-            } catch (restoreError) {
+                this.rewatchUnder(rekey.live, rekey.fromDeviceId);
+            } catch (error) {
                 this.#log(
-                    `Endpoint ${key}: could not re-wire its watcher where it was either: ` +
-                        describeErrorWithStack(restoreError),
+                    `Endpoint ${at}: rolling its rekey back to device ${rekey.fromDeviceId} failed: ` +
+                        describeErrorWithStack(error),
                 );
+                try {
+                    this.rewatchUnder(rekey.live, at);
+                } catch (restoreError) {
+                    this.#log(
+                        `Endpoint ${at}: could not re-wire its watcher where it was either: ` +
+                            describeErrorWithStack(restoreError),
+                    );
+                }
+                return false;
             }
-            return false;
+            this.#live.delete(at);
+            this.#live.set(rekey.fromDeviceId, rekey.live);
+            landed.splice(landed.indexOf(rekey), 1);
+            rolledBack.push(rekey);
         }
-        this.#live.delete(key);
-        this.#live.set(rekey.fromDeviceId, rekey.live);
-        landed.splice(landed.indexOf(rekey), 1);
-        rolledBack.push(rekey);
         return true;
     }
 
@@ -1622,13 +1695,14 @@ export class EndpointRegistry {
         try {
             await live.endpoint.close();
         } catch (error) {
-            live.unwatch = watchCommands(
-                live.endpoint,
-                { indigoDeviceId, role: live.role, publishedAs: live.publishedAs },
-                this.options.emit,
-                this.#log,
-                this.countdownHooksFor(live.publishedAs, indigoDeviceId),
-            );
+            try {
+                this.rewatchUnder(live, indigoDeviceId);
+            } catch (restoreError) {
+                this.#log(
+                    `Endpoint ${indigoDeviceId}: could not re-wire its command watcher after the failed close ` +
+                        `either: ${describeErrorWithStack(restoreError)}`,
+                );
+            }
             this.#log(
                 `Endpoint ${indigoDeviceId} failed to close; registry and Matter tree may disagree: ` +
                     describeErrorWithStack(error),

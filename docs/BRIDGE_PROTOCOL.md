@@ -1069,7 +1069,10 @@ and is still never repaired. Each entry is a `DriftEntry`:
   first (also a `rekey` entry, `live: true`: ADR-0011, a rekey closes nothing). Only when a rollback step
   itself fails is the accessory withdrawn from the Matter tree like an un-export, `live: false`, and it
   returns at the next attach under the same number; if even that close fails the entry says the accessory
-  is still published and untracked, `live: true`) and `remove` (`close()`
+  is still published and untracked, `live: true`. The same stage also reports an accessory that is
+  published and tracked but whose command watcher could not be (re-)wired, `live: true`, with a `reason`
+  saying its commands do not reach Indigo until it is re-wired: the node retries the wiring first at every
+  later attach and at any `upsert_endpoint` for it, and keeps the entry until that works) and `remove` (`close()`
   failed; the endpoint is still published). A client must tolerate a `stage` it does not know.
 
   The list is **current, not historical**: a reconcile that reaches mutation replaces it (a refused

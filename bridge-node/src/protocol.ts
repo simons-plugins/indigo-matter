@@ -361,6 +361,10 @@ export const FailureStage = {
      * to make room (also `rekey`, `live` true). Only when no rollback can make room is the accessory
      * withdrawn like an un-export (`live` false; it returns at the next attach); if even that close fails
      * the entry says the accessory is still published but untracked (`live` true, in `reason`).
+     * Also used when an accessory is published and tracked but its command watcher could not be
+     * (re-)wired (`live` true, `reason` says its commands do not reach Indigo until it is re-wired); the
+     * node retries that at every attach and `upsert_endpoint` that touches it, and the entry stays until
+     * it works.
      */
     rekey: "rekey",
     /** `close()` failed; the endpoint is still published. */

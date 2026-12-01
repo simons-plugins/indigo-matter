@@ -67,14 +67,21 @@ failed, and needs no protocol version bump that would halt export on every insta
   holds that key, that rekey is rolled back to its own source first (recursively), so a healthy accessory
   is never sacrificed for another's failure. A failure of a rekey's trailing update leaves the rekey
   applied.
-* **Withdrawal is the last resort, and it has a cost.** Only when a rollback step itself fails (two
-  independent wiring failures) is the accessory withdrawn from the tree through the same teardown an
+* **Withdrawal is the last resort, and it has a cost.** The whole rollback chain is checked for
+  feasibility before any endpoint is re-wired, so a chain that cannot be undone disturbs nothing. A
+  re-wiring that fails part-way cannot be predicted: rollbacks already done stay done (and are reported),
+  so withdrawal needs two independent wiring failures in one pass, and an accessory may be rolled back
+  although another is then withdrawn anyway. Only then is the accessory withdrawn from the tree through the same teardown an
   un-export uses; its identity stays in the map as orphaned, so the next attach recreates it under the
   same number. This contradicts ADR-0011's promise for that accessory: it loses its room and its
   automations in every ecosystem even though its number returns. It is still chosen over leaving the
   endpoint in the tree: an endpoint that no device id tracks is published to every ecosystem but can
   never receive a command or a state, so it would look alive and be dead. If the withdrawal's close also
   fails, the entry says the accessory is still published and untracked.
+* **An accessory whose command watcher cannot be wired is never silent.** If a re-wire (including the
+  restore of a failed one) fails, the endpoint stays tracked but is flagged unwired: it gets a `rekey`
+  entry (`live: true`, saying its commands do not reach Indigo), every later attach and upsert re-wires it
+  first, and the entry is cleared only when that works.
 * **A broken bridge must not read as N broken devices.** After the first failure and at the end the
   registry checks the aggregator endpoint's lifecycle (matter.js 0.18 `isGone`/`isReady`) and fails the
   whole attach with `internal` naming the cause when it is unhealthy; and a reconcile that attempted at
