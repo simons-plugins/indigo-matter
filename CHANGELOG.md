@@ -3,6 +3,26 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.9 — Fabric label and storage-lock messages tell the truth
+
+- The plugin used to log `fabric label set to "Indigo" (was server default)` on every
+  connection, whether or not anything changed, and it re-sent the label every time. It now reads
+  the label from matter-server first and sends nothing when it already matches. When it does
+  change the label it reads it back, and logs the real previous value. If matter-server accepts
+  the request but keeps its old label (for example because it was started with
+  `--default-fabric-label`, or another connection owns it), the plugin now warns once for each label
+  matter-server keeps, instead of claiming success. An older matter-server that cannot report its label is still sent
+  the label, with nothing logged beyond the debug log. A label matter-server refused is not
+  re-sent on later connects until the preference changes or the plugin restarts. When the label
+  cannot be read on a connect (timeout, lost connection), nothing is sent on that connect.
+  (issue #397)
+- When matter-server fails to start because its storage is locked, the Event Log message used to
+  say the pid file was missing even when it was not, because it looked in the wrong folder.
+  It now reads the lock files in the storage subfolders (`config/`, `server-1-fff1/` and so on),
+  names the folder when different folders disagree, and says "could not be read" instead of
+  "missing" when a pid file exists but cannot be opened. It also names folders it could not
+  read, folders that hold a lock with no recorded owner, and says so when the storage folder
+  could not be listed. (issue #397)
 ## 2026.39.8 — A restart no longer moves "last successful communication" on an unreachable device with settings
 
 - A device that has a setting state (for example a plug with StartUpOnOff) and whose Matter node

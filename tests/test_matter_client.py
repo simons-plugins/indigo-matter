@@ -890,3 +890,35 @@ def test_open_commissioning_window_surfaces_a_protocol_error_with_code_intact(mo
         await client.close()
         task.cancel()
     run(scenario())
+
+
+def test_get_fabric_label_sends_the_argless_command_and_returns_the_result_object(mock_logger):
+    # #397: server_info has no fabric_label; this command is how it is read.
+    async def scenario():
+        fake = FakeWebSocket(responder=scripted_responder(
+            {protocol.CMD_GET_FABRIC_LABEL: {"fabric_label": "Indigo"}}))
+        client = _client(mock_logger, fake)
+        task = asyncio.create_task(client.run())
+        await client.wait_connected(timeout=2)
+        result = await client.get_fabric_label()
+        assert protocol.parse_fabric_label(result) == "Indigo"
+        sent = [f for f in fake.sent if f.get(protocol.KEY_COMMAND) == "get_fabric_label"]
+        assert len(sent) == 1 and not sent[0].get("args")
+        await client.close()
+        task.cancel()
+    run(scenario())
+
+
+@pytest.mark.parametrize("code", [9, "9"])
+def test_get_fabric_label_unknown_command_surfaces_as_is_unknown_command(mock_logger, code):
+    async def scenario():
+        fake = FakeWebSocket(responder=error_responder(protocol.CMD_GET_FABRIC_LABEL, code, "Unknown command"))
+        client = _client(mock_logger, fake)
+        task = asyncio.create_task(client.run())
+        await client.wait_connected(timeout=2)
+        with pytest.raises(protocol.ProtocolError) as exc_info:
+            await client.get_fabric_label()
+        assert protocol.is_unknown_command(exc_info.value)
+        await client.close()
+        task.cancel()
+    run(scenario())

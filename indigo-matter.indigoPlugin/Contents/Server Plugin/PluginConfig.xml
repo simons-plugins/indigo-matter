@@ -150,8 +150,10 @@
         <Label>Fabric label:</Label>
         <Description>How this Indigo controller is named on your Matter devices —
             it's what other ecosystems' apps show in their "connected services" /
-            admin lists. Applied on every connect; renames existing devices too.
-            Max 32 characters; blank resets to Indigo.</Description>
+            admin lists. Checked on every connect and changed only when matter-server's
+            label differs (this renames it on existing devices too). If matter-server
+            keeps its own label, the Event Log says so. Max 32 characters; blank resets
+            to Indigo.</Description>
     </Field>
     <Field id="verboseLogging" type="checkbox" defaultValue="false">
         <Label>Verbose Matter logging:</Label>
