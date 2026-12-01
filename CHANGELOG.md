@@ -3,16 +3,6 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
-## 2026.39.10 — Bridge reconcile keeps going past one failing device; flaky countdown test fixed
-
-- Bridge node source change, not yet published: in an attach reconcile, one device whose create or
-  update failed used to stop the loop, so every later device was never attempted. Each device is
-  now attempted, and the failure names the device(s) that failed. This reaches no install until a
-  bridge-node release is published and the pin bumped. (issue #379)
-- Tests only: the countdown test "a plugin-only reattach while the countdown timer is still
-  running" no longer waits for a real 5 s expiry in the same test, which could fail on a slow
-  runner. (issue #404)
-
 ## 2026.39.9 — Fabric label and storage-lock messages tell the truth
 
 - The plugin used to log `fabric label set to "Indigo" (was server default)` on every
