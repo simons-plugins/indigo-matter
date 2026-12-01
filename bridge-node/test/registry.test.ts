@@ -3066,7 +3066,8 @@ describe("onOff commands (§4.2, §7, #143, #201)", () => {
 
     it("a running countdown's own expiry emits off exactly once (#201)", async () => {
         // #timedOnTick's own `await this.off()` runs with the timer's bare
-        // callback context (OnOffServer.js:163, no trailing context argument),
+        // reactor context (our periodicReactorTimer, #404; stock used
+        // this.callback at OnOffServer.js:163; either way no trailing context argument),
         // which is why on()/off() cannot be guarded on isEcosystemChange —
         // see the IndigoOnOffServer class doc.
         const h = await harness();
@@ -3677,6 +3678,121 @@ describe("a countdown across a node restart (issue #203)", () => {
         }
     });
 
+    // #404 — matter.js queues a countdown tick that fires while an earlier one is still running or waiting
+    // for the onOff lock, and (stock) runs it after the expiring tick has already stopped the timer. That
+    // late tick read onTime 0 and called off() again; ours emits to Indigo on every off(), so Indigo got the
+    // turn-off more than once. Holding the lock across the expiry makes the queueing deterministic.
+    describe("a countdown ending while the node is held up (#404)", () => {
+        const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+        /** Hold the onOff behaviour's transaction lock for `ms`, as any other transaction on it would. */
+        async function holdOnOffLock(h: Harness, endpoint: Endpoint, ms: number): Promise<void> {
+            await endpoint.act(async agent => {
+                const behavior = agent.get(OnOffLighting);
+                await behavior.context.transaction.lock(behavior as never);
+                // Guard against a vacuous pass: the countdown must not have expired before we got the
+                // lock (a stalled runner could let the 100 ms tick run first), or nothing is being tested.
+                assert.equal(
+                    onTimeOf(endpoint),
+                    1,
+                    "the lock was taken only after the countdown had already ticked: the run tests nothing",
+                );
+                assert.deepEqual(h.commands, [], "an off was already sent before the lock was taken: the run tests nothing");
+                await pause(ms);
+            });
+        }
+
+        for (const holdMs of [250, 600]) {
+            it(`sends Indigo exactly one off when the lock is held ${holdMs} ms across the expiry`, async () => {
+                const h = await harness();
+                try {
+                    await h.registry.reconcile([on(1)], false);
+                    h.recordIdentities();
+                    await h.registry.setState(1, { onOff: true });
+                    await startCountdown(part(h, 1), 1); // one tick, 100 ms
+                    h.commands.length = 0;
+                    await holdOnOffLock(h, part(h, 1), holdMs);
+                    await waitFor(() => h.commands.length > 0, 3000);
+                    // Any late tick has had its chance by now (~500 ms is five timer intervals).
+                    await pause(500);
+                    assert.deepEqual(
+                        h.commands,
+                        [{ indigoDeviceId: 1, command: "onOff", args: { value: false } }],
+                        "one turn-off for one countdown, however many ticks were queued behind the lock",
+                    );
+                    assert.equal(markerOf(h, 1), undefined, "a natural end clears the marker");
+                } finally {
+                    await h.close();
+                }
+            });
+        }
+
+        // The tests below start the countdown while the onOff ATTRIBUTE still reads off (the timer running
+        // before Indigo has confirmed the on). That is the only state in which stock `#stopHeldTimer`
+        // does not mask a mistake in the copied tick body.
+        const offsSent = (h: Harness): number =>
+            h.commands.filter(c => c.command === "onOff" && (c.args as { value?: unknown }).value === false).length;
+
+        it("expiry with the attribute still off sends exactly one off and stops the timer", async () => {
+            const h = await harness();
+            try {
+                await h.registry.reconcile([off(1)], false);
+                h.recordIdentities();
+                await startCountdown(part(h, 1), 1);
+                await waitFor(() => offsSent(h) > 0, 3000);
+                await pause(500); // five timer intervals: a timer left running would have ticked again
+                assert.equal(offsSent(h), 1, "one turn-off for one countdown");
+            } finally {
+                await h.close();
+            }
+        });
+
+        it("a controller writing OnTime 0xFFFF during such a countdown holds: no off is sent", async () => {
+            const h = await harness();
+            try {
+                await h.registry.reconcile([off(1)], false);
+                h.recordIdentities();
+                await startCountdown(part(h, 1), 20);
+                await part(h, 1).set({ onOff: { onTime: 0xffff } } as never);
+                await pause(400);
+                assert.equal(onTimeOf(part(h, 1)), 0xffff, "a hold stays a hold");
+                assert.equal(offsSent(h), 0, "a held light is never switched off");
+            } finally {
+                await h.close();
+            }
+        });
+
+        it("expiry resets offWaitTime to 0 when the countdown started with a non-zero offWaitTime", async () => {
+            const h = await harness();
+            try {
+                await h.registry.reconcile([off(1)], false);
+                h.recordIdentities();
+                await part(h, 1).act(agent =>
+                    agent
+                        .get(OnOffLighting)
+                        .onWithTimedOff({ onOffControl: { acceptOnlyWhenOn: false }, onTime: 2, offWaitTime: 50 }),
+                );
+                await waitFor(() => offsSent(h) > 0, 3000);
+                assert.equal(offsSent(h), 1);
+                assert.equal((part(h, 1).stateOf("onOff") as Record<string, unknown>).offWaitTime, 0);
+            } finally {
+                await h.close();
+            }
+        });
+
+        it("closing the node mid-countdown sends nothing afterwards", async () => {
+            const h = await harness();
+            await h.registry.reconcile([on(1)], false);
+            h.recordIdentities();
+            await h.registry.setState(1, { onOff: true });
+            await startCountdown(part(h, 1), 5); // 500 ms
+            h.commands.length = 0;
+            await h.close();
+            await pause(900); // well past the would-be expiry
+            assert.deepEqual(h.commands, [], "a closed endpoint's timer must not fire");
+        });
+    });
+
     describe("a controller writing OnTime mid-countdown (I1)", () => {
         // A write stops matter.js's timer for 0 and 0xFFFF (`#stopHeldTimer`) and re-targets a running one
         // for any other value. Either way the marker must follow, or a later reattach/restart acts on a
@@ -3906,6 +4022,7 @@ describe("a countdown across a node restart (issue #203)", () => {
             await startCountdown(endpoint, 3);
             assert.ok(markerOf(h, 1) !== undefined);
             await waitFor(() => markerOf(h, 1) === undefined, 3000);
+            assert.equal(markerOf(h, 1), undefined, "expiry");
         } finally {
             await h.close();
         }
