@@ -1778,15 +1778,16 @@ def test_fabric_label_set_when_server_differs(plug):
 def test_fabric_label_differing_logs_the_true_previous_value(plug):
     plug.matter = LabelMatter("HomeAssistant")
     asyncio.run(plug._resync())
-    assert ['fabric label set to "Indigo" (was HomeAssistant)'] == [
+    assert ['fabric label set to "Indigo" (was "HomeAssistant")'] == [
         t for t in _info_texts(plug) if "fabric label" in t]
     assert _label_warnings(plug) == []
 
 
 def test_fabric_label_not_resent_when_already_correct(plug):
     # set_default_fabric_label pushes UpdateFabricLabel to every node — don't
-    # spam per-device writes on every reconnect when nothing changed. Make the
-    # set FATAL so a regression raises instead of being absorbed by the broad except.
+    # spam per-device writes on every reconnect when nothing changed. The set raises
+    # AssertionError, but the broad except absorbs it, so that alone proves nothing:
+    # assert_not_called() below is what catches a regression.
     plug.matter = LabelMatter("Indigo")
     plug.matter.set_default_fabric_label = AsyncMock(side_effect=AssertionError("set must not be sent"))
     asyncio.run(plug._resync())
@@ -1819,6 +1820,7 @@ def test_fabric_label_accepted_but_not_applied_warns_once_across_connects(plug):
     plug.matter = LabelMatter("HomeAssistant", applies=False)
     asyncio.run(plug._resync())
     asyncio.run(plug._resync())
+    assert plug.matter.label_calls == ["Indigo"]          # refused once, not re-sent on the next connect
     warnings = _label_warnings(plug)
     assert len(warnings) == 1
     assert '"HomeAssistant"' in warnings[0] and "--default-fabric-label" in warnings[0]
@@ -1833,6 +1835,81 @@ def test_fabric_label_not_applied_warns_again_for_a_different_observed_label(plu
     plug.matter.label = "Other"
     asyncio.run(plug._resync())
     assert len(_label_warnings(plug)) == 2
+    assert plug.matter.label_calls == ["Indigo", "Indigo"]
+
+
+def test_fabric_label_changed_preference_rearms_the_attempt_and_the_warning(plug):
+    plug.matter = LabelMatter("HomeAssistant", applies=False)
+    asyncio.run(plug._resync())
+    asyncio.run(plug._resync())
+    plug.pluginPrefs = _IndigoDict({"fabricLabel": "Castle"})
+    asyncio.run(plug._resync())
+    asyncio.run(plug._resync())
+    assert plug.matter.label_calls == ["Indigo", "Castle"]
+    warnings = _label_warnings(plug)
+    assert len(warnings) == 2 and '"Castle"' in warnings[1]
+
+
+def test_fabric_label_blind_set_is_retried_until_one_succeeds(plug):
+    # The once-per-run flag is spent only by a set that returned successfully.
+    class OddAndFailing(LabelMatter):
+        fail = True
+
+        async def get_fabric_label(self):
+            return None
+
+        async def set_default_fabric_label(self, label):
+            self.label_calls.append(label)
+            if self.fail:
+                raise RuntimeError("boom")
+
+    plug.matter = OddAndFailing("HomeAssistant")
+    asyncio.run(plug._resync())
+    assert plug._fabric_label_blind_set_done is False
+    plug.matter.fail = False
+    asyncio.run(plug._resync())
+    asyncio.run(plug._resync())
+    assert plug.matter.label_calls == ["Indigo", "Indigo"]   # failed, retried OK, then not again
+    assert plug._fabric_label_blind_set_done is True
+    assert plug.device_sync.reconcile_all.call_count == 3
+
+
+def test_fabric_label_coding_error_in_read_does_not_block_reconcile_and_is_findable(plug):
+    class Broken(LabelMatter):
+        async def get_fabric_label(self):
+            raise AttributeError("no such attribute")
+
+    plug.matter = Broken("HomeAssistant")
+    asyncio.run(plug._resync())
+    plug.device_sync.reconcile_all.assert_called_once()
+    assert plug.matter.label_calls == []
+    calls = [c for c in plug.logger.debug.call_args_list if "AttributeError" in str(c)]
+    assert calls and calls[0].kwargs.get("exc_info") is True
+
+
+def test_fabric_label_set_failure_debug_carries_type_and_exc_info(plug):
+    class BadSet(LabelMatter):
+        async def set_default_fabric_label(self, label):
+            raise ValueError("bad")
+
+    plug.matter = BadSet("HomeAssistant")
+    asyncio.run(plug._resync())
+    calls = [c for c in plug.logger.debug.call_args_list if "could not set fabric label" in str(c)]
+    assert calls and calls[0].kwargs.get("exc_info") is True and "ValueError" in str(calls[0])
+
+
+def test_fabric_label_state_fixture_matches_what_init_creates(plug, plugin_mod):
+    # The plug fixture bypasses __init__ and sets the label state by hand; this fails when
+    # __init__ gains, loses or renames one of those attributes and the fixture is not updated.
+    import ast
+    import inspect
+    import textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(plugin_mod.Plugin.__init__)))
+    assigned = {node.attr for node in ast.walk(tree)
+                if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
+                and isinstance(node.value, ast.Name) and node.value.id == "self"
+                and node.attr.startswith("_fabric_label")}
+    assert assigned and assigned == {k for k in vars(plug) if k.startswith("_fabric_label")}
 
 
 def test_fabric_label_unknown_command_falls_back_to_old_behaviour(plug):
@@ -3609,7 +3686,8 @@ def test_drift_through_the_real_handshake(plug):
 
     async def scenario():
         fake = FakeWebSocket(server_info=REAL_SERVER_INFO,
-                             responder=scripted_responder({}))
+                             responder=scripted_responder({"get_fabric_label": {"fabric_label": "Indigo"},
+                                                        "start_listening": [], "get_nodes": []}))
         plug.server_process = Mock()
         client = MatterClient(Protocol(), Mock(), {}, connect=lambda uri: returns(fake), on_connect=plug._resync)
         plug.matter = client

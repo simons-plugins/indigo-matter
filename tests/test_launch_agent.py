@@ -2015,9 +2015,10 @@ def test_storage_lock_matter_pid_missing(tmp_path, mock_logger):
     now = 2_000_000_000.0
     agent, runner = _diag_agent(tmp_path, mock_logger, now=now, ps_stdout="")
     _write_err_log(agent, _storage_lock_line(now - 1, pid=606) + "\n")
-    # deliberately no _write_lock() call — matter.pid does not exist
+    # deliberately no _write_lock() call — neither matter.lock nor matter.pid exists
     cause = agent.describe_fatal_cause()
-    assert "matter.pid is missing or unparseable" in cause.message
+    assert "no lock or pid file was found" in cause.message
+    assert "missing" not in cause.message
     assert "Restart the Matter controller" in cause.message
     assert "reboot" not in cause.message.lower()
 
@@ -2081,11 +2082,57 @@ def test_storage_lock_subfolders_agreeing_on_one_pid_describe_it_once(tmp_path, 
     assert "separately named" not in message
 
 
-def test_storage_lock_no_pid_file_anywhere_still_says_missing(tmp_path, mock_logger):
+def test_storage_lock_nothing_found_anywhere_says_so_not_missing(tmp_path, mock_logger):
     agent, _runner = _lock_cause(tmp_path, mock_logger)
     os.makedirs(os.path.join(agent.storage_path, "config"))
     message = agent.describe_fatal_cause().message
-    assert "matter.pid is missing or unparseable" in message
+    assert "no lock or pid file was found in the storage folder or its subfolders" in message
+    assert "missing" not in message
+    assert "Restart the Matter controller" in message
+
+
+def test_storage_lock_listing_failure_is_not_reported_as_a_missing_pid(tmp_path, mock_logger, monkeypatch):
+    agent, _runner = _lock_cause(tmp_path, mock_logger)
+    real_listdir = os.listdir
+
+    def _deny(path, *a, **k):
+        if path == agent.storage_path:
+            raise PermissionError(13, "Permission denied")
+        return real_listdir(path, *a, **k)
+
+    monkeypatch.setattr(os, "listdir", _deny)
+    message = agent.describe_fatal_cause().message
+    assert "could not be listed" in message and "Permission denied" in message
+    assert "could not be looked up" in message
+    assert "missing" not in message
+    assert "Restart the Matter controller" in message
+
+
+@pytest.mark.parametrize("content", [b"not-a-pid\n", b"\xff\xfe\x00\x80garbage"])
+def test_storage_lock_unparseable_pid_is_missing_or_unparseable_not_unreadable(tmp_path, mock_logger, content):
+    agent, _runner = _lock_cause(tmp_path, mock_logger, fatal_pid=606)
+    _lock, pid_file = _write_lock(os.path.join(agent.storage_path, "config"), 606)
+    with open(pid_file, "wb") as handle:
+        handle.write(content)
+    message = agent.describe_fatal_cause().message
+    assert "missing or unparseable" in message
+    assert "config/" in message
+    assert "could not be read" not in message
+    assert "pid 0" not in message
+
+
+def test_storage_lock_ownerless_folder_beside_a_valid_one_is_named_and_not_one_owner(tmp_path, mock_logger):
+    agent, runner = _lock_cause(tmp_path, mock_logger, fatal_pid=606)
+    config = os.path.join(agent.storage_path, "config")
+    os.makedirs(config)
+    with open(os.path.join(config, "matter.lock"), "w", encoding="utf-8"):
+        pass  # a lock with no matter.pid
+    _write_lock(os.path.join(agent.storage_path, "vendors"), 606)
+    runner.ps_stdout = _our_command(agent) + "\n"
+    message = agent.describe_fatal_cause().message
+    assert "do not give one clear owner" in message
+    assert "config/: matter.pid is missing or unparseable" in message
+    assert "vendors/" in message and "pid 606" in message
     assert "Restart the Matter controller" in message
 
 

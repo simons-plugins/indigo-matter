@@ -572,11 +572,14 @@ class LaunchAgent:
         ``matter.lock``/``matter.pid`` only in subfolders of the storage root
         (``config/``, ``server-1-fff1/``, ``vendors/``, ``certificates/``), never
         at the root itself. The FATAL line names no directory, so every directory
-        :meth:`_lock_candidate_dirs` returns (the root and one level down — the same
+        :meth:`_scan_lock_dirs` returns (the root and one level down — the same
         set :meth:`clear_stale_storage_locks` sweeps) that holds either file is
         read. Folders agreeing on one pid are described once; different pids are
         each named with their folder; a folder whose matter.pid could not be read is
-        said to be unreadable, never "missing".
+        said to be unreadable, never "missing"; a folder with a lock but no usable
+        pid is named as having none and stops the "one clear owner" description; a
+        storage folder that could not be listed is said so rather than reported as
+        a missing pid file.
 
         :meth:`clear_stale_storage_locks` already clears this automatically on
         start/restart; this text is for when a human ends up looking anyway (that
@@ -589,9 +592,11 @@ class LaunchAgent:
         remedy = "Use Plugins ▸ Matter ▸ Restart the Matter controller to clear it."
         fatal_match = _STORAGE_LOCK_PID_RE.search(fatal_line)
         fatal_pid = int(fatal_match.group(1)) if fatal_match else None
+        dirs, listing_error = self._scan_lock_dirs()
         holders: dict[int, list[str]] = {}
         unreadable_dirs: list[str] = []
-        for directory in self._lock_candidate_dirs():
+        ownerless_dirs: list[str] = []
+        for directory in dirs:
             pid_path = os.path.join(directory, MATTER_PID_FILENAME)
             if not (self._exists(os.path.join(directory, MATTER_LOCK_FILENAME)) or self._exists(pid_path)):
                 continue
@@ -600,17 +605,26 @@ class LaunchAgent:
             matter_pid, unreadable = self._read_matter_pid(pid_path)
             if unreadable:
                 unreadable_dirs.append(label)
-            elif matter_pid is not None:
+            elif matter_pid is None:
+                ownerless_dirs.append(label)
+            else:
                 holders.setdefault(matter_pid, []).append(label)
         if not holders:
-            if unreadable_dirs:
+            if listing_error is not None and not unreadable_dirs and not ownerless_dirs:
+                return (f"{fatal_line} — the storage folder could not be listed ({listing_error}), so "
+                        f"the lock's owner could not be looked up. {remedy}")
+            if unreadable_dirs and not ownerless_dirs and listing_error is None:
                 where = f" in {', '.join(unreadable_dirs)}" if unreadable_dirs != ["the storage root"] else ""
                 return (f"{fatal_line} — matter.pid{where} could not be read, so this plugin cannot "
                         f"tell who currently holds the storage lock. {remedy}")
-            return (f"{fatal_line} — matter.pid is missing or unparseable, so the lock's "
-                    f"current owner cannot be identified (matter.js itself treats a "
-                    f"missing pid file as stale). {remedy}")
-        if len(holders) == 1 and not unreadable_dirs:
+            if not unreadable_dirs and not ownerless_dirs:  # listing_error is None here
+                return (f"{fatal_line} — no lock or pid file was found in the storage folder or its "
+                        f"subfolders, so the lock's current owner cannot be identified. {remedy}")
+            if not unreadable_dirs and listing_error is None:
+                return (f"{fatal_line} — matter.pid is missing or unparseable in "
+                        f"{', '.join(ownerless_dirs)}, so the lock's current owner cannot be identified "
+                        f"(matter.js itself treats a missing pid file as stale). {remedy}")
+        if len(holders) == 1 and not unreadable_dirs and not ownerless_dirs:
             matter_pid = next(iter(holders))
             description = self._describe_storage_lock_holder(matter_pid) + "."
         else:
@@ -618,6 +632,10 @@ class LaunchAgent:
                        for pid, labels in holders.items()]
             if unreadable_dirs:
                 clauses.append(f"{', '.join(unreadable_dirs)}: matter.pid could not be read")
+            if ownerless_dirs:
+                clauses.append(f"{', '.join(ownerless_dirs)}: matter.pid is missing or unparseable")
+            if listing_error is not None:
+                clauses.append(f"the storage folder could not be listed ({listing_error})")
             description = "The storage lock files do not give one clear owner — " + "; ".join(clauses) + "."
         if fatal_pid is not None and fatal_pid not in holders:
             description = description[:-1] + f" (the FATAL line separately named pid {fatal_pid})."
@@ -1546,10 +1564,11 @@ class LaunchAgent:
         bootstrap a process that would otherwise lose to a lock nobody living holds.
 
         Walks ``self.storage_path`` itself AND its immediate subdirectories (one
-        level): matter-server keeps its lock at the storage root, but the bridge's
-        tree keeps one per purpose (``config/``, ``certificates/``, ``vendors/``,
-        ``ota/``, ``server-1-fff1/`` and friends), so there is no single fixed
-        location that covers both agents' layouts.
+        level): neither agent keeps a lock at the root. matter-server 1.2.2 and 1.6.1
+        keep theirs in ``config/``, ``server-1-fff1/``, ``vendors/`` and
+        ``certificates/``, and the bridge's tree keeps one per purpose. The root is
+        checked too, and no subfolder name is hardcoded, so one walk covers both
+        agents' layouts.
 
         For each directory holding a ``matter.lock``, ``matter.pid`` decides it:
 
@@ -1619,7 +1638,16 @@ class LaunchAgent:
         return cleared
 
     def _lock_candidate_dirs(self) -> list[str]:
-        """``self.storage_path`` plus its immediate subdirectories.
+        """``self.storage_path`` plus its immediate subdirectories (see :meth:`_scan_lock_dirs`)."""
+        return self._scan_lock_dirs()[0]
+
+    def _scan_lock_dirs(self) -> tuple[list[str], Optional[OSError]]:
+        """``(dirs, listing_error)``: ``self.storage_path`` plus its immediate subdirectories.
+
+        ``listing_error`` is the OSError when the storage folder exists but could not be
+        listed (then ``dirs`` is just the root), else None. A missing folder (first run) is
+        not an error. :meth:`_describe_storage_lock_cause` needs it so a failed listing is
+        not reported as a missing pid file.
 
         One level deep covers both agents' layouts (see
         :meth:`clear_stale_storage_locks`) without hardcoding either one's
@@ -1635,21 +1663,21 @@ class LaunchAgent:
         try:
             entries = os.listdir(self.storage_path)
         except FileNotFoundError:
-            return dirs
+            return dirs, None
         except OSError as exc:
             # PermissionError/NotADirectoryError/EIO etc — narrows the sweep to the
-            # root only, which is exactly where the bridge keeps NONE of its locks.
+            # root only, where neither agent keeps a lock.
             # Must be warned about, not folded into the quiet first-run case, or a
             # broken listdir silently reports the same "0 cleared" as a clean sweep.
             self._warn_listdir_unusable(self.storage_path, exc)
-            return dirs
+            return dirs, exc
         for name in entries:
             path = os.path.join(self.storage_path, name)
             if os.path.islink(path):
                 continue
             if os.path.isdir(path):
                 dirs.append(path)
-        return dirs
+        return dirs, None
 
     def _warn_listdir_unusable(self, path: str, exc: OSError) -> None:
         """Say once per degradation that the storage root could not be listed.

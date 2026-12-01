@@ -101,7 +101,9 @@ def scripted_responder(results: dict) -> Callable[[dict], list]:
     """Build a responder that answers each command with a canned result.
 
     ``results`` maps command name -> result payload (or a callable(frame)->payload).
-    Unknown commands get a ``result: None`` reply so requests never hang.
+    Unknown commands get the error matter-server really answers (measured on 1.6.1, #397):
+    ``{"error_code": 9, "details": "Unknown command: <name>"}``, so requests never hang and a
+    test that forgets to script a command it depends on fails loudly.
     """
     def _respond(frame: dict) -> list:
         command = frame.get(protocol.KEY_COMMAND)
@@ -111,7 +113,8 @@ def scripted_responder(results: dict) -> Callable[[dict], list]:
             if callable(value):
                 value = value(frame)
             return [{protocol.KEY_MESSAGE_ID: mid, protocol.KEY_RESULT: value}]
-        return [{protocol.KEY_MESSAGE_ID: mid, protocol.KEY_RESULT: None}]
+        return [{protocol.KEY_MESSAGE_ID: mid, protocol.KEY_ERROR_CODE: 9,
+                 protocol.KEY_ERROR_DETAILS: f"Unknown command: {command}"}]
     return _respond
 
 

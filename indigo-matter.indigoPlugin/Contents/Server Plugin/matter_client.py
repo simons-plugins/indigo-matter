@@ -54,6 +54,9 @@ ATTRIBUTE_TIMEOUT = 30.0
 # wraps this one and must stay strictly above it — see that constant's
 # docstring for why the ordering matters.
 SHARE_WINDOW_RPC_TIMEOUT = 45.0
+# The fabric-label read/set run on every connect, before the reconcile (#397). The label is
+# cosmetic, so a slow server must not hold the reconcile for the generic 10 s request timeout.
+FABRIC_LABEL_TIMEOUT = 5.0
 
 
 class MatterClient(WsJsonClient):
@@ -330,11 +333,13 @@ class MatterClient(WsJsonClient):
     async def get_fabric_label(self) -> Any:
         """The server's current default fabric label: ``{"fabric_label": <str>}``.
 
-        ``server_info`` does not carry the label (1.2.2 and 1.6.1), so this is how it is read.
+        ``server_info`` does not carry the label (1.2.2 and 1.6.1: both answer this command,
+        neither puts the key in ``server_info``), so this is how it is read.
         """
-        return await self.request(protocol.CMD_GET_FABRIC_LABEL)
+        return await self.request(protocol.CMD_GET_FABRIC_LABEL, timeout=FABRIC_LABEL_TIMEOUT)
 
     async def set_default_fabric_label(self, label: str) -> Any:
         # Persists the label for future commissions AND pushes UpdateFabricLabel
         # to already-commissioned nodes (matter-server calls updateFabricLabel).
-        return await self.request(protocol.CMD_SET_FABRIC_LABEL, {"label": label})
+        return await self.request(protocol.CMD_SET_FABRIC_LABEL, {"label": label},
+                                  timeout=FABRIC_LABEL_TIMEOUT)

@@ -78,8 +78,9 @@ CMD_WRITE_ATTR = "write_attribute"
 CMD_DEVICE = "device_command"            # invoke a cluster command
 CMD_START_LISTENING = "start_listening"
 CMD_SET_FABRIC_LABEL = "set_default_fabric_label"  # persists + pushes UpdateFabricLabel to nodes
-# No args; answers {"fabric_label": <str>}. Measured on 1.6.1 (#397): server_info carries NO
-# fabric_label key, so this command is the only way to read the label back.
+# No args; answers {"fabric_label": <str>}. Present on matter-server 1.2.2 (read in its source)
+# and 1.6.1 (measured, #397); server_info lacks the fabric_label key on both, so this command
+# is the only way to read the label back.
 CMD_GET_FABRIC_LABEL = "get_fabric_label"
 KEY_FABRIC_LABEL = "fabric_label"
 
@@ -103,13 +104,13 @@ KEY_FABRIC_LABEL = "fabric_label"
 # ``available`` check gives, rather than the generic "a window may already be
 # open" guess every other refusal code gets.
 ERR_NODE_NOT_EXISTS = 5
-# InvalidCommand: what a server answers to a command it does not know. Measured on 1.6.1
-# (#397): {"error_code": 9, "details": "Unknown command: <name>"}. Used only to tell
-# "get_fabric_label unsupported" from every other failure; what a server OLDER than 1.6.1
-# answers was not observed.
-ERR_INVALID_COMMAND = 9
 ERR_NODE_NOT_READY = 3
 ERR_NODE_NOT_RESOLVING = 4
+# InvalidCommand: what a server answers to a command it does not know. Measured on 1.6.1
+# (#397): {"error_code": 9, "details": "Unknown command: <name>"}. Used only to tell
+# "get_fabric_label unsupported" from every other failure. Both 1.2.2 and 1.6.1 have that
+# command, so this path is for servers older than 1.2.2, whose answer was not observed.
+ERR_INVALID_COMMAND = 9
 
 # device_command argument keys (the most contested names — see module docstring)
 ARG_NODE_ID = "node_id"
