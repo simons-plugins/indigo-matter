@@ -6579,70 +6579,248 @@ describe("failures are per accessory identity, and a rekey never leaves an untra
         }
     });
 
-    it("3. a swap cycle whose second rekey cannot be wired withdraws that accessory: nothing untracked, single-wired commands, same number next attach", async () => {
+    /**
+     * Fail chosen command-watcher WIRINGS (1-based ordinal per endpoint id, counted from the call
+     * to this function). `eventsOf` is called once per watched behaviour, so a wiring is
+     * `perWiring` calls; learn it with {@link probeWiring} on a fresh endpoint first.
+     */
+    function failWiringOrdinals(
+        plan: Record<string, number[]>,
+        perWiring: number,
+        onFail: () => void = () => {},
+    ): () => void {
+        const proto = Endpoint.prototype as unknown as { eventsOf: (...args: unknown[]) => unknown };
+        const original = proto.eventsOf;
+        const calls = new Map<string, number>();
+        proto.eventsOf = function (this: Endpoint, ...args: unknown[]): unknown {
+            const wanted = plan[this.id];
+            if (wanted !== undefined) {
+                const n = (calls.get(this.id) ?? 0) + 1;
+                calls.set(this.id, n);
+                const ordinal = Math.floor((n - 1) / perWiring) + 1;
+                if (wanted.includes(ordinal)) {
+                    // The throw aborts the rest of this wiring's calls: count them as made.
+                    calls.set(this.id, ordinal * perWiring);
+                    onFail();
+                    throw new Error("could not wire the command watcher");
+                }
+            }
+            return original.apply(this, args);
+        };
+        return () => {
+            proto.eventsOf = original;
+        };
+    }
+
+    /** How many `eventsOf` calls one command-watcher wiring of an onOffLight makes (measured on a successful rekey). */
+    async function probeWiring(): Promise<number> {
+        const h = await harness();
+        const proto = Endpoint.prototype as unknown as { eventsOf: (...args: unknown[]) => unknown };
+        const original = proto.eventsOf;
+        let n = 0;
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            proto.eventsOf = function (this: Endpoint, ...args: unknown[]): unknown {
+                n += 1;
+                return original.apply(this, args);
+            };
+            await h.registry.reconcile([spec(2, Role.onOffLight, { publishedAs: uniqueIdFor(1) })], false);
+            return n;
+        } finally {
+            proto.eventsOf = original;
+            await h.close();
+        }
+    }
+
+    /** Ecosystem turns the endpoint on: the commands that reach the plugin, by device id. */
+    async function commandsFrom(h: Harness, ...ids: string[]): Promise<number[]> {
+        h.commands.length = 0;
+        for (const id of ids) {
+            await partOf(h, id).act(agent => agent.get(OnOffLighting).on());
+        }
+        return h.commands.map(c => c.indigoDeviceId);
+    }
+
+    // Device 5's plain update rides along: were EVERY operation to fail the reconcile would be a
+    // whole-attach error (the "every operation failed" verdict), which is not what these tests are about.
+    const swap = [
+        spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(106) }),
+        spec(106, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
+        spec(5, Role.onOffLight),
+    ];
+
+    it("3. a swap cycle whose second rekey cannot be wired is rolled back, not withdrawn: both identities stay with their ORIGINAL devices", async () => {
+        const per = await probeWiring();
         const h = await harness();
         try {
-            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
-            const numberOfIdentity1 = h.registry.summaries().find(s => s.indigoDeviceId === 1)!.endpointNumber;
-            const swap = [
-                spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(106) }),
-                spec(106, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
-            ];
-            const restore = failWatch(uniqueIdFor(1));
+            await h.registry.reconcile([1, 5, 106].map(id => spec(id, Role.onOffLight)), false);
+            const before = h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]);
+            const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1] }, per);
             await h.registry.reconcile(swap, false);
             restore();
-
-            assert.deepEqual(treeIds(h), idsOf(106), "the withdrawn endpoint is not left in the Matter tree");
-            assert.deepEqual(
-                h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
-                [[1, uniqueIdFor(106)]],
-                "and every endpoint in the tree is tracked",
+            assert.deepEqual(h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]), before);
+            assert.deepEqual(treeIds(h), idsOf(1, 5, 106), "nothing was withdrawn");
+            assert.deepEqual(detail(h), [
+                [uniqueIdFor(1), 106, "rekey", true],
+                [uniqueIdFor(106), 1, "rekey", true],
+            ].sort((a, b) => (a[1] as number) - (b[1] as number)));
+            assert.match(
+                h.registry.failedEndpoints().find(f => f.publishedAs === uniqueIdFor(106))!.reason,
+                /rolled back to device 106/,
             );
-            const [entry] = h.registry.failedEndpoints();
-            assert.deepEqual([entry!.publishedAs, entry!.indigoDeviceId, entry!.stage, entry!.live], [
-                uniqueIdFor(1),
-                106,
-                "rekey",
-                false,
-            ]);
-            assert.match(entry!.reason, /withdrawn/);
-            assert.match(entry!.reason, /returns at the next attach/);
-
-            // The survivor's commands reach its NEW device exactly once (no double-wired watcher).
-            h.commands.length = 0;
-            await partOf(h, uniqueIdFor(106)).act(agent => agent.get(OnOffLighting).on());
-            assert.deepEqual(h.commands, [{ indigoDeviceId: 1, command: "onOff", args: { value: true } }]);
-
-            // The next attach brings the withdrawn identity back under the same number.
-            await h.registry.reconcile(swap, false);
-            assert.deepEqual(h.registry.failedEndpoints(), []);
-            const back = h.registry.summaries().find(s => s.publishedAs === uniqueIdFor(1))!;
-            assert.equal(back.indigoDeviceId, 106);
-            assert.equal(back.endpointNumber, numberOfIdentity1);
+            assert.deepEqual(await commandsFrom(h, uniqueIdFor(1), uniqueIdFor(106)), [1, 106], "each routed once, to its own device");
         } finally {
             await h.close();
         }
     });
 
-    it("3b. if the withdrawal itself fails the entry says the accessory is still published and untracked", async () => {
+    it("3b. a three-cycle with ONE watcher failure ends with all three identities under their original devices and nothing withdrawn", async () => {
+        const per = await probeWiring();
         const h = await harness();
         try {
-            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
-            breakClose(partOf(h, uniqueIdFor(1)));
-            const restore = failWatch(uniqueIdFor(1));
+            await h.registry.reconcile([1, 2, 3, 5].map(id => spec(id, Role.onOffLight)), false);
+            const before = h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]);
+            const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1] }, per);
             await h.registry.reconcile(
                 [
-                    spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(106) }),
-                    spec(106, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
+                    spec(2, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
+                    spec(3, Role.onOffLight, { publishedAs: uniqueIdFor(2) }),
+                    spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(3) }),
+                    spec(5, Role.onOffLight),
                 ],
                 false,
             );
             restore();
-            const [entry] = h.registry.failedEndpoints();
-            assert.equal(entry!.stage, "rekey");
-            assert.equal(entry!.live, true);
-            assert.match(entry!.reason, /still published, but the node no longer tracks it/);
-            assert.ok(h.logs.some(line => line.includes("could not be re-keyed and could not be withdrawn")));
+            assert.deepEqual(h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]), before);
+            assert.deepEqual(treeIds(h), idsOf(1, 2, 3, 5), "tree unchanged");
+            assert.equal(h.registry.failedEndpoints().length, 3, JSON.stringify(detail(h)));
+            assert.ok(h.registry.failedEndpoints().every(f => f.stage === "rekey" && f.live));
+            assert.deepEqual(
+                await commandsFrom(h, uniqueIdFor(1), uniqueIdFor(2), uniqueIdFor(3)),
+                [1, 2, 3],
+                "commands for each device routed exactly once",
+            );
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("3c. if the rollback's own re-wiring fails too, the accessory is withdrawn (last resort), nothing is left untracked", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 5, 106].map(id => spec(id, Role.onOffLight)), false);
+            // indigo-106 lands (wiring 1); indigo-1 then fails its wiring and needs indigo-106 rolled back, but that re-wiring (2) fails too.
+            const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1], [uniqueIdFor(106)]: [2] }, per);
+            await h.registry.reconcile(swap, false);
+            restore();
+            assert.deepEqual(treeIds(h), idsOf(5, 106), "the withdrawn endpoint is not left in the Matter tree");
+            assert.deepEqual(
+                h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                [[1, uniqueIdFor(106)], [5, uniqueIdFor(5)]],
+                "and every endpoint in the tree is tracked",
+            );
+            const entry = h.registry.failedEndpoints().find(f => f.publishedAs === uniqueIdFor(1))!;
+            assert.deepEqual([entry.stage, entry.live], ["rekey", false]);
+            assert.match(entry.reason, /withdrawn/);
+            assert.deepEqual(await commandsFrom(h, uniqueIdFor(106)), [1], "the survivor is single-wired to its new device");
+
+            // The next attach brings the withdrawn identity back under the same number.
+            await h.registry.reconcile(swap, false);
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            assert.equal(h.registry.summaries().find(s => s.publishedAs === uniqueIdFor(1))!.indigoDeviceId, 106);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("3d. if the withdrawal itself fails the entry says the accessory is still published and untracked", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 5, 106].map(id => spec(id, Role.onOffLight)), false);
+            breakClose(partOf(h, uniqueIdFor(1)));
+            const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1], [uniqueIdFor(106)]: [2] }, per);
+            await h.registry.reconcile(swap, false);
+            restore();
+            const entry = h.registry.failedEndpoints().find(f => f.publishedAs === uniqueIdFor(1))!;
+            assert.equal(entry.stage, "rekey");
+            assert.equal(entry.live, true);
+            assert.match(entry.reason, /still published, but the node no longer tracks it/);
+            assert.ok(h.logs.some(line => line.includes("could not be put back and could not be withdrawn")));
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("3e. a chain into a blocked target withdraws nothing, whatever the order of the desired list", async () => {
+        for (const order of ["forward", "reverse"] as const) {
+            const h = await harness();
+            try {
+                await h.registry.reconcile([1, 2, 3, 5].map(id => spec(id, Role.onOffLight)), false);
+                breakClose(partOf(h, uniqueIdFor(3)));
+                const specs = [
+                    spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(2), label: "Moved 2" }),
+                    spec(3, Role.onOffLight, { publishedAs: uniqueIdFor(1), label: "Moved 1" }),
+                    spec(5, Role.onOffLight, { label: "Renamed 5" }),
+                ];
+                await h.registry.reconcile(order === "forward" ? specs : [...specs].reverse(), false);
+                assert.deepEqual(treeIds(h), idsOf(1, 2, 3, 5), `${order}: nothing withdrawn`);
+                assert.deepEqual(
+                    h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                    [1, 2, 3, 5].map(id => [id, uniqueIdFor(id)]),
+                    `${order}: I1 stays under 1, I2 under 2`,
+                );
+                assert.equal(labelOf(h, 5), "Renamed 5", `${order}: the rest of the batch applied`);
+                assert.deepEqual(
+                    [labelOf(h, 1), labelOf(h, 2)],
+                    ["Device 1", "Device 2"],
+                    `${order}: a blocked rekey mutates nothing (no label written, nothing to roll back)`,
+                );
+                assert.deepEqual(
+                    detail(h).sort(),
+                    [
+                        [uniqueIdFor(1), 3, "rekey", true],
+                        [uniqueIdFor(2), 1, "rekey", true],
+                        [uniqueIdFor(3), 3, "remove", true],
+                    ].sort(),
+                    `${order}: both rekeys blocked, I3's remove reported`,
+                );
+            } finally {
+                await h.close();
+            }
+        }
+    });
+
+    it("3f. a whole-bridge verdict thrown inside the rekey phase leaves every endpoint in the tree tracked", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            let gone = false;
+            Object.defineProperty(h.aggregator.lifecycle, "isGone", { get: () => gone, configurable: true });
+            const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1] }, per, () => {
+                gone = true; // the aggregator reports gone at the first rekey failure
+            });
+            await rejects(
+                () =>
+                    h.registry.reconcile(
+                        [
+                            spec(2, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
+                            spec(3, Role.onOffLight, { publishedAs: uniqueIdFor(2) }),
+                            spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(3) }),
+                        ],
+                        false,
+                    ),
+                ErrorCode.internal,
+            );
+            restore();
+            assert.deepEqual(
+                h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                [1, 2, 3].map(id => [id, uniqueIdFor(id)]),
+                "every endpoint in the tree is still in the live map",
+            );
+            assert.deepEqual(treeIds(h), idsOf(1, 2, 3));
         } finally {
             await h.close();
         }

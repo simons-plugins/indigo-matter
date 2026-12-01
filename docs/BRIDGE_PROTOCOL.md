@@ -1058,11 +1058,15 @@ and is still never repaired. Each entry is a `DriftEntry`:
   `update` (label/reachable/states did not apply to an existing endpoint, including the update that
   ends a successful rekey, which STAYS applied), `recreate` (the old endpoint was closed and the new
   one not built, or the removal half failed so the create was skipped, `live: true`), `rekey` (the
-  re-key was not applied: either the re-wiring failed, and the identity is back under the device it
-  drove before, `live: true`, or the target device still had a live endpoint; if the identity could
-  not be tracked under either device it is withdrawn from the Matter tree like an un-export,
-  `live: false`, and returns at the next attach under the same number; if even that close fails the
-  entry says the accessory is still published and untracked, `live: true`) and `remove` (`close()`
+  re-key was not applied. A rekey whose target device is still held by an endpoint that is not leaving
+  it (typically one whose removal failed) is BLOCKED before anything is mutated, for the whole batch and
+  to a fixed point, so the outcome does not depend on the order of `endpoints`; the identity stays with
+  its old device, `live: true`. A re-wiring failure puts the identity back under the device it drove
+  before, `live: true`; if a rekey that landed earlier in the same pass holds that key it is rolled back
+  first (also a `rekey` entry, `live: true`: ADR-0011, a rekey closes nothing). Only when a rollback step
+  itself fails is the accessory withdrawn from the Matter tree like an un-export, `live: false`, and it
+  returns at the next attach under the same number; if even that close fails the entry says the accessory
+  is still published and untracked, `live: true`) and `remove` (`close()`
   failed; the endpoint is still published). A client must tolerate a `stage` it does not know.
 
   The list is **current, not historical**: a reconcile that reaches mutation replaces it (a refused

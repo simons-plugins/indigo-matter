@@ -831,51 +831,100 @@ export class EndpointRegistry {
             // key, so by the time phase 2 runs every target key is free —
             // unless the identity that held it could not be removed, in which
             // case `rekeyOne`'s occupied-key check fails just that rekey.
-            for (const { fromDeviceId } of rekeys) {
+            // A rekey whose target key is held by an endpoint that is NOT leaving it (typically one
+            // whose removal just failed, or the source of another blocked rekey) cannot land. Decided
+            // for the whole batch BEFORE the live map is touched, to a fixed point, so the outcome
+            // never depends on the order of `desired`: a rekey is blocked unless the holder of its
+            // target is itself the source of a rekey that is not blocked. Blocked rekeys mutate nothing.
+            const sources = new Map(rekeys.map(r => [r.fromDeviceId, r]));
+            const blocked = new Set<(typeof rekeys)[number]>();
+            for (let changed = true; changed; ) {
+                changed = false;
+                for (const r of rekeys) {
+                    const holder = this.#live.get(r.spec.indigoDeviceId);
+                    if (blocked.has(r) || holder === undefined) {
+                        continue;
+                    }
+                    const leaving = sources.get(r.spec.indigoDeviceId);
+                    if (leaving !== undefined && leaving.live === holder && !blocked.has(leaving)) {
+                        continue;
+                    }
+                    blocked.add(r);
+                    changed = true;
+                }
+            }
+            for (const r of rekeys) {
+                if (blocked.has(r)) {
+                    attempted += 1;
+                    const holder = this.#live.get(r.spec.indigoDeviceId)!;
+                    fail(
+                        r.spec,
+                        FailureStage.rekey,
+                        new Error(
+                            `not re-keyed: device ${r.spec.indigoDeviceId} is still publishing accessory identity ` +
+                                `${holder.publishedAs}; the identity stays with device ${r.fromDeviceId}`,
+                        ),
+                    );
+                }
+            }
+            const moving = rekeys.filter(r => !blocked.has(r));
+            for (const { fromDeviceId } of moving) {
                 this.#live.delete(fromDeviceId);
             }
-            for (const { spec, fromDeviceId, live } of rekeys) {
-                attempted += 1;
-                try {
-                    await this.rekeyOne(fromDeviceId, spec, live);
-                } catch (error) {
+            /** Rekeys that landed in this pass: what a later failure may have to roll back. */
+            const landed: typeof rekeys = [];
+            let processed = 0;
+            try {
+                for (const r of moving) {
+                    const { spec, fromDeviceId, live } = r;
+                    processed += 1;
+                    attempted += 1;
+                    let rekeyError: unknown;
+                    try {
+                        await this.rekeyOne(fromDeviceId, spec, live);
+                    } catch (error) {
+                        rekeyError = error;
+                    }
                     if (this.#live.get(spec.indigoDeviceId) === live) {
-                        // Re-keyed; only the trailing update failed. The rekey stands.
-                        fail(spec, FailureStage.update, error);
-                    } else if (!this.#live.has(fromDeviceId)) {
-                        // Not re-keyed: back under the device it drove before.
-                        this.#live.set(fromDeviceId, live);
-                        fail(spec, FailureStage.rekey, error);
-                    } else {
-                        // Not re-keyed, and the old key is taken too (a swap whose
-                        // first half landed): this endpoint cannot be tracked under
-                        // any device id, so it must not stay in the tree. Withdraw
-                        // it through the same teardown an un-export uses; its
-                        // identity stays in the endpoint map as orphaned, so the
-                        // next attach recreates it under the same number.
-                        try {
-                            await this.closeOne(fromDeviceId, live);
+                        // Re-keyed (any error was the trailing update only, and the rekey stands).
+                        landed.push(r);
+                        if (rekeyError !== undefined) {
+                            fail(spec, FailureStage.update, rekeyError);
+                        }
+                    } else if (rekeyError !== undefined) {
+                        const placed = await this.placeBack(r, landed);
+                        for (const rolled of placed.rolledBack) {
+                            fail(
+                                rolled.spec,
+                                FailureStage.rekey,
+                                new Error(
+                                    `rolled back to device ${rolled.fromDeviceId}: accessory identity ` +
+                                        `${spec.publishedAs} could not be re-keyed (${describeError(rekeyError)}) and ` +
+                                        `needed device ${fromDeviceId}'s key back`,
+                                ),
+                            );
+                        }
+                        if (placed.outcome === "restored") {
+                            fail(spec, FailureStage.rekey, rekeyError);
+                        } else if (placed.outcome === "withdrawn") {
                             mutated = true;
                             fail(
                                 spec,
                                 FailureStage.rekey,
                                 new Error(
-                                    `the accessory was withdrawn because it could not be re-keyed (${describeError(error)}); ` +
-                                        "it returns at the next attach",
+                                    `the accessory was withdrawn because it could not be re-keyed (${describeError(rekeyError)}) ` +
+                                        "and no rekey in this pass could be rolled back to make room for it; it returns " +
+                                        "at the next attach (it loses its room and automations in every ecosystem meanwhile)",
                                 ),
                                 false,
                             );
-                        } catch (closeError) {
-                            this.#log(
-                                `Endpoint ${fromDeviceId} could not be re-keyed and could not be withdrawn: ` +
-                                    describeErrorWithStack(closeError),
-                            );
+                        } else {
                             fail(
                                 spec,
                                 FailureStage.rekey,
                                 new Error(
-                                    `could not be re-keyed (${describeError(error)}) and could not be withdrawn ` +
-                                        `(${describeError(closeError)}): the accessory is still published, but the ` +
+                                    `could not be re-keyed (${describeError(rekeyError)}) and could not be withdrawn ` +
+                                        `(${describeError(placed.closeError)}): the accessory is still published, but the ` +
                                         "node no longer tracks it",
                                 ),
                                 true,
@@ -883,6 +932,15 @@ export class EndpointRegistry {
                         }
                     }
                 }
+            } catch (error) {
+                // A whole-reconcile verdict thrown from inside this loop: every rekey not yet processed
+                // has already left `#live`, so put each back (or withdraw it) rather than leave an
+                // endpoint in the tree that the live map does not know.
+                for (const r of moving.slice(processed)) {
+                    const placed = await this.placeBack(r, landed);
+                    mutated ||= placed.outcome === "withdrawn";
+                }
+                throw error;
             }
 
             const attemptCreate = async (spec: EndpointSpec, stage: FailureStageValue): Promise<void> => {
@@ -1440,6 +1498,100 @@ export class EndpointRegistry {
                 `${Number(live.endpoint.number)}), replacing device ${fromDeviceId}. Nothing changed on the ` +
                 "wire — no paired ecosystem sees any change (issue #246 migrate).",
         );
+    }
+
+    /** Re-wire a live endpoint's command watcher under `indigoDeviceId`. Throws if the wiring does. */
+    private rewatchUnder(live: LiveEndpoint, indigoDeviceId: number): void {
+        live.unwatch();
+        live.unwatch = watchCommands(
+            live.endpoint,
+            { indigoDeviceId, role: live.role, publishedAs: live.publishedAs },
+            this.options.emit,
+            this.#log,
+            this.countdownHooksFor(live.publishedAs, indigoDeviceId),
+        );
+    }
+
+    /**
+     * Make `key` free in `#live` WITHOUT destroying anything: if a rekey that landed in this pass
+     * holds it, roll that rekey back to its own source key (recursively freeing that key first).
+     * Returns whether the key is now free; `rolledBack` collects the rekeys it undid. A step that
+     * cannot be undone (its re-wiring throws) stops the chain and returns false, leaving every
+     * endpoint tracked and wired (a failed rollback re-wires the endpoint where it was).
+     */
+    private freeKey(
+        key: number,
+        landed: { spec: EndpointSpec; fromDeviceId: number; live: LiveEndpoint }[],
+        rolledBack: { spec: EndpointSpec; fromDeviceId: number; live: LiveEndpoint }[],
+        budget: { left: number },
+    ): boolean {
+        const holder = this.#live.get(key);
+        if (holder === undefined) {
+            return true;
+        }
+        const rekey = landed.find(r => r.live === holder && r.spec.indigoDeviceId === key);
+        if (rekey === undefined || budget.left <= 0) {
+            return false;
+        }
+        budget.left -= 1;
+        if (!this.freeKey(rekey.fromDeviceId, landed, rolledBack, budget)) {
+            return false;
+        }
+        try {
+            this.rewatchUnder(rekey.live, rekey.fromDeviceId);
+        } catch (error) {
+            this.#log(
+                `Endpoint ${key}: rolling its rekey back to device ${rekey.fromDeviceId} failed: ` +
+                    describeErrorWithStack(error),
+            );
+            try {
+                this.rewatchUnder(rekey.live, key);
+            } catch (restoreError) {
+                this.#log(
+                    `Endpoint ${key}: could not re-wire its watcher where it was either: ` +
+                        describeErrorWithStack(restoreError),
+                );
+            }
+            return false;
+        }
+        this.#live.delete(key);
+        this.#live.set(rekey.fromDeviceId, rekey.live);
+        landed.splice(landed.indexOf(rekey), 1);
+        rolledBack.push(rekey);
+        return true;
+    }
+
+    /**
+     * Track a rekey's endpoint under the device it drove before, because the rekey did not land.
+     * If that key is held by a rekey that landed in this pass, that rekey is rolled back first
+     * (ADR-0011: a rekey closes nothing). Only when no rollback can make room is the endpoint
+     * withdrawn through {@link closeOne}, the same teardown an un-export uses, because an endpoint
+     * no device id tracks must not stay in the tree; that costs the accessory its room and
+     * automations in every ecosystem even though its number returns.
+     */
+    private async placeBack(
+        rekey: { spec: EndpointSpec; fromDeviceId: number; live: LiveEndpoint },
+        landed: { spec: EndpointSpec; fromDeviceId: number; live: LiveEndpoint }[],
+    ): Promise<{
+        outcome: "restored" | "withdrawn" | "untracked";
+        rolledBack: { spec: EndpointSpec; fromDeviceId: number; live: LiveEndpoint }[];
+        closeError?: unknown;
+    }> {
+        const rolledBack: { spec: EndpointSpec; fromDeviceId: number; live: LiveEndpoint }[] = [];
+        if (this.freeKey(rekey.fromDeviceId, landed, rolledBack, { left: landed.length })) {
+            this.#live.set(rekey.fromDeviceId, rekey.live);
+            return { outcome: "restored", rolledBack };
+        }
+        try {
+            await this.closeOne(rekey.fromDeviceId, rekey.live);
+            return { outcome: "withdrawn", rolledBack };
+        } catch (closeError) {
+            this.#log(
+                `Endpoint ${rekey.fromDeviceId} could not be put back and could not be withdrawn: ` +
+                    describeErrorWithStack(closeError),
+            );
+            return { outcome: "untracked", rolledBack, closeError };
+        }
     }
 
     /**

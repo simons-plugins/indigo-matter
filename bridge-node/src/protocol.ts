@@ -354,7 +354,14 @@ export const FailureStage = {
     update: "update",
     /** The old endpoint was closed and the new one not built, or the removal half failed. */
     recreate: "recreate",
-    /** Re-wiring failed; identity restored to the old device. */
+    /**
+     * The re-key was not applied. Either the target device was still held by an endpoint that is not
+     * leaving it, or the re-wiring failed: the identity stays with (or is put back under) the device it
+     * drove before, `live` true, and a rekey that had landed in the same pass may have been rolled back
+     * to make room (also `rekey`, `live` true). Only when no rollback can make room is the accessory
+     * withdrawn like an un-export (`live` false; it returns at the next attach); if even that close fails
+     * the entry says the accessory is still published but untracked (`live` true, in `reason`).
+     */
     rekey: "rekey",
     /** `close()` failed; the endpoint is still published. */
     remove: "remove",
@@ -593,7 +600,7 @@ export interface StatusReport {
      */
     sessionHygiene: SessionHygiene;
     /**
-     * Devices the last reconcile could not apply (issue #379). Additive since
+     * Operations (one per accessory identity) the last reconcile could not apply (issue #379). Additive since
      * 0.19.0 with no `protocolVersion` bump, the precedent `sessionHygiene` set.
      * Always present, empty when none failed. Current, not historical: a
      * reconcile that reaches mutation replaces it (a refused attach leaves the

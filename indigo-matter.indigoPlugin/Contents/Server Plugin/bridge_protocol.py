@@ -731,8 +731,8 @@ def parse_fabrics(data: Any) -> list:
 def _parse_failed_endpoint(item: Any) -> Optional[FailedEndpoint]:
     """One §4.3 ``FailedEndpoint``, tolerantly — ``None`` when it cannot be trusted.
 
-    ``indigoDeviceId`` must be a real int and ``live`` a real bool: ``live`` decides
-    whether the device is still exported, so a missing or mistyped one is never
+    ``indigoDeviceId`` must be a real int and ``live`` a real bool: ``live`` says
+    whether the node still publishes that accessory identity, so a missing or mistyped one is never
     defaulted (``bool("false")`` is True).
     """
     if not isinstance(item, dict):

@@ -59,11 +59,22 @@ failed, and needs no protocol version bump that would halt export on every insta
   a node that is not started, and a rekey whose source is not live or is claimed twice.
 * Removals and rekeys are isolated like creates and updates: a failed close keeps its endpoint and the
   batch goes on (a recreate whose removal failed, and a create blocked by an endpoint that would not
-  close, are skipped rather than adding a second endpoint). A failed rekey puts the identity back under
-  the device it drove before only if that key is free; otherwise the accessory is withdrawn from the
-  tree through the same teardown an un-export uses (its identity stays in the map as orphaned, so the
-  next attach recreates it under the same number), so the node never leaves an endpoint in the tree that
-  no device id tracks. A failure of a rekey's trailing update leaves the rekey applied (ADR-0011).
+  close, are skipped rather than adding a second endpoint). Rekeys follow ADR-0011 ("a rekey closes nothing") as far as it can be kept:
+  a rekey whose target device is still held by an endpoint that is not leaving it is BLOCKED before
+  anything is mutated (computed for the whole batch to a fixed point, so the result does not depend on the
+  order of the desired list) and reported, the identity staying with its old device. A re-wiring failure
+  puts the identity back under the device it drove before; if a rekey that landed earlier in the same pass
+  holds that key, that rekey is rolled back to its own source first (recursively), so a healthy accessory
+  is never sacrificed for another's failure. A failure of a rekey's trailing update leaves the rekey
+  applied.
+* **Withdrawal is the last resort, and it has a cost.** Only when a rollback step itself fails (two
+  independent wiring failures) is the accessory withdrawn from the tree through the same teardown an
+  un-export uses; its identity stays in the map as orphaned, so the next attach recreates it under the
+  same number. This contradicts ADR-0011's promise for that accessory: it loses its room and its
+  automations in every ecosystem even though its number returns. It is still chosen over leaving the
+  endpoint in the tree: an endpoint that no device id tracks is published to every ecosystem but can
+  never receive a command or a state, so it would look alive and be dead. If the withdrawal's close also
+  fails, the entry says the accessory is still published and untracked.
 * **A broken bridge must not read as N broken devices.** After the first failure and at the end the
   registry checks the aggregator endpoint's lifecycle (matter.js 0.18 `isGone`/`isReady`) and fails the
   whole attach with `internal` naming the cause when it is unhealthy; and a reconcile that attempted at
