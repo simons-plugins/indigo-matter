@@ -2046,3 +2046,102 @@ def test_storage_lock_matter_pid_differs_from_fatal_pid_both_mentioned(tmp_path,
     cause = agent.describe_fatal_cause()
     assert "606" in cause.message
     assert "1621" in cause.message
+
+
+# --- #397: matter-server keeps matter.lock/matter.pid in SUBFOLDERS, not the root ---
+
+def _lock_cause(tmp_path, mock_logger, fatal_pid=607, ps_stdout=""):
+    now = 2_000_000_000.0
+    agent, runner = _diag_agent(tmp_path, mock_logger, now=now, ps_stdout=ps_stdout)
+    _write_err_log(agent, _storage_lock_line(now - 1, pid=fatal_pid) + "\n")
+    return agent, runner
+
+
+def test_storage_lock_pid_file_only_in_a_subfolder_is_found(tmp_path, mock_logger):
+    # The bug: both 1.2.2 and 1.6.1 keep matter.pid ONLY under config/ etc., so a
+    # root-only lookup always said "missing".
+    agent, runner = _lock_cause(tmp_path, mock_logger, fatal_pid=606)
+    _write_lock(os.path.join(agent.storage_path, "config"), 606)
+    runner.ps_stdout = _our_command(agent) + "\n"
+    cause = agent.describe_fatal_cause()
+    assert cause.kind == "storage-lock"
+    assert "missing" not in cause.message
+    assert "pid 606" in cause.message
+    assert "looks like this plugin's own matter-server process" in cause.message
+    assert "Restart the Matter controller" in cause.message
+
+
+def test_storage_lock_subfolders_agreeing_on_one_pid_describe_it_once(tmp_path, mock_logger):
+    agent, runner = _lock_cause(tmp_path, mock_logger, fatal_pid=606)
+    for name in ("config", "server-1-fff1", "vendors"):
+        _write_lock(os.path.join(agent.storage_path, name), 606)
+    runner.ps_stdout = _our_command(agent) + "\n"
+    message = agent.describe_fatal_cause().message
+    assert message.count("pid 606") == 1
+    assert "separately named" not in message
+
+
+def test_storage_lock_no_pid_file_anywhere_still_says_missing(tmp_path, mock_logger):
+    agent, _runner = _lock_cause(tmp_path, mock_logger)
+    os.makedirs(os.path.join(agent.storage_path, "config"))
+    message = agent.describe_fatal_cause().message
+    assert "matter.pid is missing or unparseable" in message
+    assert "Restart the Matter controller" in message
+
+
+def test_storage_lock_unreadable_subfolder_pid_is_unreadable_not_missing(
+        tmp_path, mock_logger, monkeypatch):
+    agent, _runner = _lock_cause(tmp_path, mock_logger)
+    _lock, pid_file = _write_lock(os.path.join(agent.storage_path, "config"), 606)
+    real_open = open
+
+    def _deny(path, *a, **k):
+        if path == pid_file:
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", _deny)
+    message = agent.describe_fatal_cause().message
+    assert "could not be read" in message
+    assert "config" in message
+    assert "missing" not in message
+
+
+def test_storage_lock_one_unreadable_one_readable_folder_reports_both(
+        tmp_path, mock_logger, monkeypatch):
+    agent, runner = _lock_cause(tmp_path, mock_logger, fatal_pid=606)
+    _write_lock(os.path.join(agent.storage_path, "config"), 606)
+    _lock, pid_file = _write_lock(os.path.join(agent.storage_path, "vendors"), 606)
+    runner.ps_stdout = _our_command(agent) + "\n"
+    real_open = open
+
+    def _deny(path, *a, **k):
+        if path == pid_file:
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", _deny)
+    message = agent.describe_fatal_cause().message
+    assert "pid 606" in message
+    assert "vendors" in message and "could not be read" in message
+
+
+def test_storage_lock_subfolders_with_different_pids_name_each_folder(tmp_path, mock_logger):
+    agent, runner = _lock_cause(tmp_path, mock_logger, fatal_pid=606)
+    _write_lock(os.path.join(agent.storage_path, "config"), 606)
+    _write_lock(os.path.join(agent.storage_path, "vendors"), 707)
+    runner.ps_stdout = _our_command(agent) + "\n"
+    message = agent.describe_fatal_cause().message
+    assert "config" in message and "pid 606" in message
+    assert "vendors" in message and "pid 707" in message
+    assert "separately named" not in message  # the FATAL's 606 IS one of the file pids
+    assert "Restart the Matter controller" in message
+
+
+def test_storage_lock_fatal_pid_differing_from_subfolder_pid_is_named(tmp_path, mock_logger):
+    agent, runner = _lock_cause(tmp_path, mock_logger, fatal_pid=1621)
+    _write_lock(os.path.join(agent.storage_path, "config"), 606)
+    runner.ps_stdout = _our_command(agent) + "\n"
+    message = agent.describe_fatal_cause().message
+    assert "pid 606" in message
+    assert "separately named pid 1621" in message

@@ -557,9 +557,8 @@ class LaunchAgent:
     def _describe_storage_lock_cause(self, fatal_line: str) -> str:
         """Turn a storage-lock FATAL line into a message a user can act on.
 
-        The pid to describe is the one CURRENTLY recorded in this agent's own
-        ``matter.pid`` (via :meth:`_read_matter_pid`, at the storage root — where
-        matter-server itself keeps its lock), not necessarily the pid the FATAL line
+        The pid to describe is the one CURRENTLY recorded in matter.pid (via
+        :meth:`_read_matter_pid`), not necessarily the pid the FATAL line
         happened to mention: matter.js's message embeds whatever pid ``readLockInfo``
         saw at the moment the FAILED bootstrap attempt tried to acquire the lock,
         which is a snapshot, while matter.pid is read fresh right now. When the two
@@ -568,6 +567,16 @@ class LaunchAgent:
         undefined)" (no pid file at all) and "(lock reclaimed during retry)" (the
         stale-lock retry itself raced and lost) — :data:`_STORAGE_LOCK_PID_RE`
         deliberately does not match either, so ``fatal_pid`` is simply None then.
+
+        WHERE matter.pid lives (#397): matter-server 1.2.2 and 1.6.1 keep
+        ``matter.lock``/``matter.pid`` only in subfolders of the storage root
+        (``config/``, ``server-1-fff1/``, ``vendors/``, ``certificates/``), never
+        at the root itself. The FATAL line names no directory, so every directory
+        :meth:`_lock_candidate_dirs` returns (the root and one level down — the same
+        set :meth:`clear_stale_storage_locks` sweeps) that holds either file is
+        read. Folders agreeing on one pid are described once; different pids are
+        each named with their folder; a folder whose matter.pid could not be read is
+        said to be unreadable, never "missing".
 
         :meth:`clear_stale_storage_locks` already clears this automatically on
         start/restart; this text is for when a human ends up looking anyway (that
@@ -580,20 +589,38 @@ class LaunchAgent:
         remedy = "Use Plugins ▸ Matter ▸ Restart the Matter controller to clear it."
         fatal_match = _STORAGE_LOCK_PID_RE.search(fatal_line)
         fatal_pid = int(fatal_match.group(1)) if fatal_match else None
-        matter_pid, unreadable = self._read_matter_pid(
-            os.path.join(self.storage_path, MATTER_PID_FILENAME))
-        if unreadable:
-            return (f"{fatal_line} — matter.pid could not be read, so this plugin cannot "
-                    f"tell who currently holds the storage lock. {remedy}")
-        if matter_pid is None:
+        holders: dict[int, list[str]] = {}
+        unreadable_dirs: list[str] = []
+        for directory in self._lock_candidate_dirs():
+            pid_path = os.path.join(directory, MATTER_PID_FILENAME)
+            if not (self._exists(os.path.join(directory, MATTER_LOCK_FILENAME)) or self._exists(pid_path)):
+                continue
+            label = os.path.relpath(directory, self.storage_path)
+            label = "the storage root" if label == "." else f"{label}/"
+            matter_pid, unreadable = self._read_matter_pid(pid_path)
+            if unreadable:
+                unreadable_dirs.append(label)
+            elif matter_pid is not None:
+                holders.setdefault(matter_pid, []).append(label)
+        if not holders:
+            if unreadable_dirs:
+                where = f" in {', '.join(unreadable_dirs)}" if unreadable_dirs != ["the storage root"] else ""
+                return (f"{fatal_line} — matter.pid{where} could not be read, so this plugin cannot "
+                        f"tell who currently holds the storage lock. {remedy}")
             return (f"{fatal_line} — matter.pid is missing or unparseable, so the lock's "
                     f"current owner cannot be identified (matter.js itself treats a "
                     f"missing pid file as stale). {remedy}")
-        description = self._describe_storage_lock_holder(matter_pid)
-        if fatal_pid is not None and fatal_pid != matter_pid:
-            description += f" (the FATAL line separately named pid {fatal_pid})."
+        if len(holders) == 1 and not unreadable_dirs:
+            matter_pid = next(iter(holders))
+            description = self._describe_storage_lock_holder(matter_pid) + "."
         else:
-            description += "."
+            clauses = [f"{', '.join(labels)}: {self._describe_storage_lock_holder(pid)}"
+                       for pid, labels in holders.items()]
+            if unreadable_dirs:
+                clauses.append(f"{', '.join(unreadable_dirs)}: matter.pid could not be read")
+            description = "The storage lock files do not give one clear owner — " + "; ".join(clauses) + "."
+        if fatal_pid is not None and fatal_pid not in holders:
+            description = description[:-1] + f" (the FATAL line separately named pid {fatal_pid})."
         return f"{description} {remedy}"
 
     def _describe_storage_lock_holder(self, pid: int) -> str:
