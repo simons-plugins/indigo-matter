@@ -40,5 +40,6 @@ chosen), see [`../ARCHITECTURE.md`](../ARCHITECTURE.md).
 * [ADR-0019](0019-a-real-setting-may-be-withheld-from-the-settings-report.md) - ADR-0019: A real setting may be withheld from the settings report when offering it would break the plugin's own control path (accepted; narrows ADR-0006)
 
 * [ADR-0020](0020-a-settings-state-is-trusted-in-the-dialog-only-once-read-this-run.md) - ADR-0020: A setting's state is trusted in the dialog only once it has been read from the device this run (accepted; narrows ADR-0002)
+* [ADR-0021](0021-an-attach-reconcile-succeeds-and-reports-failed-devices.md) - ADR-0021: An attach reconcile succeeds and reports the devices that failed (proposed)
 
 <!-- adrlogstop -->
