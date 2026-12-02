@@ -3,8 +3,8 @@ parent: Decisions
 nav_order: 21
 title: "ADR-0021: An attach reconcile succeeds and reports the devices that failed"
 
-status: "proposed"
-date: 2026-12-01
+status: "accepted"
+date: 2026-12-02
 decision-makers: solo (Simon)
 consulted: none
 informed: none
@@ -94,6 +94,32 @@ failed, and needs no protocol version bump that would halt export on every insta
   `export-failed:<publishedAs>`, text starting `export failed for device`, withdrawn on recovery.
 * `ConfigurationVersion` is bumped once if any add or close succeeded, whatever else failed.
 
+**Plugin-side handling (plugin 2026.40.0, issue #379 part 2).** The plugin reads the list after every
+attach and status poll and acts on it, only when the key was SENT (an absent key is "unknown"):
+
+* **Warn once per identity.** One WARNING per failed `publishedAs`, naming the Indigo device (name and
+  id), what failed at that `stage`, whether the accessory is still in the ecosystems (`live`) and the node's
+  `reason`. Latched on `(stage, live)`: a standing failure is said once, a change is said again. The latch
+  survives a reconnect (a bouncing socket must not repeat it) and starts empty each plugin run. An entry
+  that could not be parsed is counted and said once. When an identity leaves the list, "exported again" is
+  logged only if the device now has an endpoint in `endpoints`; otherwise it was un-exported and the latch
+  is dropped silently. The node's own prefixed `warnings` are not repeated when the list was sent.
+* **Retry rule.** A device with a failure entry and no endpoint cannot take `set_state`, so a state change
+  for it sends a full `upsert_endpoint` instead, at most once per device per 60 seconds and one in flight,
+  and reads `get_status` back (the upsert answers only an endpoint number). A device whose failure is
+  `live: true` and has an endpoint keeps receiving `set_state`.
+* **Debt rule.** The outstanding un-export debt (`replace_all`) is not discharged while the status lists a
+  `remove`-stage entry, because that accessory is still published; the plugin warns with the count, keeps
+  the debt (so the next attach carries `replace_all` again) and, in the attach-handler path, keeps the client
+  and agent running.
+* **Callers that report success.** A migrate checks that its new identity and device have no entry before
+  confirming; the failure is logged and the dialog says it was saved but not applied.
+* **Two health states, final under ADR-0007.** `matterBridgeHealth` gains `exportFailures` (Integer count,
+  `-1` with uiValue "unknown" when the node did not send the list or health is unknown, never 0) and
+  `exportFailuresDetail` (failed device names, bounded, empty when none). The export dialog marks a
+  failed row from the same in-memory snapshot.
+* **Refused-attach texts** say a node is older than 0.19.0 only when its hello version proves it.
+
 ### Consequences
 
 * Good, because the plugin stays attached and the other devices keep receiving state.
@@ -110,14 +136,15 @@ failed, and needs no protocol version bump that would halt export on every insta
 * Bad, because a reconcile in which every operation fails and nothing ends up published (for example two
   unrelated create failures on an empty bridge) is a whole-attach error even if the causes are unrelated.
 * Bad, because the node change reaches nobody until bridge-node 0.19.0 is published and the plugin pin
-  moves, and the plugin does not act on the field until a follow-up change.
+  moves; plugin 2026.40.0 reads the field but sees it only from a 0.19.0 node.
 
 ### Confirmation
 
 `bridge-node/test/registry.test.ts` ("an attach reconcile attempts every device ..." and "failures are
 per accessory identity ..."), `bridge-node/test/protocol.test.ts`, `bridge-node/test/fixtures.test.ts`,
 `bridge-node/test/restore.test.ts`, `bridge-node/test/persistence.test.ts`,
-`tests/test_bridge_protocol_frames.py`, and the golden frames `attach_with_failed_endpoint` and
+`tests/test_bridge_protocol_frames.py`, `tests/test_export_failures_379.py` (the plugin-side handling),
+and the golden frames `attach_with_failed_endpoint` and
 `get_status_failed_endpoints`.
 
 ## More Information

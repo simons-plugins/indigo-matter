@@ -3,6 +3,30 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.40.0 — The plugin acts on devices the bridge node could not export (needs bridge node 0.19.0, not published yet)
+
+**These behaviours only take effect with bridge node 0.19.0, which is not published to npm yet and which
+this plugin does not install (it still pins 0.18.0).** Until then every bridge node is older, the new
+failure report never arrives, and the only visible changes are the two new states below showing "unknown".
+
+- When the node reports that some exported devices could not be built or updated, the plugin now says so in
+  the Indigo log, once per device (not every 15 seconds): which Indigo device, what failed, whether its
+  accessory is still in your ecosystems, and the node's reason. When the device is exported again it says
+  that too. Failure reports the plugin cannot read are counted and mentioned once.
+- A device whose accessory the node could not build no longer gets state updates it would only refuse. The
+  plugin retries creating it instead, at most once a minute per device.
+- A turn-everything-off un-export is no longer treated as finished if the node could not remove some
+  accessories: it logs how many are still in your ecosystems and tries again at the next attach.
+- Migrating an accessory to another Indigo device now checks the node actually applied it; if not, the
+  dialog says it was saved but not applied instead of confirming.
+- New states on the "Matter Bridge Health" device, usable in triggers: `exportFailures` (how many exported
+  accessories have a problem; it reads **-1, shown as "unknown"**, when the node cannot say, never 0) and
+  `exportFailuresDetail` (their names, comma-separated, "… and N more" when long). The export dialog marks a
+  failed row with "— export failed, see log".
+- Messages for a refused connection no longer say "Nothing is being exported", which was untrue for a node
+  that had already added some devices. A bridge node older than 0.19.0 is now named, with the menu item that
+  updates it, when it fails part-way or refuses the connection. (issue #379)
+
 ## 2026.39.11 — Bridge node 0.19.0 source: one bad device no longer stops an attach (not live yet)
 
 - Up to bridge node 0.18.0, if one exported device failed while the node was applying the list of devices
