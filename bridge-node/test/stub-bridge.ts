@@ -282,7 +282,7 @@ export class StubBridge implements BridgeFacade {
     delayOpenWindowMs = 0;
     readonly openWindowCalls: number[] = [];
     #windowClosed?: (reason: WindowClosedReason) => void;
-    #command?: (data: CommandEventData) => void;
+    #command?: (data: CommandEventData) => void | boolean;
 
     /**
      * Makes `get_status` answer something `JSON.stringify` cannot encode, so
@@ -472,14 +472,14 @@ export class StubBridge implements BridgeFacade {
     lastStates?: Record<string, unknown>;
     lastReachable?: boolean;
 
-    onCommand(listener: (data: CommandEventData) => void): void {
+    onCommand(listener: (data: CommandEventData) => void | boolean): void {
         this.#command = listener;
     }
 
     /** Stand in for an ecosystem acting on an endpoint. */
-    emitCommand(data: CommandEventData): void {
+    emitCommand(data: CommandEventData): void | boolean {
         this.commands.push(data);
-        this.#command?.(data);
+        return this.#command?.(data);
     }
 
     getPairing(): PairingReport {

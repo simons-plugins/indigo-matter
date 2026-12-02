@@ -596,7 +596,12 @@ const POWER_SOURCE = "powerSource";
 /** What a behaviour override needs in order to raise a §5 `command` event. */
 interface CommandSink {
     indigoDeviceId: number;
-    emit: (data: CommandEventData) => void;
+    /**
+     * `false` means the command reached nobody (no protocol server, no
+     * client attached, or the write failed); anything else means it was handed on. Only the
+     * `failWithoutSink` roles read it (#423).
+     */
+    emit: (data: CommandEventData) => void | boolean;
     log: (message: string) => void;
     /** #203 — where this endpoint's timed-on countdown marker lives; see {@link CountdownHooks}. */
     countdown?: CountdownHooks;
@@ -652,7 +657,7 @@ const COMMAND_SINKS = new Map<string, CommandSink>();
 /**
  * Raise a §5 `command` from inside a behaviour override.
  *
- * Never throws once a sink exists. This runs inside matter.js's handling of a
+ * Never throws for roles other than `doorLock`; see `failWithoutSink`. This runs inside matter.js's handling of a
  * remote invocation; a throw there would fail the ecosystem's command — which
  * is arguably correct — but the failure modes worth guarding are "the endpoint
  * was removed a microsecond ago" and "the plugin's socket closed mid-command",
@@ -660,7 +665,9 @@ const COMMAND_SINKS = new Map<string, CommandSink>();
  * decision in {@link watchCommands}.
  *
  * **`failWithoutSink` is the deliberate exception, and it is for `doorLock`
- * only.** A missing sink means the plugin is gone (Indigo reloading it, the
+ * only.** A missing sink, or a sink whose `emit` answers `false` (no protocol
+ * server yet, or no client attached — #423: a restored endpoint keeps its sink
+ * across a plugin disconnect), means the plugin is gone (Indigo reloading it, the
  * socket down mid-invocation) so the command reaches nothing at all. For a lamp
  * that is a warn-and-return: the ecosystem shows the light on, the next attach
  * pushes the truth back, and nobody was misled about anything that matters. For
@@ -689,14 +696,25 @@ function emitCommand(
         }
         return;
     }
+    let delivered = true;
     try {
-        sink.emit({ indigoDeviceId: sink.indigoDeviceId, command, args });
+        delivered = sink.emit({ indigoDeviceId: sink.indigoDeviceId, command, args }) !== false;
     } catch (error) {
+        delivered = false;
         try {
             sink.log(`Dropped ${command} for endpoint ${sink.indigoDeviceId}: ${describeErrorWithStack(error)}`);
         } catch {
             // The logger itself failed; there is nowhere left to report.
         }
+    }
+    // #423: a sink exists for every restored endpoint and survives the plugin's
+    // socket closing, so a sink existing does not mean the plugin is there. The
+    // answer that matters is whether the event actually went anywhere.
+    if (!delivered && failWithoutSink) {
+        throw new StatusResponseError(
+            `${command} cannot be delivered: the Indigo plugin is not connected to this bridge`,
+            Status.Failure,
+        );
     }
 }
 
@@ -1504,8 +1522,9 @@ class IndigoColorTemperatureControlServer extends ColorControlServer.with("Color
  * a `LockOperation` event. For a *bridge* that is exactly the behaviour PRD §7
  * forbids — "never auto-confirm destructive state changes": the ecosystem would
  * show the door locked the instant it asked, whether or not Indigo, the Z-Wave
- * mesh and the actual bolt agreed. So neither override calls `super`, and
- * neither touches state. `lockState` moves only when the plugin pushes a
+ * mesh and the actual bolt agreed. So none of the overrides (`lockDoor`,
+ * `unlockDoor`, and `unlockWithTimeout`, which is refused outright) calls
+ * `super`, and none touches state. `lockState` moves only when the plugin pushes a
  * `set_state {"locked": …}` having watched the real Indigo device — which is
  * also why the lock's §4.2 vocabulary has no `command` for state.
  *
@@ -1522,12 +1541,38 @@ class IndigoColorTemperatureControlServer extends ColorControlServer.with("Color
  * than on the invocation, because that is when the bolt actually moved.
  */
 class IndigoDoorLockServer extends DoorLockServer.with() {
+    // Audit note (#423 follow-up, unfixed): the controller-writable `OperatingMode` attribute (id 37) is
+    // exposed. A write stores a value the plugin never hears about, and the value gates nothing here,
+    // because our overrides skip matter.js's stock authorisation. It does not move `lockState`.
+
     override lockDoor(): MaybePromise {
         emitCommand(this.endpoint.id, "lock", {}, true);
     }
 
     override unlockDoor(): MaybePromise {
         emitCommand(this.endpoint.id, "unlock", {}, true);
+    }
+
+    /**
+     * REFUSED, never run. UnlockWithTimeout (command 3) stays on the accepted-command list because
+     * matter.js lists it for this cluster configuration (the stock-parity test pins [0, 1, 3]), so a controller
+     * can invoke it. Left alone it ran the stock path: an empty `handleLockOperation`, then `lockState`
+     * set to Unlocked, a LockOperation event, and an auto-relock timer — and nothing was ever sent to the
+     * plugin, attached or not (#423 follow-up). It cannot be forwarded as a plain `unlock` either: the bridge
+     * has no way to make the plugin relock after the timeout, so that would leave a door unlocked that the
+     * controller believes will relock. So: fail it, without calling `super`, touching state, raising an
+     * event or starting a timer. `Status.Failure` is the status the other undeliverable lock paths use.
+     */
+    override unlockWithTimeout(_request: DoorLock.UnlockWithTimeoutRequest): MaybePromise {
+        const message = `UnlockWithTimeout is not supported by this bridge: it cannot relock the door after the timeout`;
+        const sink = COMMAND_SINKS.get(this.endpoint.id);
+        const warning = `Refused UnlockWithTimeout for endpoint ${this.endpoint.id}: ${message}`;
+        if (sink !== undefined) {
+            sink.log(warning);
+        } else {
+            logger.warn(warning);
+        }
+        throw new StatusResponseError(message, Status.Failure);
     }
 }
 
@@ -3471,7 +3516,7 @@ export function isEcosystemChange(context: unknown): boolean {
 export function watchCommands(
     endpoint: Endpoint,
     spec: { indigoDeviceId: number; role: RoleValue; publishedAs: string },
-    emit: (data: CommandEventData) => void,
+    emit: (data: CommandEventData) => void | boolean,
     log: (message: string) => void = () => {},
     countdown?: CountdownHooks,
 ): () => void {

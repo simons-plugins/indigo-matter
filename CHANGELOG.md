@@ -3,6 +3,33 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.41.2 — Fixes in the bridge node source: a lock command with no plugin attached now fails, and early commands are logged
+
+**Nothing changes for you yet.** These fixes are in the bridge node source and reach nobody until a new bridge node version is published, a plugin release moves
+to it, and you run "Install/update the Matter bridge" (Plugins > Matter).
+The plugin itself is unchanged.
+
+- A lock or unlock sent from Apple Home (or another controller) while the plugin was not connected to the
+  bridge, during start-up or while the plugin reloads, was answered as success and thrown away, so the
+  controller could show a door as locked or unlocked that never moved (#423). The bridge now tells the
+  controller the command failed, and the lock's state does not change. Lights, plugs and the other
+  device types behave as before: the command is dropped and corrected at the next connect.
+- Commands that arrive just after the bridge comes online, before its connection to the plugin is
+  ready, were dropped without any line in the log (#422). They are now logged as dropped, like any other
+  command sent while the plugin is not attached.
+- A second, older fault in the same lock: a controller can send "unlock with timeout" (Matter command 3,
+  which the lock lists as supported). The bridge handled it entirely by itself: the controller was told
+  success and the lock showed Unlocked and later relocked, but the command was never sent to Indigo, so the
+  real door did not move. This has been the case in every published bridge node version up to and including
+  0.19.0. The bridge now refuses that command (the controller is told it failed), leaves the lock's state
+  alone, and logs a warning. It is not turned into a plain unlock, because the bridge cannot relock the door
+  afterwards.
+- Because the bridge now builds its connection to the plugin before the Matter node starts, pairing,
+  fabric and drift events raised during start-up are also logged as dropped when no plugin is attached.
+  These are new start-up log lines only; nothing else about them changes.
+- Not changed: when the plugin is connected but then fails to act on a lock command, the controller is
+  still told success (the bridge has no way to hear back), and the lock's state stays as it was.
+
 ## 2026.41.1 — A mains-powered smoke or CO alarm is fixed in bridge node 0.19.1 (not published or installed yet)
 
 **This release changes nothing you can see yet.** The fix is in bridge node 0.19.1, which has not been

@@ -1390,6 +1390,27 @@ command for a device no longer exported gets no action and a warning (PRD §7
 race row — the node responds to the ecosystem with failure when the endpoint
 is already gone).
 
+**A `command` with no client attached (issues #422, #423; node behaviour only, no frame changes).** An
+event has nowhere to go while no plugin client is attached (the start-up window, a plugin reload). The
+node logs `Dropping command event … no client is attached` for every such command, including those
+that arrive before the protocol server is listening, and the drop is logged. A `doorLock`'s `lockState`
+is not changed; for roles where the controller writes an attribute (thermostat setpoints and mode), the
+written value stays until the next `attach` pushes the truth back. For
+`doorLock` it also **fails the controller's `LockDoor`/`UnlockDoor`** (the controller receives a Matter
+`Failure` status); every other role is dropped and the controller is
+told success, and the next `attach` pushes the truth back. There is still no frame by which the node
+learns that an attached plugin failed to act on a command, so a lock command that reached the plugin is
+answered as success whatever the plugin then does; `lockState` moves only on the plugin's `set_state`.
+
+**`UnlockWithTimeout` is refused.** The lock lists Matter command 3 (UnlockWithTimeout) as accepted, but the
+bridge cannot make the plugin relock the door after a timeout. The node therefore fails that invoke
+(Matter `Failure` status) and does nothing else: no `command` event reaches the plugin, `lockState` does
+not change, no `LockOperation` event is raised and no timer starts. It logs one warning naming the endpoint.
+It is deliberately not forwarded as a plain `unlock`, which would leave a door unlocked that the
+controller believes will relock. Before this fix (every bridge node up to and including 0.19.0) the invoke
+ran matter.js's stock handler instead: `lockState` became Unlocked, a `LockOperation` event was raised,
+a relock timer was started and the controller was told success, while the plugin heard nothing.
+
 **`args.reason` (issue #203, additive — `protocolVersion` stays 2).** A `command` the NODE raises
 itself rather than relaying an ecosystem may carry `args.reason`. The only value today is
 `"countdown_lost_on_restart"`, on `{"command": "onOff", "args": {"value": false, "reason":

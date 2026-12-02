@@ -193,6 +193,19 @@ async function main(): Promise<void> {
         log,
         identityFault === undefined ? undefined : RefuseReason.identityUnreadable,
     );
+    // Constructed BEFORE `start()` (#422), though not yet listening. The constructor only registers the
+    // node's event listeners, and `node.ts` emits a controller's command through whichever listener is
+    // registered: between "node online" and the old construction point there was none, so a command from
+    // Apple Home in that window vanished with no log line (and a lock invoke was answered as success, #423).
+    // With the listener in place the drop is logged by `sendEvent`, and a lock invoke fails to the controller.
+    // `listen()` stays after the start, so no plugin can attach before the node is ready.
+    const server = new BridgeWsServer({
+        port: config.wsPort,
+        bridge: node,
+        bridgeVersion,
+        matterJsVersion,
+        log,
+    });
     // Registered BEFORE `start()` resolves, because `start()` returns long
     // after the node is live: `server.start()` brings it online — mDNS
     // advertising, accepting sessions, storage lock held — and only then does
@@ -221,13 +234,6 @@ async function main(): Promise<void> {
     });
     await starting;
 
-    const server = new BridgeWsServer({
-        port: config.wsPort,
-        bridge: node,
-        bridgeVersion,
-        matterJsVersion,
-        log,
-    });
     // Registered before `listen()`, and unlike the node above no sequencing is
     // needed: `close()` reads its own `#wss` handle (ws-server.ts), which
     // `listen()` assigns synchronously, so a close is either a guarded no-op or

@@ -128,8 +128,11 @@ export class BridgeWsServer {
      * never dropped *silently*: a run of these is how "I pressed the switch in
      * Apple Home and Indigo did nothing" looks from the node's side, and
      * without the line there is no way to tell it from a broken listener.
+     *
+     * Returns whether the frame was written. A `command` for a lock reads it
+     * (#423): the controller must be told "failed" rather than "done".
      */
-    sendEvent(event: EventNameValue, data: Record<string, unknown>): void {
+    sendEvent(event: EventNameValue, data: Record<string, unknown>): boolean {
         const socket = this.#attached;
         if (socket === undefined) {
             const device = typeof data.indigoDeviceId === "number" ? ` for device ${data.indigoDeviceId}` : "";
@@ -138,10 +141,10 @@ export class BridgeWsServer {
             // harder to read than 50 lines that each say `setLevel`.
             const command = typeof data.command === "string" ? ` (${data.command})` : "";
             this.#log(`Dropping ${event} event${device}${command}: no client is attached`);
-            return;
+            return false;
         }
         const frame: EventFrame = { event, data };
-        this.send(socket, frame);
+        return this.send(socket, frame);
     }
 
     /** Bind and start accepting connections. Resolves once listening. */

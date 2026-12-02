@@ -5,6 +5,7 @@
 
 import { matterJsVersion } from "../src/node.js";
 import assert from "node:assert/strict";
+import { WebSocket } from "ws";
 import { after, before, describe, it } from "node:test";
 
 import { ErrorCode, type PairingReport, PROTOCOL_VERSION, ProtocolError } from "../src/protocol.js";
@@ -553,6 +554,109 @@ describe("command event (§5)", () => {
             assert.deepEqual(await client.next(), frame);
         }
         client.close();
+    });
+});
+
+describe("command delivery result (§5, #423)", () => {
+    /** A server of its own, so no other test's client is attached to it. */
+    async function withServer<T>(
+        run: (stub: StubBridge, server: BridgeWsServer, logged: string[]) => Promise<T>,
+    ): Promise<T> {
+        const stub = new StubBridge();
+        const logged: string[] = [];
+        const own = new BridgeWsServer({
+            port: 0,
+            bridge: stub,
+            bridgeVersion: BRIDGE_VERSION,
+            matterJsVersion: MATTER_JS_VERSION,
+            log: message => logged.push(message),
+        });
+        await own.listen();
+        try {
+            return await run(stub, own, logged);
+        } finally {
+            await own.close();
+        }
+    }
+
+    async function open(own: BridgeWsServer): Promise<TestClient> {
+        const client = await TestClient.connect(own.port);
+        await client.next(); // handshake
+        return client;
+    }
+
+    const COMMAND = golden.command_on_off.data as never;
+
+    it("is false with no client at all", async () => {
+        await withServer(async (stub, _own, logged) => {
+            assert.equal(stub.emitCommand(COMMAND), false);
+            assert.ok(logged.some(line => /Dropping command event .*no client is attached/.test(line)));
+        });
+    });
+
+    it("is false for a client that is connected but has not attached", async () => {
+        await withServer(async (stub, own) => {
+            const client = await open(own);
+            try {
+                assert.equal(stub.emitCommand(COMMAND), false);
+            } finally {
+                client.close();
+            }
+        });
+    });
+
+    it("is true for an attached client, which receives the frame", async () => {
+        await withServer(async (stub, own) => {
+            const client = await open(own);
+            try {
+                await client.request(golden.attach_with_endpoints.request);
+                assert.equal(stub.emitCommand(COMMAND), true);
+                assert.deepEqual(await client.next(), golden.command_on_off);
+            } finally {
+                client.close();
+            }
+        });
+    });
+
+    it("is true after a second client replaces the first, and only the new client gets the frame", async () => {
+        await withServer(async (stub, own) => {
+            const first = await open(own);
+            const second = await open(own);
+            try {
+                await first.request(golden.attach_with_endpoints.request);
+                await second.request(golden.attach_with_endpoints.request);
+                assert.equal(stub.emitCommand(COMMAND), true);
+                assert.deepEqual(await second.next(), golden.command_on_off);
+                await assert.rejects(first.next(300), /./, "the superseded client received the command");
+            } finally {
+                first.close();
+                second.close();
+            }
+        });
+    });
+
+    it("is false when the attached socket is not OPEN", async () => {
+        await withServer(async (stub, own, logged) => {
+            const client = await open(own);
+            // `ws` exposes `readyState` as a prototype getter; make the SERVER-side sockets read CLOSING.
+            const proto = WebSocket.prototype as unknown as Record<string, unknown>;
+            const original = Object.getOwnPropertyDescriptor(proto, "readyState");
+            assert.ok(original?.get !== undefined, "ws changed how readyState is exposed");
+            try {
+                await client.request(golden.attach_with_endpoints.request);
+                Object.defineProperty(proto, "readyState", {
+                    configurable: true,
+                    get(this: { _isServer?: boolean }) {
+                        return this._isServer === true ? WebSocket.CLOSING : (original.get as () => number).call(this);
+                    },
+                });
+                assert.equal(stub.emitCommand(COMMAND), false);
+                assert.ok(logged.some(line => /not OPEN/.test(line)));
+            } finally {
+                Object.defineProperty(proto, "readyState", original);
+                client.close();
+            }
+        });
     });
 });
 
