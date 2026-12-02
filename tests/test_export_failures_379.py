@@ -1390,39 +1390,30 @@ class TestLookupRereadAndReattach:
         h.bridge._device_lookup = lookup
         h.bridge.endpoint_specs()
         said = warnings_of(mock_logger)
-        assert "NONE of the 2 device(s)" in said and "Indigo could not be read for it" in said
+        assert "Indigo could not be read for 2 of the 2 device(s)" in said
+        assert "Indigo could not be read for it" in said
 
 
 class TestStopRaceAndLatchMode:
-    def test_r3_4_an_export_landing_in_the_stop_window_ends_with_a_client(
+    def test_r4_1_the_stop_tail_is_main_s_never_starting_a_client_from_the_loop(
             self, bridge_mod, mock_logger, devices):
+        """An export landing in the stop window is the pre-existing race (left, commented): the
+        tail must NOT call `start()` from the loop thread, where it would race an Indigo-thread one."""
         h = Harness(bridge_mod, mock_logger, devices, [])
         h.start()
         h.client.attached = True
         h.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] = 1
-        first = h.client
         real_stop_soon = h.bridge._stop_soon
 
         def racing_stop_soon(why):
-            h.store.upsert(ExportEntry(101, "onOffLight"))     # an export lands in the window
+            h.store.upsert(ExportEntry(101, "onOffLight"))
             real_stop_soon(why)
 
         h.bridge._stop_soon = racing_stop_soon
+        built_before = len(h.clients)
         h.bridge._on_attached(status([]), carried_replace_all=True)
-        assert h.bridge.client is not None and h.bridge.client is not first, "start() must re-run"
-
-    def test_r3_4_the_agent_stop_re_checks_the_store_in_the_executor(self, bridge_mod, mock_logger, devices):
-        import asyncio
-        h = Harness(bridge_mod, mock_logger, devices, [])
-        stopped = []
-        h.bridge._agent_started = True
-        h.bridge._agent_stop = lambda: stopped.append(1)
-        h.store.upsert(ExportEntry(101, "onOffLight"))
-        asyncio.run(h.bridge._stop_agent_if_unused())
-        assert stopped == []
-        h.store.remove(101)
-        asyncio.run(h.bridge._stop_agent_if_unused())
-        assert stopped == [1]
+        assert len(h.clients) == built_before, "no client may be built from the loop thread"
+        assert not hasattr(h.bridge, "_stop_agent_if_unused")
 
     def test_r3_5_the_last_thing_said_about_the_retry_mode_stays_true(
             self, bridge_mod, mock_logger, devices):
@@ -1440,3 +1431,38 @@ class TestStopRaceAndLatchMode:
         h.store.remove(101)
         h.bridge.health_tick()
         assert warnings_of(mock_logger).rstrip().endswith("and at every reconnect.")
+
+
+class TestRound4:
+    def test_r4_2_a_refused_migrate_does_not_claim_everything_is_being_removed(
+            self, bridge_mod, mock_logger, devices):
+        h = Harness(bridge_mod, mock_logger, devices,
+                    [ExportEntry(101, "onOffLight"), ExportEntry(102, "dimmableLight")])
+        h.start()
+        h.client.attached = True
+
+        def boom(_id):
+            raise RuntimeError("IPC timeout")
+
+        h.bridge._device_lookup = boom
+        assert h.bridge.reattach() is False
+        assert "NONE of the" not in warnings_of(mock_logger)
+        assert "attach" not in h.client.names()
+        # ...and its latch did not swallow the warning for the handshake that really sends [].
+        assert h.bridge.endpoint_specs() == []
+        said = warnings_of(mock_logger)
+        assert "Indigo could not be read for 2 of the 2 device(s)" in said
+        assert "The devices and the export list are fine" in said
+        assert "putting the devices right" not in said
+
+    def test_r4_3_the_refused_migrate_text_is_true_about_reconnects(
+            self, bridge_mod, mock_logger, devices):
+        h = Harness(bridge_mod, mock_logger, devices, [ExportEntry(102, "dimmableLight")])
+        h.start()
+        h.client.attached = True
+        h.bridge._device_lookup = lambda _id: (_ for _ in ()).throw(RuntimeError("IPC timeout"))
+        h.bridge.reattach()
+        said = errors_of(mock_logger)
+        assert "NOT told and no reconnect is coming on its own" in said
+        assert "stays driven by the old device" in said and "Reload the plugin" in said
+        assert "catches up at the next reconnect" not in said

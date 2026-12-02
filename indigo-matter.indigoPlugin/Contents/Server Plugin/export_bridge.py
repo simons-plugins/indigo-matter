@@ -1122,12 +1122,21 @@ class ExportBridge:
         attach. :meth:`endpoint_specs_checked` returns whether the list was incomplete, for the
         caller that can refuse to send it (:meth:`reattach`).
         """
-        return self.endpoint_specs_checked()[0]
+        declared, specs, failed_lookups = self._build_specs()
+        # Said only on a path that really SENDS this list (the handshake / rebuild provider).
+        self._warn_if_wholly_unbridgeable(declared, specs, failed_lookups)
+        return specs
 
     def endpoint_specs_checked(self) -> tuple:
-        """:meth:`endpoint_specs`, plus whether a device was left out because Indigo failed to
-        answer: ``(specs, incomplete)``. A return value, not an attribute, so two builds running
-        at once (the handshake's executor, a migrate) cannot read each other's answer."""
+        """The same build, plus whether a device was left out because Indigo failed to answer:
+        ``(specs, incomplete)``. A return value, not an attribute, so two builds running at once
+        (the handshake's executor, a migrate) cannot read each other's answer. It does NOT warn
+        that nothing can be bridged: its caller (:meth:`reattach`) may refuse to send."""
+        _declared, specs, failed_lookups = self._build_specs()
+        return specs, bool(failed_lookups)
+
+    def _build_specs(self) -> tuple:
+        """``(declared count, specs, ids whose Indigo lookup failed)``."""
         entries = self._store.all()
         specs = []
         failed_lookups: list = []
@@ -1135,8 +1144,7 @@ class ExportBridge:
             spec = self._spec_for(entry, failed_lookups)
             if spec is not None:
                 specs.append(spec)
-        self._warn_if_wholly_unbridgeable(len(entries), specs, failed_lookups)
-        return specs, bool(failed_lookups)
+        return len(entries), specs, failed_lookups
 
     def reattach(self) -> bool:
         """Full mid-session §3.1 ``attach`` — the #246 migrate nudge.
@@ -1219,8 +1227,10 @@ class ExportBridge:
             self._logger.error(
                 "Matter bridge: migrate reattach NOT SENT — Indigo could not be read for one or "
                 "more exported devices (named above), and a full re-sync without them would "
-                "withdraw their accessories from your ecosystems. The export list WAS saved; the "
-                "bridge node catches up at the next reconnect.")
+                "withdraw their accessories from your ecosystems. The export list WAS saved, but the "
+                "bridge node was NOT told and no reconnect is coming on its own: until then the "
+                "migrated accessory stays driven by the old device and is not updated. Reload the "
+                "plugin once Indigo is answering to apply it.")
             return False
         timeout = attach_timeout_for(len(specs))
         outer_timeout = timeout + REATTACH_RESULT_HEADROOM
@@ -1288,6 +1298,14 @@ class ExportBridge:
         if self._wholly_unbridgeable == reasons:
             return
         self._wholly_unbridgeable = reasons
+        if failed_lookups:
+            self._logger.warning(
+                "Matter bridge: Indigo could not be read for %d of the %d device(s) in the export "
+                "list (%s), and none of the others can be bridged, so the list sent to the bridge "
+                "node is empty. The devices and the export list are fine: their accessories are "
+                "withdrawn from paired ecosystems until the next successful reconnect restores "
+                "them.", len(failed_lookups), declared, reasons)
+            return
         self._logger.warning(
             "Matter bridge: NONE of the %d device(s) in the export list can be bridged right "
             "now — %s. Every exported accessory is being removed from paired ecosystems until "
@@ -2210,26 +2228,15 @@ class ExportBridge:
             # list is still empty: a debt discharged by an attach that also
             # carried real endpoints is an export we must keep serving, not
             # one to hang up on.
+            #
+            # Known, pre-existing window (as on main): an export landing between the
+            # empty-store check above and this drop finds a live client in `start()` and
+            # returns, so it can be left with no client until the next export change or a
+            # restart. Not closed here: `start()` is unlocked and runs launchctl, so calling
+            # it from the loop would race an Indigo-thread `start()`.
             self._stop_soon("closing the bridge client after the outstanding un-export")
-            if len(self._store):
-                # An export landed in the window between the check above and the drop: its
-                # `start()` found a live client and returned, so nothing would connect it.
-                self.start()
-            else:
-                self._fire(self._stop_agent_if_unused(),
-                           "stopping the bridge agent after the outstanding un-export")
-
-    async def _stop_agent_if_unused(self) -> None:
-        """:meth:`_stop_agent` off the loop, but only if nothing was exported meanwhile.
-
-        The re-check runs in the executor, immediately before the stop. A window of a few
-        instructions remains between that check and the stop itself (an export landing exactly
-        then still gets its agent started again by its own :meth:`start`)."""
-        def _stop() -> None:
-            if len(self._store) == 0 and self.client is None:
-                self._stop_agent()
-
-        await asyncio.get_running_loop().run_in_executor(None, _stop)
+            self._fire(self._stop_agent_off_loop(),
+                       "stopping the bridge agent after the outstanding un-export")
 
     def _un_export_mode(self) -> str:
         """``"retry"`` while the poll retries a stuck un-export (nothing exported), else
@@ -2656,7 +2663,13 @@ class ExportBridge:
             _release()
 
     async def _retry_with_spec(self, client, device_id: int, spec) -> None:
-        """Send one retry upsert, read the status back, and follow a dirty device with a fresh one."""
+        """Send one retry upsert, read the status back, and follow a dirty device with a fresh one.
+
+        Known gap (left, see review): the follow-up spec is built in an executor (state X1). If
+        the device changes to X2 before that upsert frame is sent, ``device_updated`` has already
+        sent ``set_state(X2)`` (the endpoint exists by then) and the follow-up ``upsert(X1)``
+        lands after it, leaving the node on X1 while ``_pushed`` says X2 until the next change.
+        """
         try:
             if self._store.get(device_id) is None:
                 return          # un-exported since the spec was built: do not re-create it
