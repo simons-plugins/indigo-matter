@@ -26,7 +26,10 @@ messages for a refused connection and the version check on a refusal change (see
   are exported it is tried again at the next reconnect or when the plugin next starts.
 - A device that Indigo failed to answer for (an Indigo lookup error, as opposed to the device not existing)
   is no longer treated as deleted. Before, the bridge could drop its export-list entry and remove its
-  accessory permanently after such a hiccup; now it is left out of that update only, with a warning.
+  accessory permanently after such a hiccup. Now the read is retried once, and if it fails again the device
+  is left out of that update with a warning; its export is kept, but a full re-sync without it withdraws its
+  accessory until the next reconnect. A migrate is not sent at all in that case ("saved, but the bridge node
+  was not told").
 - Migrating an accessory to another Indigo device now checks the node actually applied it; if not, the
   dialog says it was saved but not applied (or that it cannot tell), instead of confirming.
 - New states on the "Matter Bridge Health" device, usable in triggers: `exportFailures` (how many exported

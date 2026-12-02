@@ -871,12 +871,13 @@ class TestLookupFailureIsNotDeletion:
             return h.devices[device_id]
 
         h.bridge._device_lookup = lookup
-        specs = h.bridge.endpoint_specs()
+        specs, incomplete = h.bridge.endpoint_specs_checked()
         assert [spec.indigo_device_id for spec in specs] == [101]
         assert h.bridge._confirmed_deleted == set()
-        assert h.bridge.last_specs_incomplete is True
+        assert incomplete is True
         h.bridge.endpoint_specs()
-        assert warnings_of(mock_logger).count("NOT the device having been deleted") == 1
+        assert warnings_of(mock_logger).count("It is NOT deleted and its export is kept") == 1
+        assert "withdrawn from your ecosystems until the next reconnect" in warnings_of(mock_logger)
         h.bridge._on_attached(status([], endpoints=[101]))
         assert h.store.get(102) is not None, "the allow-list entry must survive a hiccup"
         assert "remove_endpoint" not in h.client.names()
@@ -888,9 +889,9 @@ class TestLookupFailureIsNotDeletion:
             return h.devices[device_id]
 
         h.bridge._device_lookup = lookup
-        h.bridge.endpoint_specs()
+        _specs, incomplete = h.bridge.endpoint_specs_checked()
         assert h.bridge._confirmed_deleted == {102}
-        assert h.bridge.last_specs_incomplete is False
+        assert incomplete is False
         h.bridge._on_attached(status([], endpoints=[101]))
         assert h.store.get(102) is None
         assert ("remove_endpoint", 102) in h.client.calls
@@ -906,12 +907,12 @@ class TestLookupFailureIsNotDeletion:
         h.bridge._device_lookup = lookup
         h.bridge.endpoint_specs()
         failing[0] = False
-        specs = h.bridge.endpoint_specs()
+        specs, incomplete = h.bridge.endpoint_specs_checked()
         assert sorted(spec.indigo_device_id for spec in specs) == [101, 102]
-        assert h.bridge.last_specs_incomplete is False
+        assert incomplete is False
         failing[0] = True
         h.bridge.endpoint_specs()
-        assert warnings_of(mock_logger).count("NOT the device having been deleted") == 2
+        assert warnings_of(mock_logger).count("It is NOT deleted and its export is kept") == 2
 
     def test_the_real_strict_lookup_tells_absent_from_failed(self, bridge_mod):
         import sys
@@ -1268,3 +1269,174 @@ class TestRefusedTextsMore:
         h.client.hello = SimpleNamespace(bridge_version="0.18.0")
         h.bridge._on_attach_refused(bridge_protocol.ERR_INTERNAL, "boom")
         assert "stop at the first device they cannot build" in errors_of(mock_logger)
+
+
+# ---------------------------------------------------------------------------
+# Review round 3
+# ---------------------------------------------------------------------------
+class TestDirtyWindowAndStoreRecheck:
+    def _failed(self, h):
+        h.bridge._now = Clock()
+        h.client.status = status([failure()], endpoints=[101])
+        h.bridge._apply_export_failures(h.client.status)
+        return h.bridge._now
+
+    def test_r3_1_a_change_during_the_background_build_is_followed(self, bridge_mod, h):
+        clock = self._failed(h)
+        real = h.bridge._spec_for
+        fired = []
+
+        def spec(entry, failed_lookups=None):
+            built = real(entry, failed_lookups)
+            if not fired and entry.indigo_device_id == 102:
+                fired.append(1)
+                h.devices[102].brightness = 77      # lands AFTER the device was read for this spec
+                h.bridge.device_updated(_dim(0), _dim(77))
+            return built
+
+        h.bridge._spec_for = spec
+        sent = []
+        orig = h.client.upsert_endpoint
+
+        async def upsert(spec_, timeout=None):
+            sent.append(dict(spec_.states))
+            return await orig(spec_, timeout)
+
+        h.client.upsert_endpoint = upsert
+        clock.advance(bridge_mod.EXPORT_BACKGROUND_RETRY_INTERVAL + 1)
+        h.bridge.health_tick()
+        assert len(sent) == 2, f"the change that arrived during the build was dropped: {sent}"
+        assert sent[-1]["level"] == 77
+
+    def test_r3_1_a_change_between_the_foreground_build_and_the_coroutine_start_is_followed(self, h):
+        import asyncio
+        clock = self._failed(h)
+        captured = []
+        h.bridge._fire = lambda coro, what, lost="": captured.append(coro) or True
+        h.devices[102].brightness = 90
+        h.bridge.device_updated(_dim(0), _dim(90))          # builds the spec, queues the retry
+        assert len(captured) == 1
+        h.devices[102].brightness = 77
+        h.bridge.device_updated(_dim(0), _dim(77))          # in flight: marks dirty
+        del h.bridge._fire                                  # the follow-up goes through the real one
+        sent = []
+        orig = h.client.upsert_endpoint
+
+        async def upsert(spec_, timeout=None):
+            sent.append(dict(spec_.states))
+            return await orig(spec_, timeout)
+
+        h.client.upsert_endpoint = upsert
+        asyncio.run(captured[0])
+        assert [s_["level"] for s_ in sent] == [90, 77]
+        assert clock is not None
+
+    def test_r3_3_a_device_un_exported_before_the_upsert_is_not_re_created(self, h):
+        import asyncio
+        self._failed(h)
+        captured = []
+        h.bridge._fire = lambda coro, what, lost="": captured.append(coro) or True
+        h.devices[102].brightness = 90
+        h.bridge.device_updated(_dim(0), _dim(90))
+        h.store.remove(102)                                 # un-exported between build and send
+        asyncio.run(captured[0])
+        assert "upsert_endpoint" not in h.client.names()
+        assert 102 not in h.bridge._retry_inflight
+
+    def test_r3_6_a_failing_foreground_build_releases_the_in_flight_mark(self, h, monkeypatch):
+        self._failed(h)
+
+        def boom(device_id):
+            raise RuntimeError("build failed")
+
+        monkeypatch.setattr(h.bridge, "_spec_for_device", boom)
+        with pytest.raises(RuntimeError):
+            h.bridge._retry_failed_export(h.client, 102)
+        assert 102 not in h.bridge._retry_inflight
+
+
+class TestLookupRereadAndReattach:
+    def test_r3_2b_one_failed_read_is_re_read_before_giving_up(self, h, mock_logger):
+        calls = []
+
+        def lookup(device_id):
+            calls.append(device_id)
+            if device_id == 102 and calls.count(102) == 1:
+                raise RuntimeError("transient IPC hiccup")
+            return h.devices[device_id]
+
+        h.bridge._device_lookup = lookup
+        specs, incomplete = h.bridge.endpoint_specs_checked()
+        assert sorted(spec.indigo_device_id for spec in specs) == [101, 102]
+        assert incomplete is False
+        assert "could not read Indigo device" not in warnings_of(mock_logger)
+
+    def test_r3_2c_a_migrate_reattach_with_an_incomplete_list_is_not_sent(self, h, mock_logger):
+        def lookup(device_id):
+            if device_id == 102:
+                raise RuntimeError("IPC lost")
+            return h.devices[device_id]
+
+        h.bridge._device_lookup = lookup
+        h.client.status = status([], endpoints=[101])
+        assert h.bridge.reattach() is False
+        assert "attach" not in h.client.names(), "a list missing a device would withdraw its accessory"
+        assert "migrate reattach NOT SENT" in errors_of(mock_logger)
+
+    def test_r3_2d_every_entry_failing_the_lookup_is_said_plainly(self, h, mock_logger):
+        def lookup(device_id):
+            raise RuntimeError("IPC lost")
+
+        h.bridge._device_lookup = lookup
+        h.bridge.endpoint_specs()
+        said = warnings_of(mock_logger)
+        assert "NONE of the 2 device(s)" in said and "Indigo could not be read for it" in said
+
+
+class TestStopRaceAndLatchMode:
+    def test_r3_4_an_export_landing_in_the_stop_window_ends_with_a_client(
+            self, bridge_mod, mock_logger, devices):
+        h = Harness(bridge_mod, mock_logger, devices, [])
+        h.start()
+        h.client.attached = True
+        h.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] = 1
+        first = h.client
+        real_stop_soon = h.bridge._stop_soon
+
+        def racing_stop_soon(why):
+            h.store.upsert(ExportEntry(101, "onOffLight"))     # an export lands in the window
+            real_stop_soon(why)
+
+        h.bridge._stop_soon = racing_stop_soon
+        h.bridge._on_attached(status([]), carried_replace_all=True)
+        assert h.bridge.client is not None and h.bridge.client is not first, "start() must re-run"
+
+    def test_r3_4_the_agent_stop_re_checks_the_store_in_the_executor(self, bridge_mod, mock_logger, devices):
+        import asyncio
+        h = Harness(bridge_mod, mock_logger, devices, [])
+        stopped = []
+        h.bridge._agent_started = True
+        h.bridge._agent_stop = lambda: stopped.append(1)
+        h.store.upsert(ExportEntry(101, "onOffLight"))
+        asyncio.run(h.bridge._stop_agent_if_unused())
+        assert stopped == []
+        h.store.remove(101)
+        asyncio.run(h.bridge._stop_agent_if_unused())
+        assert stopped == [1]
+
+    def test_r3_5_the_last_thing_said_about_the_retry_mode_stays_true(
+            self, bridge_mod, mock_logger, devices):
+        h = Harness(bridge_mod, mock_logger, devices, [])
+        h.start()
+        h.bridge._now = Clock()
+        h.client.attached = True
+        h.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] = 2
+        h.client.status = status([failure(101, stage="remove", live=True)])
+        h.bridge._on_attached(h.client.status, carried_replace_all=True)
+        assert "about every 5 minutes" in warnings_of(mock_logger)
+        h.store.upsert(ExportEntry(101, "onOffLight"))             # the user exports a device
+        h.bridge.health_tick()
+        assert warnings_of(mock_logger).rstrip().endswith("when the plugin next starts.")
+        h.store.remove(101)
+        h.bridge.health_tick()
+        assert warnings_of(mock_logger).rstrip().endswith("and at every reconnect.")
