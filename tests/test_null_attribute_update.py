@@ -850,15 +850,43 @@ def _lock_dev(states, **extra):
                            id=77, name="Door", states=states, **extra)
 
 
-def test_toggle_sends_lock_door_when_lockstate_shows_unknown_but_onoffstate_does_not(mock_indigo_base):
+def test_toggle_sends_lock_door_when_lockstate_shows_unknown_but_onoffstate_does_not(
+        mock_indigo_base, caplog):
+    import logging
     import indigo
     from matter_handlers.base import TOGGLE_FALLBACK_WARNED
     from matter_handlers.door_lock import DoorLockHandler
     TOGGLE_FALLBACK_WARNED.clear()
     dev = _lock_dev({"onOffState": True, "lockState": "locked", "lockState.ui": "unknown"})
     action = SimpleNamespace(deviceAction=indigo.kDeviceAction.Toggle)
-    assert DoorLockHandler().handle_indigo_action(dev, action).command == "LockDoor"
+    handler = DoorLockHandler()
+
+    def warnings():
+        return [r for r in caplog.records if r.levelno == logging.WARNING]
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(3):
+            assert handler.handle_indigo_action(dev, action).command == "LockDoor"
+        assert len(warnings()) == 1, "warn once per device, not on every Toggle"
+        del dev.states["lockState.ui"]                      # the lock reads usable again
+        assert handler.handle_indigo_action(dev, action).command == "UnlockDoor"
+        dev.states["lockState.ui"] = "unknown"              # a later bad episode warns again
+        assert handler.handle_indigo_action(dev, action).command == "LockDoor"
+        assert len(warnings()) == 2
     TOGGLE_FALLBACK_WARNED.clear()
+
+
+def test_a_refused_flag_write_warns_once_per_state_not_per_call(ds, indigo_env, mock_logger):
+    ds.create_from_raw(LOCK, "Door")
+    dev = _dev_of(ds, 108)
+
+    def refuse(*_a, **_k):
+        raise RuntimeError("refused")
+    dev.updateStateOnServer = refuse
+    for _ in range(3):
+        ds.handle_event(_wire(108, "1/257/0", None))
+    refusals = [m for m in _lines(mock_logger.warning) if "refused" in m]
+    assert len(refusals) == 2
+    assert any("'onOffState'" in m for m in refusals) and any("'lockState'" in m for m in refusals)
 
 
 def test_an_unreadable_display_text_is_unusable_for_toggle_and_warns(mock_indigo_base, caplog):

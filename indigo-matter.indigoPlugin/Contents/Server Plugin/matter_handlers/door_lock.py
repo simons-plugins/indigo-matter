@@ -226,10 +226,13 @@ class DoorLockHandler(ClusterHandler):
             # lock whose onOffState or lockState is shown as "unknown" (#397): the two flag writes
             # are separate, so one may have been refused while the other succeeded.
             outcome = "LockDoor was sent (the safe direction)"
-            currently_locked = shown_on_state(indigo_dev, outcome)
-            if currently_locked is not None and _shown_unknown(indigo_dev, "lockState"):
+            if _shown_unknown(indigo_dev, "lockState"):
+                # Checked BEFORE shown_on_state: a usable onOffState there would forget the
+                # device and make this warn on every Toggle instead of once.
                 warn_unusable_state(indigo_dev, 'lockState is shown as "unknown"', outcome)
                 currently_locked = None
+            else:
+                currently_locked = shown_on_state(indigo_dev, outcome)
             command = self.CMD_UNLOCK if currently_locked else self.CMD_LOCK
         else:
             return None

@@ -3076,7 +3076,7 @@ class DeviceSync:
                 return ()
             failed = self.apply_states(
                 fresh.id, kv, clear_error=False, count_as_read=False,
-                warn_once_key=("null-unknown", fresh.id, kv[0]["key"]))
+                warn_once_key=("null-unknown", fresh.id))
             return tuple(item["key"] for item in kv if item["key"] not in failed)
         except Exception as exc:  # pylint: disable=broad-except
             # Absorbing: a failed display flag leaves the state showing its last value,
@@ -4541,6 +4541,9 @@ class DeviceSync:
         for kv in kvlist:
             if kv["key"] not in written and self._write_changes_nothing(dev, kv):
                 continue
+            once_key = warn_once_key
+            if once_key is not None and once_key[0] == "null-unknown":
+                once_key = (*once_key[:2], kv["key"])  # #397: one warning per state, not per call
             # KEYWORDS ONLY past ``value``. The real signature (Indigo 2026.1) is
             # updateStateOnServer(key, value, decimalPlaces=-1, triggerEvents=True,
             # clearErrorState=True, uiValue=None): a positional False here lands in
@@ -4557,13 +4560,13 @@ class DeviceSync:
             except Exception as exc:  # pylint: disable=broad-except
                 # one refused state write must not stop the others; named and counted
                 failed.add(kv["key"])
-                if warn_once_key is None:
+                if once_key is None:
                     self.logger.warning("%s: could not write state %r: %s",
                                         device_log_name(getattr(dev, "id", "?")), kv["key"], exc)
                     continue
-                log = self.logger.debug if warn_once_key in self._clear_failure_warned else self.logger.warning
-                self._clear_failure_warned.add(warn_once_key)
-                if warn_once_key[0] == "null-unknown":  # #397: marking a null reading unknown
+                log = self.logger.debug if once_key in self._clear_failure_warned else self.logger.warning
+                self._clear_failure_warned.add(once_key)
+                if once_key[0] == "null-unknown":  # #397: marking a null reading unknown
                     log("%s: could not write state %r to mark it unknown: %s; further refusals "
                         "are logged at debug", device_log_name(getattr(dev, "id", "?")),
                         kv["key"], exc)
@@ -4571,7 +4574,7 @@ class DeviceSync:
                 log("%s: could not write state %r while clearing the failure text of setting %r: %s; "
                     "the clear is retried on each matching report, and further refusals are logged "
                     "at debug", device_log_name(getattr(dev, "id", "?")), kv["key"],
-                    warn_once_key[-1], exc)
+                    once_key[-1], exc)
         return failed
 
     @staticmethod
