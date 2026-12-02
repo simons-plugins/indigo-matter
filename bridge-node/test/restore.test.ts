@@ -33,6 +33,7 @@ import { type Endpoint, Environment, Environmental, Logger, Seconds, ServerNode,
 import { AdministratorCommissioning } from "@matter/main/clusters/administrator-commissioning";
 import { DeviceCommissioner, FabricManager, FailsafeContext } from "@matter/main/protocol";
 import { OnOffServer } from "@matter/main/behaviors/on-off";
+import { DeviceTypeConformanceService } from "@matter/main/node";
 
 import {
     ENDPOINT_MAP_FILE,
@@ -1498,6 +1499,141 @@ describe("issue #220: a battery survives a restart", () => {
             );
         } finally {
             await session.close();
+        }
+    });
+});
+
+describe("issue #380: an alarm published by 0.19.0 gains its wired PowerSource on restore", () => {
+    // Written by bridge 0.19.0 (see the README beside it): a MAINS coAlarm published with no PowerSource, and a
+    // BATTERY smokeAlarm. Booted on a copy, through the real `node.ts` restore path, before any attach.
+    const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "test", "fixtures", "bridge-0.19.0-storage");
+    const MAINS = 333;
+    const BATTERY = 444;
+
+    function copyFixture(): string {
+        const storagePath = storage();
+        cpSync(FIXTURE, storagePath, { recursive: true });
+        rmSync(join(storagePath, "README.md"));
+        rmSync(join(storagePath, "generate.mjs"));
+        return storagePath;
+    }
+    const version = (endpoint: Endpoint): number =>
+        (endpoint.stateOf("bridgedDeviceBasicInformation") as { configurationVersion: number }).configurationVersion;
+    const rootVersion = (server: ServerNode): number =>
+        (server.state.basicInformation as { configurationVersion: number }).configurationVersion;
+    const violations = (server: ServerNode, endpoint: Endpoint): string[] =>
+        [...server.env.get(DeviceTypeConformanceService).validate(endpoint, { refuse: false }).values()]
+            .flat()
+            .map(violation => `${violation.requirement}: ${violation.detail}`);
+
+    it("the fixture really is the 0.19.0 shape: no marker on either alarm, battery recorded on one", () => {
+        const map = readMap(FIXTURE);
+        assert.equal(map.endpoints[uniqueIdFor(MAINS)]!.powerSource, undefined);
+        assert.equal(map.endpoints[uniqueIdFor(MAINS)]!.battery, undefined);
+        assert.equal(map.endpoints[uniqueIdFor(BATTERY)]!.battery, true);
+    });
+
+    it("keeps the numbers, adds 47/0x0011 with a correct endpointList, bumps once, records the marker; a second restart bumps nothing", async () => {
+        const storagePath = copyFixture();
+        const written = readMap(storagePath);
+        const first = await boot(storagePath);
+        let afterFirst: { mains: number; battery: number; root: number };
+        try {
+            const mains = childOf(first.bridge.server, MAINS);
+            const battery = childOf(first.bridge.server, BATTERY);
+            assert.ok(mains !== undefined && battery !== undefined, "both alarms restored before any attach");
+            assert.equal(Number(mains.number), written.endpoints[uniqueIdFor(MAINS)]!.number);
+            assert.equal(Number(battery.number), written.endpoints[uniqueIdFor(BATTERY)]!.number);
+
+            const descriptor = mains.stateOf("descriptor") as {
+                serverList: unknown[];
+                deviceTypeList: Array<{ deviceType: unknown }>;
+            };
+            assert.ok(descriptor.serverList.map(Number).includes(47));
+            assert.ok(descriptor.deviceTypeList.some(dt => Number(dt.deviceType) === 17));
+            const power = mains.stateOf("powerSource") as { endpointList: unknown[]; status: number };
+            assert.deepEqual(power.endpointList.map(Number), [Number(mains.number)], "the wired source powers THIS endpoint");
+            assert.equal(power.status, 1);
+            assert.deepEqual(violations(first.bridge.server, mains), []);
+
+            const batteryPower = battery.stateOf("powerSource") as Record<string, unknown>;
+            assert.equal(batteryPower.description, "Battery power");
+            assert.deepEqual(violations(first.bridge.server, battery), []);
+
+            // Bumped exactly once, on the alarm that CHANGED shape and nowhere else.
+            assert.equal(version(mains), 2, "the mains alarm's own ConfigurationVersion moves once (1 -> 2)");
+            assert.equal(version(battery), 1, "the battery alarm did not change shape");
+            assert.equal(rootVersion(first.bridge.server), 3, "matter.js moves the root with it (2 -> 3), once");
+            afterFirst = { mains: version(mains), battery: version(battery), root: rootVersion(first.bridge.server) };
+
+            assert.equal(readMap(storagePath).endpoints[uniqueIdFor(MAINS)]!.powerSource, "wired", "marker written");
+            assert.equal(readMap(storagePath).endpoints[uniqueIdFor(BATTERY)]!.powerSource, undefined);
+        } finally {
+            await first.close();
+        }
+
+        const second = await boot(storagePath);
+        try {
+            const mains = childOf(second.bridge.server, MAINS)!;
+            assert.equal(version(mains), afterFirst.mains, "a second restart must not bump again");
+            assert.equal(version(childOf(second.bridge.server, BATTERY)!), afterFirst.battery);
+            assert.equal(rootVersion(second.bridge.server), afterFirst.root);
+            assert.equal(Number(mains.number), written.endpoints[uniqueIdFor(MAINS)]!.number);
+            assert.deepEqual(
+                (mains.stateOf("powerSource") as { endpointList: unknown[] }).endpointList.map(Number),
+                [Number(mains.number)],
+                "endpointList is set on every restore, not only the upgrading one",
+            );
+        } finally {
+            await second.close();
+        }
+    });
+
+    it("an attach after the upgrade is an update of the same endpoints (no recreate, no further bump)", async () => {
+        const storagePath = copyFixture();
+        const session = await boot(storagePath);
+        try {
+            const before = numbersOf(session.bridge);
+            const mainsVersion = version(childOf(session.bridge.server, MAINS)!);
+            const { status } = await attach(session.client, "a380", [
+                { indigoDeviceId: MAINS, role: "coAlarm", label: "Fixture CO Alarm", reachable: true, states: { co: false }, options: {}, battery: false },
+                { indigoDeviceId: BATTERY, role: "smokeAlarm", label: "Fixture Smoke Alarm", reachable: true, states: { smoke: false, batteryLevel: 80 }, options: {}, battery: true },
+            ]);
+            assert.equal(status.error_code, undefined, JSON.stringify(status));
+            assert.deepEqual(numbersOf(session.bridge), before);
+            assert.equal(version(childOf(session.bridge.server, MAINS)!), mainsVersion);
+            assert.ok(!session.logged.some(line => /Recreating/.test(line)), session.logged.join("\n"));
+        } finally {
+            await session.close();
+        }
+    });
+
+    it("a NEWLY created mains alarm gets the marker at once and is never bumped by a later restart", async () => {
+        const storagePath = storage();
+        const first = await boot(storagePath);
+        let after: number;
+        try {
+            const { status } = await attach(first.client, "n380", [
+                { indigoDeviceId: MAINS, role: "coAlarm", label: "New CO Alarm", reachable: true, states: { co: false }, options: {}, battery: false },
+            ]);
+            assert.equal(status.error_code, undefined, JSON.stringify(status));
+            const alarm = childOf(first.bridge.server, MAINS)!;
+            assert.equal(readMap(storagePath).endpoints[uniqueIdFor(MAINS)]!.powerSource, "wired");
+            assert.deepEqual(
+                (alarm.stateOf("powerSource") as { endpointList: unknown[] }).endpointList.map(Number),
+                [Number(alarm.number)],
+            );
+            assert.equal(version(alarm), 1, "creation bumps the root (the set changed), not the new accessory's own");
+            after = rootVersion(first.bridge.server);
+        } finally {
+            await first.close();
+        }
+        const second = await boot(storagePath);
+        try {
+            assert.equal(version(childOf(second.bridge.server, MAINS)!), 1);
+            assert.equal(rootVersion(second.bridge.server), after, "a marked alarm restores with no bump at all");
+        } finally {
+            await second.close();
         }
     });
 });

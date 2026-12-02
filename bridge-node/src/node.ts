@@ -56,8 +56,14 @@ import {
 import { ChurnDetector, churnWarning } from "./churn.js";
 import type { BridgeConfig } from "./config.js";
 import { CountdownStore } from "./countdowns.js";
-import { ENDPOINT_MAP_FILE, EndpointMapStore, type LiveEndpointNumber, refuseReasonFor } from "./endpoint-map.js";
-import { type BridgedIdentity, isSupportedRole } from "./endpoints.js";
+import {
+    ENDPOINT_MAP_FILE,
+    EndpointMapStore,
+    type LiveEndpointNumber,
+    refuseReasonFor,
+    type RestorableEndpoint,
+} from "./endpoint-map.js";
+import { type BridgedIdentity, hasWiredPowerSource, isSupportedRole } from "./endpoints.js";
 import {
     type BridgeFacade,
     type CommandEventData,
@@ -443,10 +449,10 @@ export class BridgeNode implements BridgeFacade {
         environment.vars.set("runtime.signals", false);
         // matter.js 0.18 validates every endpoint's device type against its conformance rules,
         // in the mode `endpoint.validation` names ("warn" by default, "strict" refuses). Pinned
-        // here rather than inherited: a device type this bridge builds loosely (the smoke/CO
-        // endpoint lacked Power Source until 0.19.1, #380) is logged, not refused, ONLY in
-        // "warn" — a strict default (or a stray MATTER_ENDPOINT_VALIDATION) would fail it, and
-        // with it every attach.
+        // here rather than inherited: since 0.19.1 no supported role has a violation (the
+        // smoke/CO endpoint lacked Power Source before, #380), so this guards a FUTURE one — a
+        // device type that fails conformance is logged, not refused, ONLY in "warn"; a strict
+        // default (or a stray MATTER_ENDPOINT_VALIDATION) would fail it, and with it every attach.
         environment.vars.set("endpoint.validation", "warn");
 
         const server = await ServerNode.create({
@@ -684,11 +690,41 @@ export class BridgeNode implements BridgeFacade {
         }
 
         const restored = await this.registry.restore(specs);
+        await this.noteWiredUpgrades(restorable);
         this.log(
             `Restored ${restored} of ${specs.length} endpoint(s) from the endpoint map before going ` +
                 "online, all unreachable until the plugin attaches — the bridge is never online with an " +
                 "empty accessory list (issue #141)",
         );
+    }
+
+    /**
+     * Issue #380 — an alarm an older bridge published WITHOUT the wired
+     * PowerSource has just been rebuilt WITH it, under the same endpoint number
+     * (so `PartsList` says nothing happened). Bump its ConfigurationVersion
+     * once so controllers re-read it, then record the marker so no later start
+     * does. Entries that already carry the marker (or have a battery, or are
+     * not alarms) are skipped, so a second restart bumps nothing.
+     */
+    private async noteWiredUpgrades(restorable: readonly RestorableEndpoint[]): Promise<void> {
+        const upgraded = restorable
+            .filter(
+                entry =>
+                    isRole(entry.role) &&
+                    hasWiredPowerSource(entry.role, entry.battery === true) &&
+                    entry.powerSource !== "wired",
+            )
+            .map(entry => entry.uniqueId);
+        if (upgraded.length === 0) {
+            return;
+        }
+        const bumped = await this.registry.noteWiredPowerSourceAdded(upgraded);
+        this.log(
+            `${bumped} smoke/CO alarm(s) restored with the wired PowerSource an earlier bridge did not publish ` +
+                "(same endpoint number); ConfigurationVersion bumped once so controllers re-read them (issue #380)",
+        );
+        // Persist the marker now: the next drift check would, but that is only after the first attach.
+        this.checkDrift();
     }
 
     /**
@@ -1468,6 +1504,7 @@ export class BridgeNode implements BridgeFacade {
             role: identity.role,
             label: identity.label,
             battery: identity.battery,
+            wired: identity.wired,
             deviceId: identity.indigoDeviceId,
         }));
     }

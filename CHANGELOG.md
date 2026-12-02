@@ -10,15 +10,22 @@ published, and this plugin still installs bridge node 0.19.0. Nothing changes on
 plugin release installs 0.19.1 and you run the "Install/update the Matter bridge" menu item.
 
 - A smoke or CO alarm exported with no battery was published without a Power Source, which Matter's smoke/CO
-  alarm device type requires. matter.js 0.18 logged a warning about it every time the bridge attached it
-  ("PowerSource requires min 1 endpoint"). Bridge node 0.19.1 gives such an alarm a mains Power Source
-  (mains supply, in use). It is on the alarm's own accessory, not a new one, so the alarm keeps its name and
-  room and is not removed and re-added. Alarms with a battery are unchanged, as is every other device type.
-  An alarm that later reports a battery is rebuilt with a battery Power Source, the same as any device that
-  gains one.
-- Apple Home does not read the smoke/CO alarm information at all, so you will not see this there. It is for
-  Alexa, Google and the Matter specification.
-- Not run on hardware. The automated tests check that the warning is gone and what the alarm now publishes.
+  alarm device type requires. matter.js 0.18 logged a warning about it each time the bridge started or the
+  alarm was added ("PowerSource requires min 1 endpoint"). Bridge node 0.19.1 gives such an alarm a mains
+  Power Source on the alarm's own accessory. "No battery" here means the Indigo device reports no battery
+  level (a panel zone, or a battery detector that has not reported yet), so the mains supply, its AC type and
+  "in use" status are assumptions, not readings. The bridge does not remove and re-add an alarm that was
+  already exported (it keeps its endpoint number); it signals a configuration change once, so controllers
+  re-read it, and records that in its endpoint map so later starts do not signal again. The alarm's Power
+  Source now lists the alarm's own endpoint rather than "the whole bridge". Alarms with a battery are
+  unchanged, as is every other device type. An alarm that later reports a battery is rebuilt with a battery
+  Power Source, the same as any device that gains one.
+- Apple Home never reads the smoke/CO alarm cluster and shows the alarm as "Not Supported", so you will not see
+  this there. It brings the alarm in line with the Matter specification. Whether Alexa or Google behave any
+  differently has not been checked.
+- Not run on hardware. The automated tests check that matter.js's conformance check no longer finds the
+  violation, what the alarm now publishes, and that a storage directory written by 0.19.0 restores with the
+  same endpoint numbers and one configuration-change signal.
 
 ## 2026.41.0 — The plugin now installs bridge node 0.19.0, and two failure log lines are corrected
 
