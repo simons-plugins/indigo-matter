@@ -210,6 +210,20 @@ export interface EndpointRecord {
      */
     battery?: true;
     /**
+     * Set by {@link recordFor}/{@link noteRestorable} (issue #380): the live
+     * endpoint this entry witnesses was published WITH the wired PowerSource
+     * (a smoke/CO alarm with no battery). **Add-only, same convention as
+     * {@link battery}** — absent on every ordinary entry and on every file a
+     * bridge older than 0.19.1 wrote. It is how the boot-time restore tells an
+     * alarm an older bridge published WITHOUT one (marker absent, needs one:
+     * bump its ConfigurationVersion once, then record this) from one already
+     * published with it (marker present: nothing to say). A 0.19.0 reader
+     * never looks at the key (see {@link readRecord}), so the schema stays 2;
+     * on a downgrade that rewrites the entry the marker is dropped, and the
+     * re-upgrade simply bumps once more, which is harmless.
+     */
+    powerSource?: "wired";
+    /**
      * Set by {@link recordFor}/{@link noteRestorable}: the Indigo device
      * CURRENTLY driving this published identity. Absent means "the key's own
      * derivation" — every record whose identity has never been retargeted
@@ -282,6 +296,8 @@ export interface LiveEndpointNumber {
      * disk — see {@link noteRestorable}'s add-only handling.
      */
     battery?: boolean;
+    /** Issue #380 — the live endpoint carries the wired PowerSource; add-only like {@link battery}. */
+    wired?: boolean;
     /**
      * Issues #219/#240 — the Indigo device driving this live endpoint right
      * now. Optional for the same reason `role`/`label`/`battery` are: a
@@ -301,6 +317,8 @@ export interface RestorableEndpoint {
     label: string;
     /** Issue #220 — `true` only when the persisted entry has ever seen one. */
     battery?: true;
+    /** Issue #380 — the entry was published with the wired PowerSource; absent on an older bridge's entry. */
+    powerSource?: "wired";
     /**
      * The device `node.ts`'s restore-on-start builds the spec for. Resolved
      * by {@link EndpointMapStore.restorable} from
@@ -381,6 +399,10 @@ function readRecord(value: unknown, uniqueId: string, notes: string[]): Endpoint
     // is simply not evidence of a battery, never a reason to reject the entry.
     if (candidate.battery === true) {
         record.battery = true;
+    }
+    // Same tolerance again (issue #380): anything but the literal "wired" is no evidence.
+    if (candidate.powerSource === "wired") {
+        record.powerSource = "wired";
     }
     // Same tolerance again (issues #219/#240): anything that is not a finite
     // integer is simply not evidence of a driving device, never a reason to
@@ -504,6 +526,9 @@ function recordFor(entry: LiveEndpointNumber): EndpointRecord {
     if (entry.battery === true) {
         record.battery = true;
     }
+    if (entry.wired === true) {
+        record.powerSource = "wired";
+    }
     // Issues #219/#240 — a FRESH record simply carries whatever device id
     // the live entry reports; there is nothing to replace yet (that is
     // `noteRestorable`'s job, for a record that already exists).
@@ -553,6 +578,11 @@ function noteRestorable(record: EndpointRecord, entry: LiveEndpointNumber): bool
     // pass already recorded.
     if (entry.battery === true && !record.battery) {
         record.battery = true;
+        changed = true;
+    }
+    // Add-only (issue #380), same rule as the battery marker above.
+    if (entry.wired === true && record.powerSource !== "wired") {
+        record.powerSource = "wired";
         changed = true;
     }
     // Replace-on-change (issues #219/#240) — see the doc comment above.
@@ -823,9 +853,31 @@ export class EndpointMapStore {
                 // the one thing that stops every battery accessory losing
                 // PowerSource on the very next restart.
                 ...(record.battery ? { battery: true as const } : {}),
+                ...(record.powerSource === "wired" ? { powerSource: "wired" as const } : {}),
             });
         }
         return restorable;
+    }
+
+    /**
+     * Issue #380 — record the add-only wired-PowerSource marker for exactly
+     * these identities (the alarms whose ConfigurationVersion bump succeeded).
+     * Unknown or already-marked identities are skipped. Returns how many were
+     * newly marked; writes only when that is more than zero.
+     */
+    markWired(uniqueIds: readonly string[]): number {
+        let marked = 0;
+        for (const uniqueId of uniqueIds) {
+            const record = this.#endpoints.get(uniqueId);
+            if (record !== undefined && record.powerSource !== "wired") {
+                record.powerSource = "wired";
+                marked += 1;
+            }
+        }
+        if (marked > 0) {
+            this.persist(`recorded the wired PowerSource marker for ${marked} smoke/CO alarm(s)`);
+        }
+        return marked;
     }
 
     /**

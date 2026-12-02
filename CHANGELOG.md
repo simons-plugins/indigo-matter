@@ -3,6 +3,31 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.41.1 — A mains-powered smoke or CO alarm is fixed in bridge node 0.19.1 (not published or installed yet)
+
+**This release changes nothing you can see yet.** The fix is in bridge node 0.19.1, which has not been
+published, and this plugin still installs bridge node 0.19.0. Nothing changes on your system until a later
+plugin release installs 0.19.1 and you run the "Install/update the Matter bridge" menu item.
+
+- A smoke or CO alarm exported with no battery was published without a Power Source, which Matter's smoke/CO
+  alarm device type requires. matter.js 0.18 logged a warning about it each time the bridge started or the
+  alarm was added ("PowerSource requires min 1 endpoint"). Bridge node 0.19.1 gives such an alarm a mains
+  Power Source on the alarm's own accessory. "No battery" here means the Indigo device reports no battery
+  level (a panel zone, or a battery detector that has not reported yet), so the mains supply, its AC type and
+  "in use" status are assumptions, not readings. The bridge does not remove and re-add an alarm that was
+  already exported (it keeps its endpoint number); it signals a configuration change once, so controllers
+  re-read it, and records that in its endpoint map so later starts do not signal again (if the signal
+  fails it is logged and tried again at the next start). The alarm's Power
+  Source now lists the alarm's own endpoint rather than "the whole bridge". Alarms with a battery are
+  unchanged, as is every other device type. An alarm that later reports a battery is rebuilt with a battery
+  Power Source, the same as any device that gains one.
+- Apple Home never reads the smoke/CO alarm cluster and shows the alarm as "Not Supported", so you will not see
+  this there. It brings the alarm in line with the Matter specification. Whether Alexa or Google behave any
+  differently has not been checked.
+- Not run on hardware. The automated tests check that matter.js's conformance check no longer finds the
+  violation, what the alarm now publishes, and that a storage directory written by 0.19.0 restores with the
+  same endpoint numbers and one configuration-change signal.
+
 ## 2026.41.0 — The plugin now installs bridge node 0.19.0, and two failure log lines are corrected
 
 **To get bridge node 0.19.0, run the "Install/update the Matter bridge" menu item once** (Plugins > Matter).

@@ -547,7 +547,14 @@ as both would leave it permanently telling your ecosystem that its CO reading
 is fine — a reassurance nothing actually measured. If you have a combined
 smoke/CO unit that Indigo presents as two devices, export each one under its
 own role. There is deliberately no self-test: Matter makes that command
-optional, and the plugin has nothing to run.
+optional, and the plugin has nothing to run. Matter's alarm device type
+requires a Power Source, so a smoke or CO alarm with no battery reading is
+published with a mains one (bridge node 0.19.1 and later; earlier versions
+left it out). The mains supply is an assumption: "no battery" only means Indigo
+reports no battery level. Apple Home never reads the alarm information and
+shows the alarm as "Not Supported"; this brings the alarm in line with the
+Matter specification, and whether Alexa or Google behave any differently has
+not been checked.
 
 **Heat alarms have no Matter equivalent and are not offered a role.** Matter's
 alarm device type senses smoke and carbon monoxide only, so a heat zone would
