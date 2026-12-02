@@ -312,6 +312,8 @@ class FakeDev:
         value. NOT measured, modelled as removal on a changed non-bool numeric value and as
         kept otherwise: ``temperatureInput1``, a String written with a changed value, ``""`` on
         ``sensorValue``. Do not widen this into a type rule: the cells above are the evidence.
+        ASSUMED, not measured: "the same value" is plain numeric equality (int 0 and float 0.0 are
+        the same, as in production's ``_write_changes_nothing``); a bool is never the same as a number.
         """
         held = self.states.get(key)
         self.states[key] = value
@@ -323,7 +325,7 @@ class FakeDev:
         elif key == "sensorValue":
             self.states.pop(ui_key, None)
         elif (isinstance(value, (int, float)) and not isinstance(value, bool)
-              and not (type(held) is type(value) and held == value)):
+              and not (not isinstance(held, bool) and held == value)):
             self.states.pop(ui_key, None)
 
     def stateListOrDisplayStateIdChanged(self):

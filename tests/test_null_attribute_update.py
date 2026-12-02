@@ -463,7 +463,8 @@ def test_a_sensor_recovers_from_unknown_with_its_own_display(ds, indigo_env):
 
 
 class _TouchFatal:
-    """A device whose every state write raises: proves nothing was written."""
+    """A device whose every state write raises AND is recorded in ``dev.attempts``. The write paths
+    catch the raise, so only ``dev.attempts == []`` proves nothing was attempted."""
 
     @staticmethod
     def arm(dev):
@@ -486,7 +487,7 @@ def test_a_restart_whose_snapshot_is_still_null_writes_nothing(ds, indigo_env):
     assert dev.states["onOffState.ui"] == "unknown"
     restarted = type(ds)(ds.registry, ds.logger)          # a new plugin run: no in-memory memory
     _TouchFatal.arm(dev)
-    restarted.reconcile_all([nulled])                      # would raise if it wrote
+    restarted.reconcile_all([nulled])                      # an attempted write lands in dev.attempts
     restarted.handle_event(_wire(108, "1/257/0", None))
     assert dev.attempts == [], "a write was attempted (and swallowed by the write path)"
     assert dev.states["onOffState.ui"] == "unknown"
@@ -698,7 +699,8 @@ def test_a_refused_flag_write_warns_once_not_on_every_null(ds, indigo_env, mock_
 def test_a_batch_that_raises_does_not_skip_the_deferred_flags(ds, indigo_env, mock_logger):
     """A batch of real readings that raises must not stop the "unknown" flag for the null in the same
     priming pass. The snapshot carries a real mapped attribute (battery) beside the null temperature,
-    so a batch IS sent; the test records that the injected failure was reached."""
+    so a batch IS sent; the test records that the injected failure was reached. It also pins that
+    the batch failure propagates out of ``_prime_states`` (``pytest.raises``) after the flag is written."""
     ds.create_from_raw(TEMP, "Temp")
     dev = _dev_of(ds, 103)
     dev.states["batteryLevel"] = 0          # a state the PowerSource handler maps to
