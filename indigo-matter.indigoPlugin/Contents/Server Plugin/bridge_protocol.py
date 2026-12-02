@@ -133,6 +133,10 @@ FAILED_ENDPOINT_WARNING_PREFIX = "export failed for device"
 #: #379 — ``StatusReport.failedEndpoints`` (additive, ``protocolVersion`` stays 2).
 KEY_FAILED_ENDPOINTS = "failedEndpoints"
 
+#: #379 — the first bridge-node version that sends ``failedEndpoints`` (and so the first that carries on past
+#: one device it cannot build). An older node fails the whole attach at the first bad device.
+FAILED_ENDPOINTS_MIN_NODE_VERSION = "0.19.0"
+
 #: #379 — the closed set of ``FailedEndpoint.stage`` values. Must equal ``FAILURE_STAGES``
 #: in ``bridge-node/src/protocol.ts`` (``FailureStage``).
 STAGE_CREATE = "create"
@@ -617,6 +621,10 @@ class StatusReport:
     #: Entries that arrived but could not be read (no int ``indigoDeviceId``, or no
     #: real bool ``live``). Counted, never dropped silently and never guessed at.
     failed_endpoints_unreadable: int = 0
+    #: True when the key was PRESENT but not a list at all (dict, string, number, null): nothing
+    #: in it can be read, so a consumer must treat the failure state as unknown — not as the one
+    #: "unreadable entry" ``failed_endpoints_unreadable`` counts it as.
+    failed_endpoints_malformed: bool = False
 
 
 @dataclass
@@ -772,8 +780,9 @@ def parse_status(result: Any) -> StatusReport:
     data = result or {}
     if KEY_FAILED_ENDPOINTS in data:
         failed, failed_sent, failed_unreadable = parse_failed_endpoints(data[KEY_FAILED_ENDPOINTS])
+        failed_malformed = not isinstance(data[KEY_FAILED_ENDPOINTS], list)
     else:
-        failed, failed_sent, failed_unreadable = [], False, 0
+        failed, failed_sent, failed_unreadable, failed_malformed = [], False, 0, False
     return StatusReport(
         commissioned=bool(data.get("commissioned", False)),
         fabrics=parse_fabrics(data.get("fabrics")),
@@ -795,6 +804,7 @@ def parse_status(result: Any) -> StatusReport:
         failed_endpoints=failed,
         failed_endpoints_sent=failed_sent,
         failed_endpoints_unreadable=failed_unreadable,
+        failed_endpoints_malformed=failed_malformed,
     )
 
 

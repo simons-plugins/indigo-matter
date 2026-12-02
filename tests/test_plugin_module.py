@@ -358,21 +358,29 @@ def test_bridge_health_device_exists_as_custom_type():
 
 
 def test_bridge_health_states_match_what_export_bridge_actually_writes():
-    """review finding 6b (extended by issue #288's fabric slots):
-    `bridge_health.BridgeHealthReporter._write_health_state`'s
-    ``updateStatesOnServer`` call writes
-    exactly `subscriptionHealth`/`churnDetail` plus the ten
-    `fabric<N>Name`/`fabric<N>Health` slot keys — Devices.xml must declare
-    exactly those twelve, no more (ADR-0007: a shipped state is permanent)
-    and no fewer (a key the code writes but Devices.xml never declared would
-    not exist on the live device at all, and the write would be silently
-    discarded)."""
+    """review finding 6b (extended by issue #288's fabric slots and issue #379's export states):
+    `bridge_health.BridgeHealthReporter._write_health_state` writes `subscriptionHealth`/
+    `churnDetail` plus the ten `fabric<N>Name`/`fabric<N>Health` slot keys, and
+    `_apply_export_failures` writes `exportFailures`/`exportFailuresDetail` as its own, separate
+    call. Devices.xml must declare exactly those fourteen: no more (ADR-0007: a shipped state is
+    permanent) and no fewer (a key the code writes but Devices.xml never declared would not exist
+    on the live device at all, and the write would be silently discarded)."""
     import export_bridge
-    expected = {"subscriptionHealth", "churnDetail"}
+    # issue #379: `BridgeHealthReporter._apply_export_failures` writes these two as its own call.
+    expected = {"subscriptionHealth", "churnDetail", "exportFailures", "exportFailuresDetail"}
     for slot in range(1, export_bridge.FABRIC_SLOT_COUNT + 1):
         expected.add(export_bridge._fabric_slot_key(slot, "Name"))
         expected.add(export_bridge._fabric_slot_key(slot, "Health"))
     assert _device_state_ids("matterBridgeHealth") == expected
+
+
+def test_export_failures_states_are_an_integer_count_and_a_string_detail():
+    """#379: the count must be an Integer (a trigger compares it numerically) and carry a
+    trigger prefix; the detail is read-along context only."""
+    states = {el.get("id"): el for el in _device_element("matterBridgeHealth").iter("State")}
+    assert states["exportFailures"].findtext("ValueType") == "Integer"
+    assert states["exportFailures"].findtext("TriggerLabelPrefix")
+    assert states["exportFailuresDetail"].findtext("ValueType") == "String"
 
 
 def test_bridge_health_is_the_display_state():
@@ -496,9 +504,23 @@ def test_device_start_comm_refreshes_state_list(plugin_cls, mock_logger):
     dev.stateListOrDisplayStateIdChanged.assert_called_once_with()
 
 
+def test_an_existing_bridge_health_device_gains_the_379_states_on_start(plugin_cls, mock_logger):
+    """#379: `exportFailures`/`exportFailuresDetail` reach fielded matterBridgeHealth devices
+    only through deviceStartComm's refresh (the #288 fabric slots' precedent) — a write to a
+    state the device does not have is silently discarded."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    stub = SimpleNamespace(logger=mock_logger, device_sync=MagicMock(),
+                           _prime_retired_on_time_state=MagicMock())
+    dev = _dev({}, type_id="matterBridgeHealth")
+    dev.stateListOrDisplayStateIdChanged = MagicMock()
+    plugin_cls.deviceStartComm(stub, dev)
+    dev.stateListOrDisplayStateIdChanged.assert_called_once_with()
+
+
 def test_device_start_comm_warns_when_the_state_list_refresh_fails(plugin_cls, mock_logger):
     """review finding E (issue #288): since the per-fabric slot states, a
-    failed refresh can mean ten of matterBridgeHealth's twelve states are
+    failed refresh can mean twelve of matterBridgeHealth's fourteen states are
     missing and the shared write stalls — including `subscriptionHealth`
     itself — until the device restarts cleanly. That is not something a
     user should only learn from a DEBUG line they were never tailing."""

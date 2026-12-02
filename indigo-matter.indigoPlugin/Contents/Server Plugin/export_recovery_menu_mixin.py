@@ -34,7 +34,8 @@ import indigo  # provided by the Indigo runtime
 
 import bridge_client            # bridge_client.rebuild_timeout_for
 import export_catalog
-from bridge_protocol import parse_published_id, published_id_for
+from bridge_protocol import (STAGE_CREATE, STAGE_RECREATE, STAGE_REKEY, STAGE_REMOVE,
+                             parse_published_id, published_id_for)
 from export_store import ExportEntry, OPTION_STATE_INVERT, OPTION_STATE_KEY
 from plugin_constants import (
     EXCLUDED_OPTION_PREFIX,
@@ -44,6 +45,10 @@ from plugin_constants import (
     TRUNCATED_OPTION,
     degrades_to_list_error,
 )
+
+#: #379 — the ``failedEndpoints`` stages that mean a migrate was NOT applied. ``update`` and
+#: ``state`` mean the re-key stayed applied and only the name/state did not follow.
+_MIGRATE_NOT_APPLIED_STAGES = frozenset({STAGE_REKEY, STAGE_CREATE, STAGE_RECREATE, STAGE_REMOVE})
 
 
 def _migrated_options(source_options: dict, target_options: Optional[dict]) -> dict:
@@ -526,9 +531,54 @@ class ExportRecoveryMenuMixin:
             errors["migrateDevice"] = ("Saved, but the bridge node was not told — "
                                        "see Event Log.")
             return (False, valuesDict, errors)
+        # #379: "told" means the node ANSWERED. With bridge-node 0.19.0 an attach that could not
+        # apply this migrate still succeeds and lists the failure, so the confirmation below —
+        # which claims nothing was removed or re-added — is only given when the list says so.
+        # Only `rekey`, `create`, `recreate` and `remove` mean "not applied"; an `update` or
+        # `state` entry on the new identity means the re-key STAYED applied (its name or state did
+        # not follow), which is a separate warning, not a failed migrate. A list that was sent but
+        # not fully readable, or a stage this plugin does not know, proves nothing either way.
+        # An older node (list not sent) keeps the old behaviour.
+        bridge = self.export_bridge
+        failed = bridge.failures_for(device_id=target_id, published_as=identity)
+        if isinstance(failed, list) and failed:
+            hard = [f for f in failed if getattr(f, "stage", None) in _MIGRATE_NOT_APPLIED_STAGES]
+            unknown = [f for f in failed if not getattr(f, "stage_known", True)]
+            if hard:
+                reasons = "; ".join(f"{getattr(f, 'stage', '?')}: {getattr(f, 'reason', '')}"
+                                    for f in hard)
+                self.logger.error(
+                    'Matter bridge: migrate to "%s" (id %s) was saved, but the bridge node could NOT '
+                    "apply it (%s). The accessory may still be driven by the old device or missing "
+                    "from your ecosystems; the node's failure is in the Event Log above.",
+                    dev.name, target_id, reasons)
+                errors["migrateDevice"] = ("Saved, but the bridge node could not apply it — "
+                                           "see Event Log.")
+                return (False, valuesDict, errors)
+            if unknown:
+                return self._migrate_outcome_unknown(dev, errors, valuesDict)
+        if bridge.failure_report_state() == "incomplete":
+            return self._migrate_outcome_unknown(dev, errors, valuesDict)
         self._log_migrate_confirmation(source_id, source_entry, dev, source_number,
                                        target_previous, target_previous_number)
+        soft = [f for f in (failed if isinstance(failed, list) else [])
+                if getattr(f, "stage", None) in ("update", "state")]
+        if soft:
+            self.logger.warning(
+                'Matter bridge: the migrate to "%s" (id %s) is applied, but its name or state could '
+                "not be updated on the accessory (%s); it follows at the next change or reconnect.",
+                dev.name, target_id, "; ".join(getattr(f, "reason", "") for f in soft))
         return (True, valuesDict)
+
+    def _migrate_outcome_unknown(self, dev, errors, valuesDict):
+        """#379: the node answered, but its failure report cannot say whether the migrate applied."""
+        self.logger.error(
+            'Matter bridge: migrate to "%s" (id %s) was saved, but the bridge node\'s failure '
+            "report could not be fully read, so whether it was applied is unknown. Check the "
+            "Event Log and the accessory in your ecosystems.", dev.name, dev.id)
+        errors["migrateDevice"] = ("Saved, but whether the bridge node applied it is unknown — "
+                                   "see Event Log.")
+        return (False, valuesDict, errors)
 
     def menuMigrateExport(self, valuesDict, menuId=""):  # noqa: N802, ARG002
         """Execute "Migrate an exported accessory…" (#246 design §3.2, issue #246).
