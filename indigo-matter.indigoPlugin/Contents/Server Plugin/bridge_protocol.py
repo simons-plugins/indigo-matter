@@ -133,6 +133,10 @@ FAILED_ENDPOINT_WARNING_PREFIX = "export failed for device"
 #: #379 — ``StatusReport.failedEndpoints`` (additive, ``protocolVersion`` stays 2).
 KEY_FAILED_ENDPOINTS = "failedEndpoints"
 
+#: #379 — the first bridge-node release that sends ``failedEndpoints`` (and so the first that carries on past
+#: one device it cannot build). An older node fails the whole attach at the first bad device.
+FAILED_ENDPOINTS_MIN_NODE_VERSION = "0.19.0"
+
 #: #379 — the closed set of ``FailedEndpoint.stage`` values. Must equal ``FAILURE_STAGES``
 #: in ``bridge-node/src/protocol.ts`` (``FailureStage``).
 STAGE_CREATE = "create"

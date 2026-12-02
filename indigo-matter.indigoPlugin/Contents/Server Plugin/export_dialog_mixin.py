@@ -336,6 +336,18 @@ class ExportDialogMixin:
             return (str(device_id), f"{mark}{name} — {verdict.reason}")
         return (str(device_id), f"{mark}{name}")
 
+    def _export_failed_ids(self) -> frozenset:
+        """Device ids the bridge node reports a failed export for (#379); empty when unknown.
+
+        Reads the bridge's in-memory snapshot, so the dialog stays free of I/O. Never raises: a
+        marker is decoration and must not cost the user their picker.
+        """
+        try:
+            ids = self.export_bridge.export_failed_device_ids()
+            return ids if isinstance(ids, (set, frozenset)) else frozenset()
+        except Exception:  # pylint: disable=broad-except
+            return frozenset()
+
     @degrades_to_list_error
     def getExportCandidates(self, filter="", valuesDict=None, typeId="", targetId=0):
         # pylint: disable=redefined-builtin, unused-argument, too-many-locals
@@ -366,6 +378,7 @@ class ExportDialogMixin:
         text = str((valuesDict or {}).get("exportFilter", "") or "").strip().lower()
         exported = self.exports.ids() if self.exports is not None else frozenset()
         plugin_id = self._export_plugin_id()
+        failed = self._export_failed_ids()
         # Always a real row for the seeded value, and always first.
         options: list[tuple[str, str]] = [(NO_SELECTION_ID, NO_SELECTION_LABEL)]
         # One pass, two row lists: exported rows are never truncated (see
@@ -391,6 +404,9 @@ class ExportDialogMixin:
                 row = self._candidate_row(dev, name, plugin_id, exported)
                 if row is None:               # loop guard: absent, not excluded (XAC6)
                     continue
+                if is_exported and dev.id in failed:
+                    # #379: the node could not build/update this one. A snapshot read, no I/O.
+                    row = (row[0], f"{row[1]} — export failed, see log")
                 (exported_rows if is_exported else other_rows).append(row)
             except Exception as exc:  # pylint: disable=broad-except
                 self._log_row_failure(exc, first=not failures)

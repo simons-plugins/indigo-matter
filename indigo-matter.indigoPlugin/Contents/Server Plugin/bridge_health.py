@@ -44,6 +44,17 @@ HEALTH_UNKNOWN = "unknown"
 HEALTH_HEALTHY = "healthy"
 HEALTH_CHURNING = "churning"
 
+#: Issue #379 — `exportFailures` is an Integer, so it has no "unknown" string to borrow from
+#: `subscriptionHealth`. It holds this value, with the uiValue "unknown", while the node did not
+#: say (an older node that never sends `failedEndpoints`, or health itself is unknown): a bare
+#: 0 would read as "no failures" in a trigger or condition, which is exactly the all-clear this
+#: file refuses to invent. -1 cannot be a count, so "is greater than 0" and "equals 0" both stay
+#: false while it is unknown.
+EXPORT_FAILURES_UNKNOWN = -1
+
+#: Upper bound on `exportFailuresDetail`'s length; further names fold into "… and N more".
+EXPORT_FAILURES_DETAIL_MAX = 200
+
 #: Fixed positional fabric slots `matterBridgeHealth` carries (issue #288).
 #: ADR-0007: a shipped state is permanent, so this count is a one-time
 #: deliberate choice, not a config knob — 5 covers every ecosystem
@@ -375,6 +386,11 @@ class BridgeHealthReporter:
         #: running total on every ~15s tick. `None` before the first checked
         #: report this session has seen.
         self._hygiene_closed_totals: Optional[dict] = None
+        #: ``(exportFailures, exportFailuresDetail)`` last written (issue #379), or ``None``
+        #: before the first. Same change-only discipline as :attr:`_health_state`: every state
+        #: write moves ``lastSuccessfulComm``. Advanced without a write when "unknown" is
+        #: checked against a bridge with no health device at all.
+        self._failure_state: Optional[tuple] = None
 
     def _find_health_device(self) -> Optional[Any]:
         """Resolve the standing ``matterBridgeHealth`` device WITHOUT creating
@@ -699,6 +715,72 @@ class BridgeHealthReporter:
             "sessions per peer now: %s",
             ", ".join(f"{reason} +{delta}" for reason, delta in deltas.items()), peers)
 
+    @staticmethod
+    def _failure_detail(names: list, unreadable: int) -> str:
+        """Comma-separated failed device names, bounded, with the overflow counted."""
+        parts = list(names)
+        if unreadable:
+            parts.append(f"{unreadable} report(s) that could not be read")
+        shown: list = []
+        length = 0
+        for index, part in enumerate(parts):
+            if shown and length + len(part) + 2 > EXPORT_FAILURES_DETAIL_MAX:
+                return ", ".join(shown) + f" … and {len(parts) - index} more"
+            shown.append(part)
+            length += len(part) + 2
+        return ", ".join(shown)
+
+    def _apply_export_failures(self, names: Optional[list], unreadable: int = 0) -> None:
+        """Write `exportFailures` / `exportFailuresDetail` (issue #379).
+
+        ``names`` is the failed devices' names from a node that SENT ``failedEndpoints``;
+        ``None`` means the node did not say (older node, or health unknown) and writes
+        :data:`EXPORT_FAILURES_UNKNOWN` with uiValue "unknown" — never 0. ``unreadable``
+        entries are counted in the number, so a report the plugin could not parse never makes
+        the count look better than it is. Only written on a change. Never raises.
+
+        A KNOWN count may create the device (the same call a checked churn verdict makes); the
+        unknown path only finds one (:meth:`_find_health_device_for_unknown`), exactly as
+        :meth:`_apply_subscription_churn` does for its own unchecked verdict.
+        """
+        if names is None:
+            new_state = (EXPORT_FAILURES_UNKNOWN, "")
+        else:
+            new_state = (len(names) + int(unreadable), self._failure_detail(names, int(unreadable)))
+        if new_state == self._failure_state:
+            return
+        try:
+            device = (self._ensure_health_device() if names is not None
+                      else self._find_health_device_for_unknown())
+        except Exception as exc:  # pylint: disable=broad-except
+            if not self._health_read_warned:
+                self._health_read_warned = True
+                self._bridge._logger.warning(
+                    "Matter bridge: could not read the bridge health device (%s) — export "
+                    "failures may not be showing there until this is fixed.", exc)
+            return
+        if device is None:
+            # Deliberately NOT remembered: a device a LATER checked churn verdict creates starts
+            # at Integer 0, and a remembered "unknown" would then never be written to it. The
+            # repeat lookup is cheap (cached id, or the once-per-session throttled scan).
+            return
+        value, detail = new_state
+        ui_value = "unknown" if value == EXPORT_FAILURES_UNKNOWN else str(value)
+        try:
+            device.updateStatesOnServer([
+                {"key": "exportFailures", "value": value, "uiValue": ui_value},
+                {"key": "exportFailuresDetail", "value": detail},
+            ])
+        except Exception as exc:  # pylint: disable=broad-except
+            if not self._health_write_warned:
+                self._health_write_warned = True
+                self._bridge._logger.warning(
+                    "Matter bridge: could not update the bridge health device (%s) — it may be "
+                    "showing a stale reading until this is fixed.", exc)
+            return
+        self._health_write_warned = False
+        self._failure_state = new_state
+
     def _mark_health_unknown(self) -> None:
         """§4.3 issue #286 — the node halted, detached, export was switched
         off, or this is simply the first health tick since a plugin restart
@@ -711,6 +793,7 @@ class BridgeHealthReporter:
         leaves a bridge with none alone.
         """
         self._apply_subscription_churn(None)
+        self._apply_export_failures(None)
 
     def _on_fabrics_changed(self, fabrics: list, change: str) -> None:
         """An ecosystem was added, removed or renamed (§5 ``fabrics_changed``).

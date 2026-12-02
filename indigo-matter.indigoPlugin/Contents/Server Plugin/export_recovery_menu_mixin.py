@@ -526,6 +526,22 @@ class ExportRecoveryMenuMixin:
             errors["migrateDevice"] = ("Saved, but the bridge node was not told — "
                                        "see Event Log.")
             return (False, valuesDict, errors)
+        # #379: "told" means the node ANSWERED. With bridge-node 0.19.0 an attach that could not
+        # apply this migrate (the new identity's re-key, or the close of the target's own old
+        # accessory) still succeeds and lists the failure, so the confirmation below — which
+        # claims nothing was removed or re-added — must not be logged over it.
+        failed = self.export_bridge.failures_for(device_id=target_id, published_as=identity)
+        if isinstance(failed, list) and failed:
+            reasons = "; ".join(f"{getattr(f, 'stage', '?')}: {getattr(f, 'reason', '')}"
+                                for f in failed)
+            self.logger.error(
+                'Matter bridge: migrate to "%s" (id %s) was saved, but the bridge node could NOT '
+                "apply it (%s). The accessory may still be driven by the old device or missing "
+                "from your ecosystems; the node's failure is in the Event Log above.",
+                dev.name, target_id, reasons)
+            errors["migrateDevice"] = ("Saved, but the bridge node could not apply it — "
+                                       "see Event Log.")
+            return (False, valuesDict, errors)
         self._log_migrate_confirmation(source_id, source_entry, dev, source_number,
                                        target_previous, target_previous_number)
         return (True, valuesDict)
