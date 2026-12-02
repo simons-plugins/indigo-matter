@@ -784,6 +784,17 @@ ecosystem acts. Both are enumerated here in full; there is no other source.
   Matter's middle `Warning` tier has no Indigo counterpart. The cluster's one
   command, `SelfTestRequest`, has conformance `O` and is not declared, so these
   roles stay read-only like every other sensor.
+- **A smoke or CO alarm always carries a PowerSource (node 0.19.1, issue #380),
+  with no protocol change.** Smoke CO Alarm lists Power Source (0x0011) as a
+  mandatory component device type, and matter.js 0.18 logs "PowerSource requires
+  min 1 endpoint(s)" for an alarm without it. Power Source is a Utility device
+  type, so it is met on the alarm's own endpoint (no child endpoint): `battery:
+  true` gives it the Battery feature as for any role; otherwise the node gives it
+  the Wired feature (mains, `status` Active). The node decides from the role alone
+  — the plugin sends nothing new, and the boot-time restore, which rebuilds from
+  the endpoint map with no `battery` flag, gets it too. `batteryLevel` is still
+  refused on the wired shape, and `battery: true` later still recreates the
+  endpoint as a battery alarm.
 - **The leak family and `contactSensor` share one Matter cluster and disagree
   about its polarity, on purpose.** All four carry BooleanState's `stateValue`,
   but the specification reads it as "true = closed or contact" in a Contact

@@ -2280,8 +2280,8 @@ async function waitUntil(check: () => boolean, capMs: number): Promise<void> {
 describe("device-type validation is pinned", () => {
     it("the node sets endpoint.validation to 'warn' itself, whatever the environment says", async () => {
         // matter.js 0.18 reads `endpoint.validation` (default "warn"; also MATTER_ENDPOINT_VALIDATION). A
-        // stricter value refuses a device type that fails conformance — e.g. the mains smoke/CO endpoint, which
-        // has no Power Source — and that would abort every attach. Pin it so a changed default cannot.
+        // stricter value refuses a device type that fails conformance — e.g. (before 0.19.1, #380) the mains smoke/CO
+        // endpoint, which had no Power Source — and that would abort every attach. Pin it so a changed default cannot.
         const vars = Environment.default.vars;
         const before = vars.get("endpoint.validation");
         vars.set("endpoint.validation", "strict");

@@ -443,9 +443,10 @@ export class BridgeNode implements BridgeFacade {
         environment.vars.set("runtime.signals", false);
         // matter.js 0.18 validates every endpoint's device type against its conformance rules,
         // in the mode `endpoint.validation` names ("warn" by default, "strict" refuses). Pinned
-        // here rather than inherited: the mains smoke/CO endpoint is built without Power Source
-        // and is logged, not refused, ONLY in "warn" — a strict default (or a stray
-        // MATTER_ENDPOINT_VALIDATION) would fail it, and with it every attach.
+        // here rather than inherited: a device type this bridge builds loosely (the smoke/CO
+        // endpoint lacked Power Source until 0.19.1, #380) is logged, not refused, ONLY in
+        // "warn" — a strict default (or a stray MATTER_ENDPOINT_VALIDATION) would fail it, and
+        // with it every attach.
         environment.vars.set("endpoint.validation", "warn");
 
         const server = await ServerNode.create({
