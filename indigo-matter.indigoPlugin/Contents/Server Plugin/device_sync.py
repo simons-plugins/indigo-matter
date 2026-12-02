@@ -584,6 +584,10 @@ class DeviceSync:
         # (dev_id, cluster, attribute) already told that a null was dropped
         # (#374) — per plugin run, same discipline as the set above.
         self._null_warned: set[tuple[int, int, int]] = set()
+        # Device ids already warned that marking a null reading "unknown" broke (#397), and
+        # that the "unknown" display text could not be checked on a write; per plugin run.
+        self._null_flag_warned: set[int] = set()
+        self._unknown_clear_warned: set[int] = set()
         # Nodes already told their AttributeList stably fails ADR-0003's
         # node-device gate (issue #204 review, fix D) — both NodeLabel and
         # SoftwareVersionString read back False, not None. Same per-run-only
@@ -2941,7 +2945,8 @@ class DeviceSync:
         return renamed
 
     def _drop_null(self, handler: Any, dev: Any, node_id: Any, endpoint: Any,
-                   cluster: Any, attribute: Any, value: Any) -> bool:
+                   cluster: Any, attribute: Any, value: Any,
+                   defer_flags: Optional[list] = None) -> bool:
         """True when a null attribute value must not reach *handler* (#374).
 
         A null means "no value known": matter-server 1.5.0+ sends one when an
@@ -2953,39 +2958,137 @@ class DeviceSync:
         handler is the opt-out for a cluster where null carries meaning, and
         ``accepts_null_attributes`` for single attributes of a cluster.
 
+        For a measurement or lock attribute the handler declares (``null_scope_keys``,
+        #397, ADR-0022) the stored value is kept but its display text becomes "unknown"
+        (:meth:`_flag_null_unknown`). With ``defer_flags`` (the snapshot prime, which must
+        not write mid-loop) the notice is appended there and settled by the caller after
+        its batch write (:meth:`_settle_null`), so the INFO describes what was done.
+
         Visibility: the first null per (device, cluster, attribute) per plugin
         run is one INFO naming the device, so a state that has stopped following
         the device is findable; repeats (every reconnect re-prime, a sensor that
         sends null each interval) stay at debug. Same per-run discipline as
-        ``_battery_exclusion_warned``. The INFO fires for any handled cluster —
-        whether the handler maps this attribute to a state is not cheaply
-        knowable here. Never raises: the drop is decided before any logging.
+        ``_battery_exclusion_warned``. For an attribute the handler does NOT declare,
+        whether it maps to a state is not cheaply knowable here, so that INFO fires for
+        any handled cluster. Never raises: the drop is decided before any logging or flagging.
         """
         if (value is not None or handler.accepts_null
                 or attribute in handler.accepts_null_attributes):
             return False
+        notice = self._null_notice(handler, dev, node_id, endpoint, cluster, attribute)
+        if defer_flags is not None:
+            defer_flags.append(notice)
+        else:
+            self._settle_null(notice)
+        return True
+
+    def _null_notice(self, handler: Any, dev: Any, node_id: Any, endpoint: Any,
+                     cluster: Any, attribute: Any) -> dict:
+        """What a dropped null needs settled: the first-notice latch and the handler's keys."""
+        notice: dict = {"dev": dev, "node_id": node_id, "endpoint": endpoint, "cluster": cluster,
+                        "attribute": attribute, "first": False, "keys": (), "scoped": False,
+                        "lookup_failed": False}
         try:
-            dev_id = int(dev.id)
-            key = (dev_id, int(cluster), int(attribute))
-            first = key not in self._null_warned
-            self._null_warned.add(key)
-            if first:
-                self.logger.info(
-                    "node %s endpoint %s (device %s \"%s\"): reported no value (null) for "
-                    "cluster %s attribute %s. The state it maps to keeps its last value "
-                    "(or its creation default if none was ever received) until a real one arrives.",
-                    node_id_to_str(node_id), endpoint, dev_id, getattr(dev, "name", "?"),
-                    cluster, attribute,
-                )
-                return True
+            notice["first"] = (int(dev.id), int(cluster), int(attribute)) not in self._null_warned
+            self._null_warned.add((int(dev.id), int(cluster), int(attribute)))
         except Exception as exc:  # pylint: disable=broad-except
             # a diagnostic must not sink the update path
             self.logger.debug("null-value notice failed: %s", exc)
-        self.logger.debug(
-            "null attribute value ignored, keeping last known state: node %s ep%s cl%s attr%s",
-            node_id, endpoint, cluster, attribute,
-        )
-        return True
+        try:
+            notice["scoped"] = bool(handler.null_scope_keys(attribute))
+            notice["keys"] = tuple(handler.null_state_keys(dev, attribute))
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: the drop stands and the state is simply not marked. Said once per
+            # (device, cluster, attribute) per run, because a handler that raises here would
+            # otherwise be indistinguishable from "nothing to mark".
+            notice["lookup_failed"] = True
+            log = self.logger.warning if notice["first"] else self.logger.debug
+            log("could not work out which states of device %s to mark unknown for a null "
+                "cluster %s attribute %s: %s", getattr(dev, "id", "?"), cluster, attribute, exc)
+        return notice
+
+    def _settle_null(self, notice: dict, carried: frozenset = frozenset()) -> None:
+        """Mark the notice's states "unknown" and say what actually happened (#374, #397).
+
+        ``carried``: keys the same snapshot's batch write carried with a real value; a real
+        reading wins over a null, so those are not marked. Never raises.
+        """
+        try:
+            dev, keys = notice["dev"], notice["keys"]
+            wanted = tuple(k for k in keys if k not in carried)
+            flagged = self._flag_null_unknown(dev, wanted) if wanted else ()
+            if not notice["first"]:
+                self.logger.debug(
+                    "null attribute value ignored, keeping last known state: node %s ep%s cl%s attr%s",
+                    notice["node_id"], notice["endpoint"], notice["cluster"], notice["attribute"])
+                return
+            if flagged:
+                tail = ('; its state(s) %s now show "unknown" (the stored value is kept for '
+                        'triggers and conditions) until a real reading arrives.' % ", ".join(flagged))
+            elif notice["lookup_failed"]:
+                tail = (". Working out which of its states to mark \"unknown\" failed (see the "
+                        "log), so they keep their last value and display until a real reading arrives.")
+            elif notice["scoped"] and not keys:
+                tail = ". It maps to no state on this device, so nothing is shown or changed."
+            elif notice["scoped"] and wanted:
+                tail = ('. Marking its state(s) %s as "unknown" failed (see the log), so they keep '
+                        "their last value and display until a real reading arrives." % ", ".join(wanted))
+            elif notice["scoped"]:
+                tail = (". A real reading for its state(s) %s arrived in the same report, so they "
+                        "show that." % ", ".join(keys))
+            else:
+                tail = (". The state it maps to keeps its last value (or its creation default if "
+                        "none was ever received) until a real one arrives.")
+            self.logger.info(
+                "node %s endpoint %s (device %s \"%s\"): reported no value (null) for "
+                "cluster %s attribute %s%s",
+                node_id_to_str(notice["node_id"]), notice["endpoint"], int(dev.id),
+                getattr(dev, "name", "?"), notice["cluster"], notice["attribute"], tail)
+        except Exception as exc:  # pylint: disable=broad-except
+            # a diagnostic must not sink the update path
+            self.logger.debug("null-value notice failed: %s", exc)
+
+    def _flag_null_unknown(self, dev: Any, keys: tuple) -> tuple:
+        """Show "unknown" as the display text of *keys*, keeping their stored values (#397).
+
+        One single-key write per flagged key, through :meth:`apply_states`: no triggers,
+        never clears an "unreachable" error, not a reading (``count_as_read=False``).
+        Repeating it is free: ``_write_changes_nothing`` skips a key whose value and ``.ui``
+        already match, so a restart whose snapshot is still null does not write the null
+        again. Returns the keys that now show "unknown" (requested, held, and not refused),
+        and never raises: it must not be able to stop the drop.
+        """
+        try:
+            fresh = indigo.devices[dev.id]
+        except KeyError:
+            self.logger.debug("device %s vanished before its null reading was marked unknown",
+                              getattr(dev, "id", "?"))
+            return ()
+        except Exception as exc:  # pylint: disable=broad-except
+            # A lookup that broke is not a device that is gone: say so, once per device.
+            self._warn_flag_failure(dev, exc)
+            return ()
+        try:
+            current = getattr(fresh, "states", {})
+            kv = [{"key": key, "value": current[key], "uiValue": "unknown"}
+                  for key in keys if key in current]
+            if not kv:
+                return ()
+            failed = self.apply_states(
+                fresh.id, kv, clear_error=False, count_as_read=False,
+                warn_once_key=("null-unknown", fresh.id))
+            return tuple(item["key"] for item in kv if item["key"] not in failed)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: a failed display flag leaves the state showing its last value,
+            # exactly as before #397. The drop and the INFO are unaffected.
+            self._warn_flag_failure(dev, exc)
+            return ()
+
+    def _warn_flag_failure(self, dev: Any, exc: Exception) -> None:
+        dev_id = getattr(dev, "id", "?")
+        log = self.logger.debug if dev_id in self._null_flag_warned else self.logger.warning
+        self._null_flag_warned.add(dev_id)
+        log("could not mark a null reading of device %s as unknown: %s", dev_id, exc)
 
     def _prime_states(self, node: NodeInfo, dev_id: int, endpoint_id: int,
                       own_type_id: str,
@@ -3060,6 +3163,7 @@ class DeviceSync:
             # standalone meter at its pre-link reading with no diagnostic).
             own_forward_target = self._forward_links.get((int(node.node_id), int(endpoint_id)))
         kv: list = []
+        null_flags: list = []
         for (ep, cluster, attribute), value in node.attributes.items():
             handler = self.registry.handler_for_cluster(cluster)
             if handler is None:
@@ -3100,7 +3204,8 @@ class DeviceSync:
                     # standalone device_type_id but share this device — they must still prime.
                     if handler_type_id in ep_sibling_types:
                         continue
-            if self._drop_null(handler, dev, node.node_id, ep, cluster, attribute, value):
+            if self._drop_null(handler, dev, node.node_id, ep, cluster, attribute, value,
+                               defer_flags=null_flags):
                 continue
             try:
                 update = handler.on_attribute_update(dev, attribute, value)
@@ -3109,8 +3214,17 @@ class DeviceSync:
             except Exception as exc:  # pylint: disable=broad-except
                 # one bad attr must not abort priming
                 self.logger.warning("prime %s attr %s/%s failed: %s", dev_id, cluster, attribute, exc)
-        if kv:
-            self.apply_states(dev_id, kv, clear_error=clear_error, skip_read=skip_read)
+        # #397: nulls are marked AFTER the batch (never mid-loop), and in a finally so a batch
+        # that raises cannot skip them. A key the batch carried with a real value is left
+        # alone: a real value in the same snapshot wins over a null.
+        carried: set = set()
+        try:
+            if kv:
+                self.apply_states(dev_id, kv, clear_error=clear_error, skip_read=skip_read)
+                carried = {item["key"] for item in kv}
+        finally:
+            for notice in null_flags:
+                self._settle_null(notice, frozenset(carried))
 
     # ------------------------------------------------------------------
     # Writable-setting limits cache (issues #85, #186)
@@ -4351,6 +4465,10 @@ class DeviceSync:
         older value can never overwrite a newer one. ``warn_once_key`` (only with
         ``clear_error=False``) makes a refused write warn the first time that key is
         seen this run and log at debug afterwards (see :meth:`_write_keeping_error`).
+
+        Every write also passes :meth:`_with_unknown_cleared`: a key whose display text was
+        marked "unknown" for a null reading (#397) and that is written with no ``uiValue`` of
+        its own gets ``uiValue=""``, so the text does not outlive the null.
         """
         try:
             dev = indigo.devices[dev_id]
@@ -4371,6 +4489,9 @@ class DeviceSync:
         if count_as_read:
             kvlist = self._drop_unstorable_settings(dev, kvlist)
             kvlist = self._with_setting_display(dev, kvlist)
+        # A write with no uiValue over a state flagged "unknown" (#397) gets uiValue="" so the
+        # text is cleared; see _with_unknown_cleared. Applies to every write, count_as_read or not.
+        kvlist = self._with_unknown_cleared(dev, kvlist)
         if not kvlist:
             return set()
         failed: set = set()
@@ -4420,6 +4541,9 @@ class DeviceSync:
         for kv in kvlist:
             if kv["key"] not in written and self._write_changes_nothing(dev, kv):
                 continue
+            once_key = warn_once_key
+            if once_key is not None and once_key[0] == "null-unknown":
+                once_key = (*once_key[:2], kv["key"])  # #397: one warning per state, not per call
             # KEYWORDS ONLY past ``value``. The real signature (Indigo 2026.1) is
             # updateStateOnServer(key, value, decimalPlaces=-1, triggerEvents=True,
             # clearErrorState=True, uiValue=None): a positional False here lands in
@@ -4436,16 +4560,21 @@ class DeviceSync:
             except Exception as exc:  # pylint: disable=broad-except
                 # one refused state write must not stop the others; named and counted
                 failed.add(kv["key"])
-                if warn_once_key is None:
+                if once_key is None:
                     self.logger.warning("%s: could not write state %r: %s",
                                         device_log_name(getattr(dev, "id", "?")), kv["key"], exc)
                     continue
-                log = self.logger.debug if warn_once_key in self._clear_failure_warned else self.logger.warning
-                self._clear_failure_warned.add(warn_once_key)
+                log = self.logger.debug if once_key in self._clear_failure_warned else self.logger.warning
+                self._clear_failure_warned.add(once_key)
+                if once_key[0] == "null-unknown":  # #397: marking a null reading unknown
+                    log("%s: could not write state %r to mark it unknown: %s; further refusals "
+                        "are logged at debug", device_log_name(getattr(dev, "id", "?")),
+                        kv["key"], exc)
+                    continue
                 log("%s: could not write state %r while clearing the failure text of setting %r: %s; "
                     "the clear is retried on each matching report, and further refusals are logged "
                     "at debug", device_log_name(getattr(dev, "id", "?")), kv["key"],
-                    warn_once_key[-1], exc)
+                    once_key[-1], exc)
         return failed
 
     @staticmethod
@@ -4656,6 +4785,42 @@ class DeviceSync:
             else:
                 out.append({**kv, "uiValue": self._setting_display(dev, setting, kv["value"])})
         return out
+
+    def _with_unknown_cleared(self, dev: Any, kvlist: list) -> list:
+        """Clear a null reading's "unknown" display text when a real write arrives (#397).
+
+        Measured on Indigo 2026.1 (ADR-0022): whether a write with no ``uiValue`` removes
+        ``.ui`` depends on the state and on whether the value changed (``sensorValue``
+        always; a native or custom energy state only when the value changes; a bool or
+        string state not even then), but an explicit ``uiValue=""`` removed it in every case
+        tested. So the one rule that holds everywhere is: an entry with no ``uiValue``, for
+        a key that is not a writable setting, whose held ``"<key>.ui"`` is exactly
+        "unknown", gets ``uiValue=""``. The test is on the server-held ``.ui`` alone (it
+        survives a restart; no in-memory set), and ONLY while flagged: an unconditional ""
+        would make every write differ from the held state and defeat the #402 skip. A writable
+        setting is never touched here: ADR-0020 owns its "unknown" and its display. An entry
+        with its own ``uiValue`` (a sensor's, or the flag write itself) is left as it is.
+        Never raises; a failure is warned once per device and the write goes ahead unchanged.
+        """
+        try:
+            held = dev.states
+            settings = self._setting_keys(dev)
+            out = []
+            for kv in kvlist:
+                key = kv.get("key")
+                if ("uiValue" not in kv and key not in settings
+                        and held.get(f"{key}.ui") == "unknown"):
+                    kv = {**kv, "uiValue": ""}
+                out.append(kv)
+            return out
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: failing to clear leaves the old display text, never loses the write.
+            dev_id = getattr(dev, "id", "?")
+            log = self.logger.debug if dev_id in self._unknown_clear_warned else self.logger.warning
+            self._unknown_clear_warned.add(dev_id)
+            log("could not check device %s for an 'unknown' display text, so one may stay: %s",
+                dev_id, exc)
+            return kvlist
 
     def _setting_display(self, dev: Any, setting: Any, value: Any) -> str:
         if not setting.is_choice:

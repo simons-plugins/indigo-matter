@@ -688,6 +688,20 @@ def test_prime_absent_node_energy_state_skips_a_device_with_a_real_reading(
     stub.device_sync.apply_states.assert_not_called()
 
 
+def test_prime_absent_node_energy_state_leaves_a_reading_shown_as_unknown_alone(
+        plugin_cls, mock_indigo_base):
+    """#397/ADR-0022: a node device whose energy reading was marked "unknown" for a null still
+    HAS a meter, so the guard must not overwrite it with the '<no meter>' placeholder."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    mock_indigo_base.devices = {
+        42: SimpleNamespace(states={"curEnergyLevel.ui": "unknown", "curEnergyLevel": 45.0}),
+    }
+    stub = SimpleNamespace(logger=MagicMock(), device_sync=MagicMock())
+    plugin_cls._prime_absent_node_energy_state(stub, SimpleNamespace(id=42))
+    stub.device_sync.apply_states.assert_not_called()
+
+
 def test_prime_absent_node_energy_state_never_raises(plugin_cls, mock_indigo_base):
     """Cosmetic — a device_sync failure here must not stop device start."""
     from types import SimpleNamespace

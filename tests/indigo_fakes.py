@@ -302,13 +302,29 @@ class FakeDev:
         raise ValueError(f"{self.name}: {problem}")
 
     def _write_state(self, key, value, ui_value):
+        """The display-text (``key.ui``) behaviour MEASURED on Indigo 2026.1 (issue #397).
+
+        Measured: ``uiValue=""`` removes ``.ui`` in every case tried (Bool, String, native
+        energy, custom Number; single-key and batch). With no uiValue: ``sensorValue`` always
+        removes it, even for the same value; a native or custom energy state (``curEnergyLevel``,
+        ``accumEnergyTotal``) KEEPS it for the same value and removes it for a different one;
+        Bool ``onOffState`` keeps it even when the value changes; a String keeps it for the same
+        value. NOT measured, modelled as removal on a changed non-bool numeric value and as
+        kept otherwise: ``temperatureInput1``, a String written with a changed value, ``""`` on
+        ``sensorValue``. Do not widen this into a type rule: the cells above are the evidence.
+        """
+        held = self.states.get(key)
         self.states[key] = value
-        # Real Indigo's states dict answers a "key.ui" lookup with the display
-        # value from a uiValue-bearing write (used by both fix A's evidence check
-        # and fix D's reachable/unreachable column text). A write WITHOUT a uiValue
-        # leaves the old display string alone - the pessimistic case.
-        if ui_value is not None:
-            self.states[f"{key}.ui"] = ui_value
+        ui_key = f"{key}.ui"
+        if ui_value == "":
+            self.states.pop(ui_key, None)
+        elif ui_value is not None:
+            self.states[ui_key] = ui_value
+        elif key == "sensorValue":
+            self.states.pop(ui_key, None)
+        elif (isinstance(value, (int, float)) and not isinstance(value, bool)
+              and not (type(held) is type(value) and held == value)):
+            self.states.pop(ui_key, None)
 
     def stateListOrDisplayStateIdChanged(self):
         self.state_list_rebuilds += 1

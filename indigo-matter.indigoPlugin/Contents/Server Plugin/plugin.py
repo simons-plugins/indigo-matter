@@ -2511,7 +2511,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         without a matter-server round trip). If it is already something other
         than blank or the ``<no meter>`` placeholder, a real reading is on the
         device and this method does nothing — device_sync's own priming pass
-        owns that value from here.
+        owns that value from here. That includes "unknown" (#397): a reading marked
+        unknown for a null still belongs to a device that HAS a meter.
 
         Never raises: a cosmetic label must not be able to stop device start,
         and neither must a failed evidence check — on a read failure this
@@ -2557,7 +2558,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 "as meterless, because that could overwrite a real reading", dev.id, exc)
             return
         if existing_ui not in ("", "<no meter>"):
-            return  # a real reading is already on the device — leave it alone
+            return  # a real reading (or one shown "unknown", #397) is on the device — leave it alone
         try:
             self.device_sync.apply_states(
                 dev.id,
