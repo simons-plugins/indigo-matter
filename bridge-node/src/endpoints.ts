@@ -596,8 +596,8 @@ const POWER_SOURCE = "powerSource";
 interface CommandSink {
     indigoDeviceId: number;
     /**
-     * `false` means the command reached nobody (no protocol server, or no
-     * client attached); anything else means it was handed on. Only the
+     * `false` means the command reached nobody (no protocol server, no
+     * client attached, or the write failed); anything else means it was handed on. Only the
      * `failWithoutSink` roles read it (#423).
      */
     emit: (data: CommandEventData) => void | boolean;
@@ -656,7 +656,7 @@ const COMMAND_SINKS = new Map<string, CommandSink>();
 /**
  * Raise a §5 `command` from inside a behaviour override.
  *
- * Never throws once a sink exists. This runs inside matter.js's handling of a
+ * Never throws for roles other than `doorLock`; see `failWithoutSink`. This runs inside matter.js's handling of a
  * remote invocation; a throw there would fail the ecosystem's command — which
  * is arguably correct — but the failure modes worth guarding are "the endpoint
  * was removed a microsecond ago" and "the plugin's socket closed mid-command",
@@ -707,7 +707,7 @@ function emitCommand(
         }
     }
     // #423: a sink exists for every restored endpoint and survives the plugin's
-    // socket closing, so "no sink" alone is not "the plugin is gone". The
+    // socket closing, so a sink existing does not mean the plugin is there. The
     // answer that matters is whether the event actually went anywhere.
     if (!delivered && failWithoutSink) {
         throw new StatusResponseError(
@@ -1521,8 +1521,9 @@ class IndigoColorTemperatureControlServer extends ColorControlServer.with("Color
  * a `LockOperation` event. For a *bridge* that is exactly the behaviour PRD §7
  * forbids — "never auto-confirm destructive state changes": the ecosystem would
  * show the door locked the instant it asked, whether or not Indigo, the Z-Wave
- * mesh and the actual bolt agreed. So neither override calls `super`, and
- * neither touches state. `lockState` moves only when the plugin pushes a
+ * mesh and the actual bolt agreed. So none of the overrides (`lockDoor`,
+ * `unlockDoor`, and `unlockWithTimeout`, which is refused outright) calls
+ * `super`, and none touches state. `lockState` moves only when the plugin pushes a
  * `set_state {"locked": …}` having watched the real Indigo device — which is
  * also why the lock's §4.2 vocabulary has no `command` for state.
  *
@@ -1539,6 +1540,10 @@ class IndigoColorTemperatureControlServer extends ColorControlServer.with("Color
  * than on the invocation, because that is when the bolt actually moved.
  */
 class IndigoDoorLockServer extends DoorLockServer.with() {
+    // Audit note (#423 follow-up, unfixed): the controller-writable `OperatingMode` attribute (id 37) is
+    // exposed. A write stores a value the plugin never hears about, and the value gates nothing here,
+    // because our overrides skip matter.js's stock authorisation. It does not move `lockState`.
+
     override lockDoor(): MaybePromise {
         emitCommand(this.endpoint.id, "lock", {}, true);
     }

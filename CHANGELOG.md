@@ -5,8 +5,8 @@ current version is `Info.plist`'s `PluginVersion`.
 
 ## 2026.41.2 — Fixes in the bridge node source: a lock command with no plugin attached now fails, and early commands are logged
 
-**Nothing changes for you yet.** Both fixes are in the bridge node source and reach nobody until the next
-bridge node version is published and installed (Plugins > Matter > "Install/update the Matter bridge").
+**Nothing changes for you yet.** These fixes are in the bridge node source and reach nobody until a new bridge node version is published, a plugin release moves
+to it, and you run "Install/update the Matter bridge" (Plugins > Matter).
 The plugin itself is unchanged.
 
 - A lock or unlock sent from Apple Home (or another controller) while the plugin was not connected to the
@@ -24,6 +24,9 @@ The plugin itself is unchanged.
   0.19.0. The bridge now refuses that command (the controller is told it failed), leaves the lock's state
   alone, and logs a warning. It is not turned into a plain unlock, because the bridge cannot relock the door
   afterwards.
+- Because the bridge now builds its connection to the plugin before the Matter node starts, pairing,
+  fabric and drift events raised during start-up are also logged as dropped when no plugin is attached.
+  These are new start-up log lines only; nothing else about them changes.
 - Not changed: when the plugin is connected but then fails to act on a lock command, the controller is
   still told success (the bridge has no way to hear back), and the lock's state stays as it was.
 

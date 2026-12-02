@@ -489,7 +489,7 @@ export class BridgeNode implements BridgeFacade {
             // `undefined`, which `emitCommand` reads as "handed on" and answers a lock invoke with success.
             emit: data => {
                 if (this.#command === undefined) {
-                    this.log(`Dropping command event for device ${data.indigoDeviceId} (${data.command}): no protocol server is listening yet`);
+                    this.log(`Dropping command event for device ${data.indigoDeviceId} (${data.command}): no command listener is registered (protocol server not constructed)`);
                     return false;
                 }
                 return this.#command(data);

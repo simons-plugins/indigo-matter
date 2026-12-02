@@ -5,8 +5,12 @@
  * `registry.test.ts` covers the case with no command SINK. These cover the case
  * that test cannot: an endpoint that HAS a sink (restored at start-up, or still
  * registered after the plugin's socket went away) whose `emit` has nowhere to
- * go. Real `BridgeNode` + real `BridgeWsServer`, invoked through matter.js's own
- * `act()` the way a controller's invoke arrives.
+ * go. Real `BridgeNode` + real `BridgeWsServer`.
+ *
+ * The invoke helper ({@link asController}) calls the cluster command on a LOCAL agent whose acting
+ * context carries a fabric. That is what makes matter.js's stock lock commands run instead of being
+ * refused for lack of a remote requester, but it is still an in-process call: no session, ACL or wire
+ * encoding is involved, so it is NOT a wire invoke from a real controller.
  */
 
 import assert from "node:assert/strict";
@@ -18,7 +22,7 @@ import { after, describe, it } from "node:test";
 
 import { type Agent, type Endpoint, Logger, type ServerNode } from "@matter/main";
 import { LocalActorContext } from "@matter/main";
-import { FabricIndex } from "@matter/main/types";
+import { FabricIndex, Status, StatusResponseError } from "@matter/main/types";
 import { DoorLockServer } from "@matter/main/behaviors/door-lock";
 import { OnOffServer } from "@matter/main/behaviors/on-off";
 
@@ -96,18 +100,31 @@ async function asController(endpoint: Endpoint, fn: (agent: Agent) => unknown): 
     });
 }
 
-/** What a controller's invoke gets back: `"success"` or the thrown message. */
-async function invoke(endpoint: Endpoint, which: "lockDoor" | "unlockDoor" | "unlockWithTimeout"): Promise<string> {
+/** What a controller's invoke gets back: success, or the thrown error. Prints as `success` / `rejected: <message>`. */
+interface Outcome {
+    readonly error?: unknown;
+    toString(): string;
+}
+
+async function invoke(endpoint: Endpoint, which: "lockDoor" | "unlockDoor" | "unlockWithTimeout"): Promise<Outcome> {
     try {
         await asController(endpoint, agent =>
             which === "unlockWithTimeout"
                 ? agent.get(DoorLockServer).unlockWithTimeout({ timeout: 30 })
                 : agent.get(DoorLockServer)[which]({}),
         );
-        return "success";
+        return { toString: () => "success" };
     } catch (error) {
-        return `rejected: ${error instanceof Error ? error.message : String(error)}`;
+        return { error, toString: () => `rejected: ${error instanceof Error ? error.message : String(error)}` };
     }
+}
+
+/** The invoke FAILED to the controller, as a Matter `Failure` status (not Busy, not a bare throw), matching `pattern`. */
+function assertFailed(outcome: Outcome, pattern: RegExp, message?: string): void {
+    assert.ok(outcome.error !== undefined, message ?? `reported success; wanted a Failure matching ${pattern}`);
+    assert.ok(outcome.error instanceof StatusResponseError, `not a StatusResponseError: ${String(outcome.error)}`);
+    assert.equal(outcome.error.code, Status.Failure, "the controller was not given the Failure status");
+    assert.match(outcome.error.message, pattern);
 }
 
 interface Rig {
@@ -165,8 +182,8 @@ describe("a lock command with no plugin client attached (#423)", () => {
             const unlock = await invoke(door, "unlockDoor");
             const lock = await invoke(door, "lockDoor");
             console.log(`#423 start-up: unlockDoor -> ${unlock}; lockDoor -> ${lock}; lockState ${before} -> ${lockStateOf(door)}`);
-            assert.match(unlock, /^rejected: .*not connected/, "an undeliverable unlock reported success");
-            assert.match(lock, /^rejected: .*not connected/, "an undeliverable lock reported success");
+            assertFailed(unlock, /not connected/, "an undeliverable unlock reported success");
+            assertFailed(lock, /not connected/, "an undeliverable lock reported success");
             assert.equal(lockStateOf(door), before, "lockState moved without the plugin");
             assert.ok(logged.some(l => /Dropping command event .*\(unlock\): no client is attached/.test(l)), "the drop was not logged");
         } finally {
@@ -191,7 +208,7 @@ describe("a lock command with no plugin client attached (#423)", () => {
             });
             assert.equal(reply.error_code, undefined, JSON.stringify(reply));
             const door = childOf(bridge.server, FRONT_DOOR);
-            assert.equal(await invoke(door, "lockDoor"), "success", "control: with a client attached the command is delivered");
+            assert.equal((await invoke(door, "lockDoor")).error, undefined, "control: with a client attached the command is delivered");
             assert.deepEqual(await client.next(), {
                 event: "command",
                 data: { indigoDeviceId: FRONT_DOOR, command: "lock", args: {} },
@@ -200,20 +217,46 @@ describe("a lock command with no plugin client attached (#423)", () => {
             client.close();
             // The server notices the close asynchronously; wait for it to say so.
             const deadline = Date.now() + 5_000;
-            let lock = "";
-            while (Date.now() < deadline) {
-                lock = await invoke(door, "lockDoor");
-                if (lock !== "success") {
-                    break;
-                }
-                await new Promise(resolve => setTimeout(resolve, 20));
-            }
             const before = lockStateOf(door);
+            let lock = await invoke(door, "lockDoor");
+            while (lock.error === undefined && Date.now() < deadline) {
+                await new Promise(resolve => setTimeout(resolve, 20));
+                lock = await invoke(door, "lockDoor");
+            }
             const unlock = await invoke(door, "unlockDoor");
             console.log(`#423 disconnected: unlockDoor -> ${unlock}; lockDoor -> ${lock}; lockState ${before} -> ${lockStateOf(door)}`);
-            assert.match(lock, /^rejected: .*not connected/, "an undeliverable lock reported success");
-            assert.match(unlock, /^rejected: .*not connected/, "an undeliverable unlock reported success");
+            assertFailed(lock, /not connected/, "an undeliverable lock reported success");
+            assertFailed(unlock, /not connected/, "an undeliverable unlock reported success");
             assert.equal(lockStateOf(door), before, "lockState moved without the plugin");
+        } finally {
+            client.close();
+            await server.close();
+            await bridge.close();
+        }
+    });
+
+    it("control: with a client attached, unlockDoor succeeds and the plugin receives `unlock`", async () => {
+        const storagePath = newStorage();
+        const { bridge } = newBridge(storagePath);
+        await bridge.start();
+        const server = new BridgeWsServer({ port: 0, bridge, bridgeVersion: BRIDGE_VERSION, matterJsVersion, log: () => {} });
+        await server.listen();
+        const client = await TestClient.connect(server.port);
+        try {
+            await client.next();
+            const reply = await client.request({
+                message_id: "a1",
+                command: "attach",
+                args: { protocolVersion: PROTOCOL_VERSION, pluginVersion: "2026.41.0", endpoints: [DOOR_SPEC] },
+            });
+            assert.equal(reply.error_code, undefined, JSON.stringify(reply));
+            const door = childOf(bridge.server, FRONT_DOOR);
+            const outcome = await invoke(door, "unlockDoor");
+            assert.equal(outcome.error, undefined, `unlockDoor failed: ${outcome}`);
+            assert.deepEqual(await client.next(), {
+                event: "command",
+                data: { indigoDeviceId: FRONT_DOOR, command: "unlock", args: {} },
+            });
         } finally {
             client.close();
             await server.close();
@@ -225,12 +268,17 @@ describe("a lock command with no plugin client attached (#423)", () => {
         const storagePath = newStorage();
         await seedStorage(storagePath);
         const { bridge } = newBridge(storagePath);
+        const logged: string[] = [];
         await bridge.start();
-        const server = new BridgeWsServer({ port: 0, bridge, bridgeVersion: BRIDGE_VERSION, matterJsVersion, log: () => {} });
+        const server = new BridgeWsServer({ port: 0, bridge, bridgeVersion: BRIDGE_VERSION, matterJsVersion, log: m => logged.push(m) });
         await server.listen();
         try {
             const lamp = childOf(bridge.server, LAMP);
             await lamp.act(agent => agent.get(OnOffServer).on());
+            assert.ok(
+                logged.some(l => /Dropping command event for device \d+ \(onOff\): no client is attached/.test(l)),
+                `the lamp command was not logged as dropped:\n${logged.join("\n")}`,
+            );
         } finally {
             await server.close();
             await bridge.close();
@@ -249,7 +297,7 @@ describe("a command before the protocol server exists (#422)", () => {
         try {
             const door = childOf(bridge.server, FRONT_DOOR);
             const result = await invoke(door, "unlockDoor");
-            assert.match(result, /^rejected: .*not connected/);
+            assertFailed(result, /not connected/);
             assert.ok(logged.some(l => /Dropping command event .*\(unlock\): no client is attached/.test(l)), logged.join("\n"));
         } finally {
             await server.close();
@@ -267,9 +315,9 @@ describe("a command before the protocol server exists (#422)", () => {
             const before = lockStateOf(door);
             const result = await invoke(door, "unlockDoor");
             console.log(`#423 no-listener: unlockDoor -> ${result}; lockState ${before} -> ${lockStateOf(door)}`);
-            assert.match(result, /^rejected: .*not connected/);
+            assertFailed(result, /not connected/);
             assert.equal(lockStateOf(door), before);
-            assert.ok(logged.some(l => /command/i.test(l) && /unlock/.test(l)), "no log line for the dropped command");
+            assert.ok(logged.some(l => /Dropping command event .*\(unlock\): no command listener is registered/.test(l)), logged.join("\n"));
         } finally {
             await bridge.close();
         }
@@ -279,9 +327,12 @@ describe("a command before the protocol server exists (#422)", () => {
         // Ordering pin: main.ts is the one place this wiring lives and it has no
         // seam a test can drive a controller command through.
         const here = dirname(fileURLToPath(import.meta.url));
-        const source = readFileSync(join(here, "..", "..", "src", "main.ts"), "utf8");
-        const construct = source.indexOf("new BridgeWsServer(");
-        const start = source.indexOf("node.start()");
+        // Comments stripped first, so prose that mentions either call cannot satisfy the pin.
+        const source = readFileSync(join(here, "..", "..", "src", "main.ts"), "utf8")
+            .replace(/\/\*[\s\S]*?\*\//g, "")
+            .replace(/^\s*\/\/.*$/gm, "");
+        const construct = source.indexOf("const server = new BridgeWsServer(");
+        const start = source.indexOf("() => node.start()");
         assert.ok(construct > 0 && start > 0, "main.ts shape changed");
         assert.ok(construct < start, "BridgeWsServer must exist before node.start() so commands are never dropped silently");
     });
@@ -316,7 +367,7 @@ describe("UnlockWithTimeout (command 3) is refused, never run by stock matter.js
             const before = lockStateOf(door);
             const result = await invoke(door, "unlockWithTimeout");
             console.log(`#423 unlockWithTimeout attached: ${result}; lockState ${before} -> ${lockStateOf(door)}; operation events ${operations.length}`);
-            assert.match(result, /^rejected: .*UnlockWithTimeout is not supported/);
+            assertFailed(result, /UnlockWithTimeout is not supported/);
             assert.equal(lockStateOf(door), before, "lockState moved on a command the plugin never heard");
             assert.equal(operations.length, 0, "a LockOperation event was raised for a command nothing executed");
             await assert.rejects(client.next(300), /./, "a command frame reached the plugin for a refused command");
@@ -341,7 +392,7 @@ describe("UnlockWithTimeout (command 3) is refused, never run by stock matter.js
             const before = lockStateOf(door);
             const result = await invoke(door, "unlockWithTimeout");
             console.log(`#423 unlockWithTimeout detached: ${result}; lockState ${before} -> ${lockStateOf(door)}; operation events ${operations.length}`);
-            assert.match(result, /^rejected: .*UnlockWithTimeout is not supported/);
+            assertFailed(result, /UnlockWithTimeout is not supported/);
             assert.equal(lockStateOf(door), before);
             assert.equal(operations.length, 0);
         } finally {
