@@ -26,7 +26,10 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from .base import ClusterHandler, IndigoDeviceSpec, MatterCommand, base_props, node_endpoint, shown_on_state
+from .base import (
+    ClusterHandler, IndigoDeviceSpec, MatterCommand, base_props, node_endpoint, shown_on_state,
+    warn_unusable_state,
+)
 from .settings import (
     ATTR_AUTO_RELOCK_TIME,
     ATTR_USER_CODE_TEMPORARY_DISABLE_TIME,
@@ -69,6 +72,17 @@ def _as_bool(value: Any) -> Optional[bool]:
     if isinstance(value, (int, float)) and value in (0, 1):
         return bool(value)
     return None
+
+
+def _shown_unknown(indigo_dev: Any, state_key: str) -> bool:
+    """True when the state's display text is "unknown" (#397). Unreadable counts as unknown."""
+    try:
+        states = getattr(indigo_dev, "states", None)  # a stand-in without states: no text
+        return states is not None and states.get(f"{state_key}.ui") == "unknown"
+    except Exception:  # pylint: disable=broad-except
+        # Absorbing: a display text that cannot be read cannot vouch for the state, and the
+        # caller's fallback (LockDoor) is the safe direction.
+        return True
 
 
 class DoorLockHandler(ClusterHandler):
@@ -167,7 +181,8 @@ class DoorLockHandler(ClusterHandler):
 
         if value is None:
             # Nullable attribute — do NOT fabricate a state from a null value;
-            # leaving the current Indigo state unchanged is safer than guessing.
+            # leaving the current Indigo state unchanged is safer than guessing. (device_sync
+            # drops a null before it gets here and marks both lock states "unknown", #397.)
             return {}
 
         # Coerce to int: matter-server may deliver the attribute as a float or
@@ -207,8 +222,14 @@ class DoorLockHandler(ClusterHandler):
         elif device_action == indigo.kDeviceAction.Toggle:
             # Matter DoorLock has no Toggle command — resolve from current device state.
             # on = locked; if currently locked → unlock, else → lock.
-            # Anything but a real bool (#384) sends LockDoor, the safe direction.
-            currently_locked = shown_on_state(indigo_dev, "LockDoor was sent (the safe direction)")
+            # Anything but a real bool (#384) sends LockDoor, the safe direction, and so does a
+            # lock whose onOffState or lockState is shown as "unknown" (#397): the two flag writes
+            # are separate, so one may have been refused while the other succeeded.
+            outcome = "LockDoor was sent (the safe direction)"
+            currently_locked = shown_on_state(indigo_dev, outcome)
+            if currently_locked is not None and _shown_unknown(indigo_dev, "lockState"):
+                warn_unusable_state(indigo_dev, 'lockState is shown as "unknown"', outcome)
+                currently_locked = None
             command = self.CMD_UNLOCK if currently_locked else self.CMD_LOCK
         else:
             return None

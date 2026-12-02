@@ -44,13 +44,13 @@ class _SensorHandler(ClusterHandler):
     decimal_places: Optional[int] = None
     unit: str = ""
     #: A numeric measurement whose null reading shows "unknown" (#397); False for the
-    #: on/off and enum sensors, whose nulls keep today's silent drop.
+    #: on/off and enum sensors, whose nulls keep #374's behaviour (dropped, one INFO).
     flags_null_as_unknown: bool = False
 
-    def null_state_keys(self, indigo_dev: Any, attribute_id: int) -> tuple:
+    def null_scope_keys(self, attribute_id: int) -> tuple:
         if self.flags_null_as_unknown and attribute_id == self.measured_attr:
-            return (self.state_key,) if self.state_key in getattr(indigo_dev, "states", {}) else ()
-        return super().null_state_keys(indigo_dev, attribute_id)
+            return (self.state_key,)
+        return super().null_scope_keys(attribute_id)
 
     def format_kv(self, states: dict) -> list:
         out: list = []

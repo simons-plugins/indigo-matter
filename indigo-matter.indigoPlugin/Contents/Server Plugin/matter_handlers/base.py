@@ -83,7 +83,8 @@ def node_endpoint(indigo_dev: Any) -> tuple[int, int]:
 #: Devices already warned about this plugin run (issues #367, #384) — one warning
 #: per device, not one per button press. Shared by every Toggle path that goes
 #: through ``shown_on_state`` (on/off, lock, fan, valve). A device leaves the set
-#: as soon as ``shown_on_state`` reads a real bool for it, so a later bad episode
+#: as soon as ``shown_on_state`` reads a usable bool for it (a real bool whose
+#: ``onOffState`` is not displayed as "unknown", #397), so a later bad episode
 #: warns again. Module-level because the helper has no access to DeviceSync;
 #: keyed on the Indigo device id.
 TOGGLE_FALLBACK_WARNED: set = set()
@@ -109,7 +110,10 @@ def shown_on_state(indigo_dev: Any, outcome: str = _MATTER_TOGGLE_OUTCOME,
     The one place that decides whether ``onState`` can be trusted for a Toggle
     (issues #367, #384): only a real ``bool`` counts. A missing state, ``None``,
     ``"false"`` or ``1`` must never be guessed at by truthiness, and a property
-    that raises (including an AttributeError from inside it) is unusable too.
+    that raises (including an AttributeError from inside it) is unusable too. So is a
+    bool whose ``onOffState`` display text is "unknown" (#397, ADR-0022: the plugin has
+    flagged it as no longer reported), and so is a display text that cannot be read at
+    all. A missing display text is trusted: that is the normal case.
     Every ``None`` result logs a WARNING the first time for a device, ending with
     ``outcome`` so the message says what the caller did instead. A later unusable
     read logs nothing, or ``repeat_message`` (one ``%s`` for the device name) at
@@ -122,20 +126,24 @@ def shown_on_state(indigo_dev: Any, outcome: str = _MATTER_TOGGLE_OUTCOME,
     except Exception as exc:  # pylint: disable=broad-except
         # Absorbing: any failure reading the shown state. Safe because every
         # caller takes a defined fallback and the failure is warned about.
-        _warn_unusable_state(indigo_dev, f"reading onState raised {exc!r}", outcome, repeat_message)
+        warn_unusable_state(indigo_dev, f"reading onState raised {exc!r}", outcome, repeat_message)
         return None
     if not isinstance(shown_on, bool):
-        _warn_unusable_state(indigo_dev, f"onState is {shown_on!r}", outcome, repeat_message)
+        warn_unusable_state(indigo_dev, f"onState is {shown_on!r}", outcome, repeat_message)
         return None
     try:
-        displayed = indigo_dev.states.get("onOffState.ui")
-    except Exception:  # pylint: disable=broad-except
-        # Absorbing: no display text to read means no reason to distrust the bool.
-        displayed = None
+        states = getattr(indigo_dev, "states", None)  # a stand-in without states: no text
+        displayed = None if states is None else states.get("onOffState.ui")
+    except Exception as exc:  # pylint: disable=broad-except
+        # Absorbing, and failing closed like the onState read above: a display text that
+        # cannot be read cannot vouch for the bool, and the callers take a defined fallback.
+        warn_unusable_state(indigo_dev, f"reading the onOffState display text raised {exc!r}",
+                             outcome, repeat_message)
+        return None
     if displayed == "unknown":
         # #397, ADR-0022: the plugin is saying this state is no longer being reported, so the
         # stored bool may be stale. Same treatment as a state that is not a bool.
-        _warn_unusable_state(indigo_dev, 'onOffState is shown as "unknown"', outcome, repeat_message)
+        warn_unusable_state(indigo_dev, 'onOffState is shown as "unknown"', outcome, repeat_message)
         return None
     TOGGLE_FALLBACK_WARNED.discard(_device_key(indigo_dev)[0])
     return shown_on
@@ -150,7 +158,7 @@ def _device_key(indigo_dev: Any) -> tuple[Any, str]:
         return ("obj", id(indigo_dev)), "<unknown device>"
 
 
-def _warn_unusable_state(indigo_dev: Any, problem: str, outcome: str,
+def warn_unusable_state(indigo_dev: Any, problem: str, outcome: str,
                          repeat_message: Optional[str] = None) -> None:
     """Warn (once per device) that Toggle had no usable shown state."""
     log = logging.getLogger("Plugin")
@@ -210,29 +218,34 @@ class ClusterHandler(ABC):
     #: own. Default False: null means "no value known" (matter-server 1.5.0+ sends
     #: one when an attribute is REMOVED from a node, #374), and ``device_sync``
     #: then drops the update before it reaches the handler, so the last known
-    #: state stays. Only a handler that reads null as information sets True.
+    #: state stays (for the states in ``unknown_on_null`` its display text also becomes
+    #: "unknown", #397). Only a handler that reads null as information sets True.
     accepts_null: bool = False
     #: Attribute ids for which a null carries meaning, for a handler where that is
     #: true of some attributes only (OnOff: a null StartUpOnOff is "restore the
     #: previous state", a null OnOff is still "no value known").
     accepts_null_attributes: frozenset = frozenset()
-    #: Per attribute id, the state keys that should SHOW "unknown" while that attribute reports
-    #: null (#397, ADR-0022): the stored value is kept, only its display text changes. The
-    #: table is both the scope and the map; an attribute not listed here is dropped silently
-    #: as before. Writable-setting states are never listed (ADR-0020 owns their display).
+    #: Per attribute id, the state keys that SHOW "unknown" while that attribute reports null
+    #: (#397, ADR-0022): the stored value is kept, only its display text changes. An attribute not
+    #: listed keeps #374's behaviour (dropped, last value stays, one INFO per run). The default
+    #: :meth:`null_scope_keys` reads this table; :meth:`null_state_keys` is what ``device_sync``
+    #: calls and a handler may override either (``_SensorHandler`` does, via
+    #: ``flags_null_as_unknown``). Writable-setting states are never listed (ADR-0020).
     unknown_on_null: dict = {}
+
+    def null_scope_keys(self, attribute_id: int) -> tuple:
+        """The state keys this handler declares for a null *attribute_id*, whether or not the
+        device has them. Non-empty means "in scope for showing unknown"."""
+        return tuple(self.unknown_on_null.get(attribute_id, ()))
 
     def null_state_keys(self, indigo_dev: Any, attribute_id: int) -> tuple:
         """The states of *indigo_dev* to flag "unknown" for a null *attribute_id*.
 
-        The table entry filtered to keys the device actually carries (a relay has no
+        The declared scope filtered to keys the device actually carries (a relay has no
         ``curEnergyLevel`` unless it has a meter).
         """
-        wanted = self.unknown_on_null.get(attribute_id, ())
-        if not wanted:
-            return ()
         held = getattr(indigo_dev, "states", {})
-        return tuple(key for key in wanted if key in held)
+        return tuple(key for key in self.null_scope_keys(attribute_id) if key in held)
     #: Display-capability props every device this handler creates must carry.
     #: Indigo applies Supports*/subtype capabilities via creation props, not
     #: Devices.xml statics, for API-created devices (the colour lesson;

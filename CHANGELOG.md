@@ -6,16 +6,18 @@ current version is `Info.plist`'s `PluginVersion`.
 ## 2026.40.1 — A measurement or lock that reports no value shows "unknown"
 
 - When a device reports a temperature, humidity, light level, pressure, flow, CO2, PM2.5, TVOC, power or
-  energy reading as "no value" (null), or a lock's state as null, the device list now shows **unknown**
-  instead of the last reading as if it were current. A thermostat's room temperature does the same.
-  The stored value is kept, so triggers and conditions still see the last value, and nothing fires when
-  "unknown" appears or goes away. A real reading replaces it, even one equal to the last value; a lock
-  that comes back to the same locked or unlocked state stops showing "unknown" too. A restart that finds
-  the device still reporting null writes nothing, so the device's "last communication" time stays put, and
-  an "unreachable" flag is never cleared by this. One log line per device and attribute names the states
-  that now show "unknown". Motion, contact, on/off, level, valve, battery and settings are unchanged.
+  energy reading as "no value" (null), or a lock's state as null, the reading is now shown as **unknown**
+  instead of the last value as if it were current (checked on a sensor and a relay; a thermostat's room
+  temperature does the same). The stored value is kept, so triggers and conditions still see the last
+  value. Showing or clearing "unknown" fires nothing by itself; a real reading that changes the value fires
+  as usual, and one equal to the last value replaces "unknown" too. A restart that finds the device still
+  reporting null does not write the null again, so on its own it does not move the "last communication"
+  time, and an "unreachable" flag is never cleared by this. The first time each plugin run, one log line
+  per device and attribute names the states that now show "unknown". All other states (motion, contact,
+  on/off, level, valve, battery, setpoints, settings) are unchanged.
 - A Toggle on a lock that shows "unknown" sends LockDoor (the safe direction) instead of unlocking from a
-  possibly stale "locked". Your lock's icon still follows the stored value while the text says "unknown".
+  possibly stale "locked", and logs a warning once per device. A lock's icon is expected to keep following
+  the stored value while the text says "unknown"; that has not yet been checked on a real lock.
   See `docs/adr/0022-a-null-measurement-or-lock-reading-keeps-its-value-and-shows-unknown.md`. (issue #397)
 
 ## 2026.39.11 — Bridge node 0.19.0 source: one bad device no longer stops an attach (not live yet)
