@@ -2506,21 +2506,35 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         moves slowly enough that SQL Logger would log a huge negative delta
         immediately followed by an equally huge positive one once the real
         value returned. The guard below is what prevents that: before
-        writing, read the device's CURRENT ``curEnergyLevel`` uiValue directly
-        off ``indigo.devices`` (the one place this method can see live state
-        without a matter-server round trip). If it is already something other
-        than blank or the ``<no meter>`` placeholder, a real reading is on the
-        device and this method does nothing — device_sync's own priming pass
-        owns that value from here. That includes "unknown" (#397): a reading marked
-        unknown for a null still belongs to a device that HAS a meter.
+        writing, read the device's CURRENT energy states directly off
+        ``indigo.devices`` (the one place this method can see live state
+        without a matter-server round trip). A real reading is on the device,
+        and this method does nothing, when EITHER stored value (``curEnergyLevel``
+        or ``accumEnergyTotal``) is not 0, or when ``curEnergyLevel``'s display text
+        is something other than blank or the ``<no meter>`` placeholder — device_sync's
+        own priming pass owns that value from here. The stored value is the evidence
+        that survives (#417): no handler sends a display text for a real reading, and
+        a reading that differs from the stored value removes the text, so blank text
+        is NOT "no meter". The text check still covers "unknown" (#397): a reading
+        marked unknown for a null belongs to a device that HAS a meter. What the guard
+        cannot see is a real reading of exactly 0 with blank text, which looks like a
+        fresh node and is flagged until the next reconcile primes the real reading,
+        which replaces the placeholder (``DeviceSync._with_unknown_cleared``).
 
-        Never raises: a cosmetic label must not be able to stop device start,
-        and neither must a failed evidence check — on a read failure this
-        primes as if the device had no reading at all, same as before this
-        guard existed.
+        Never raises: a cosmetic label must not be able to stop device start.
+        A device absent from ``indigo.devices`` is primed (nothing to protect);
+        any other failure to read the evidence is NOT primed and is warned about.
         """
         try:
-            existing_ui = str(indigo.devices[dev.id].states.get("curEnergyLevel.ui", ""))
+            held = indigo.devices[dev.id].states
+            existing_ui = str(held.get("curEnergyLevel.ui", ""))
+            # A real reading carries NO display text (no handler sends a uiValue, and on Indigo
+            # 2026.1 a reading that differs from the stored value removes the text), so blank
+            # text is not "no meter". A stored value other than 0 on either state is the evidence
+            # a meter exists (#417). Absent counts as 0; any other kind of value counts as a
+            # reading, because priming is the destructive half.
+            has_stored_reading = any(held.get(key, 0) != 0
+                                     for key in ("curEnergyLevel", "accumEnergyTotal"))
         except KeyError:
             # The device is not in indigo.devices at all, so it cannot be
             # holding a real reading for the guard to protect — and if it is
@@ -2530,6 +2544,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # because a device was mid-creation when startComm ran. Pinned by
             # test_prime_absent_node_energy_state_primes_when_the_evidence_read_fails.
             existing_ui = ""
+            has_stored_reading = False
         except Exception as exc:  # pylint: disable=broad-except
             # A DIFFERENT failure, and the distinction is the whole fix. This
             # is not "no such device" — it is the lookup itself failing, which
@@ -2557,8 +2572,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 "could not read the current energy reading of device %s (%s) — not flagging it "
                 "as meterless, because that could overwrite a real reading", dev.id, exc)
             return
-        if existing_ui not in ("", "<no meter>"):
-            return  # a real reading (or one shown "unknown", #397) is on the device — leave it alone
+        if has_stored_reading or existing_ui not in ("", "<no meter>"):
+            # a real reading (#417), or one shown "unknown" (#397), is on the device — leave it alone
+            return
         try:
             self.device_sync.apply_states(
                 dev.id,

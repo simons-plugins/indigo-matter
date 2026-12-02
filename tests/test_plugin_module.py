@@ -680,12 +680,73 @@ def test_prime_absent_node_energy_state_skips_a_device_with_a_real_reading(
     from types import SimpleNamespace
     from unittest.mock import MagicMock
     mock_indigo_base.devices = {
-        42: SimpleNamespace(states={"curEnergyLevel.ui": "45 W", "curEnergyLevel": 45.0}),
+        # What a real reading looks like on the server (#417): no handler sends a uiValue, and a
+        # reading that differs from the stored value removes the display text, so ".ui" is absent.
+        42: SimpleNamespace(states={"curEnergyLevel": 45.0, "accumEnergyTotal": 0}),
     }
     stub = SimpleNamespace(logger=MagicMock(), device_sync=MagicMock())
     dev = SimpleNamespace(id=42)
     plugin_cls._prime_absent_node_energy_state(stub, dev)
     stub.device_sync.apply_states.assert_not_called()
+
+
+@pytest.mark.parametrize("states", [
+    {"curEnergyLevel": 45.0, "accumEnergyTotal": 0},
+    {"curEnergyLevel": 0, "accumEnergyTotal": 12.5},
+    {"curEnergyLevel": 45.0, "curEnergyLevel.ui": "", "accumEnergyTotal": 12.5, "accumEnergyTotal.ui": ""},
+], ids=["power-only", "energy-only", "both-blank-text"])
+def test_prime_absent_node_energy_state_keeps_a_non_zero_reading_with_blank_text(
+        plugin_cls, mock_indigo_base, states):
+    """#417: a real reading carries no display text, so blank text is not "no meter". A non-zero
+    stored value on EITHER state is evidence of a meter, and the write must not even be attempted
+    (the recorder is fatal AND records, since write paths catch exceptions)."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    mock_indigo_base.devices = {42: SimpleNamespace(states=dict(states))}
+    calls = []
+
+    def fatal(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("a write was attempted over a real reading")
+    stub = SimpleNamespace(logger=MagicMock(), device_sync=SimpleNamespace(apply_states=fatal))
+    plugin_cls._prime_absent_node_energy_state(stub, SimpleNamespace(id=42))
+    assert calls == []
+
+
+@pytest.mark.parametrize("states", [
+    {},
+    {"curEnergyLevel": 0, "accumEnergyTotal": 0},
+    {"curEnergyLevel": 0, "curEnergyLevel.ui": "", "accumEnergyTotal": 0, "accumEnergyTotal.ui": ""},
+], ids=["fresh", "bare-zeros", "zeros-blank-text"])
+def test_prime_absent_node_energy_state_still_flags_a_meterless_node(plugin_cls, mock_indigo_base, states):
+    """The other half of #417: with nothing but zeros and no text, the node is meterless as far as
+    the plugin can tell, and still gets 0 / "<no meter>"."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    mock_indigo_base.devices = {42: SimpleNamespace(states=dict(states))}
+    stub = SimpleNamespace(logger=MagicMock(), device_sync=MagicMock())
+    plugin_cls._prime_absent_node_energy_state(stub, SimpleNamespace(id=42))
+    stub.device_sync.apply_states.assert_called_once_with(
+        42, [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
+             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+        clear_error=False)
+
+
+def test_prime_absent_node_energy_state_treats_any_unexpected_stored_value_as_evidence(
+        plugin_cls, mock_indigo_base):
+    """Only an exact zero (or nothing) is "no evidence". A stored value of any other kind, which a
+    plain comparison cannot call zero, leaves the node alone: priming is the destructive half."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    mock_indigo_base.devices = {42: SimpleNamespace(states={"curEnergyLevel": object()})}
+    calls = []
+
+    def fatal(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("must not write")
+    stub = SimpleNamespace(logger=MagicMock(), device_sync=SimpleNamespace(apply_states=fatal))
+    plugin_cls._prime_absent_node_energy_state(stub, SimpleNamespace(id=42))
+    assert calls == []
 
 
 def test_prime_absent_node_energy_state_leaves_a_reading_shown_as_unknown_alone(

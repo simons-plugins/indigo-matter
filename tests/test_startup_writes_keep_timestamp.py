@@ -255,6 +255,30 @@ def test_node_first_start_writes_placeholder_and_keeps_error(plugin_cls, ds, ind
     assert dev.errorState == "unreachable"
 
 
+def test_a_real_zero_reading_replaces_the_no_meter_placeholder(ds, indigo_env):
+    """#417: a metered node whose reading is exactly 0 holds the same value as the placeholder, and
+    on Indigo 2026.1 a write of an UNCHANGED energy value keeps the display text. So a real reading
+    with no uiValue must be written with uiValue="" while the text is "<no meter>", or it shows
+    "<no meter>" for ever. The placeholder write itself (explicit uiValue) is not cleared."""
+    _indigo, devices = indigo_env
+    dev = _node(states={"curEnergyLevel": 0.0, "curEnergyLevel.ui": "<no meter>",
+                        "accumEnergyTotal": 0.0, "accumEnergyTotal.ui": "<no meter>"})
+    devices.add(dev)
+    ds.apply_states(dev.id, [{"key": "curEnergyLevel", "value": 0.0}])
+    assert "curEnergyLevel.ui" not in dev.states
+    assert dev.states["accumEnergyTotal.ui"] == "<no meter>"   # untouched: no reading for it
+    ds.apply_states(dev.id, [{"key": "accumEnergyTotal", "value": 0.0, "uiValue": "<no meter>"}])
+    assert dev.states["accumEnergyTotal.ui"] == "<no meter>"   # the placeholder re-write stays
+
+
+def test_no_meter_text_is_only_cleared_for_the_two_energy_states(ds, indigo_env):
+    _indigo, devices = indigo_env
+    dev = _node(states={"reachable": True, "reachable.ui": "<no meter>"})
+    devices.add(dev)
+    assert ds._with_unknown_cleared(dev, [{"key": "reachable", "value": True}]) == \
+        [{"key": "reachable", "value": True}]
+
+
 # ---------------------------------------------------------------------------
 # reachable on the node device (#402)
 # ---------------------------------------------------------------------------

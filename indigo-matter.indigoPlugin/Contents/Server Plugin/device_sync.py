@@ -77,6 +77,10 @@ import settings_report
 from device_names import device_log_name
 from protocol import MatterCommand
 
+#: The display text of a matterNode's energy states when the node has no ep-0 meter (#204, #417).
+NO_METER_TEXT = "<no meter>"
+NODE_ENERGY_KEYS = ("curEnergyLevel", "accumEnergyTotal")
+
 # Seconds, counted from the first health tick, before a start-up "unknown" flag is written
 # even though no reconcile completed (matter-server never connected, or every resync
 # failed), #405.
@@ -4795,7 +4799,10 @@ class DeviceSync:
         string state not even then), but an explicit ``uiValue=""`` removed it in every case
         tested. So the one rule that holds everywhere is: an entry with no ``uiValue``, for
         a key that is not a writable setting, whose held ``"<key>.ui"`` is exactly
-        "unknown", gets ``uiValue=""``. The test is on the server-held ``.ui`` alone (it
+        "unknown", gets ``uiValue=""``. The same goes for the matterNode energy states
+        (``curEnergyLevel``/``accumEnergyTotal``) whose text is the "<no meter>" placeholder
+        (#417): a real reading proves there is a meter, and a reading equal to the placeholder's 0
+        would otherwise keep the text (a same-valued energy write keeps ``.ui``). The test is on the server-held ``.ui`` alone (it
         survives a restart; no in-memory set), and ONLY while flagged: an unconditional ""
         would make every write differ from the held state and defeat the #402 skip. A writable
         setting is never touched here: ADR-0020 owns its "unknown" and its display. An entry
@@ -4808,8 +4815,10 @@ class DeviceSync:
             out = []
             for kv in kvlist:
                 key = kv.get("key")
+                text = held.get(f"{key}.ui")
                 if ("uiValue" not in kv and key not in settings
-                        and held.get(f"{key}.ui") == "unknown"):
+                        and (text == "unknown"
+                             or (text == NO_METER_TEXT and key in NODE_ENERGY_KEYS))):
                     kv = {**kv, "uiValue": ""}
                 out.append(kv)
             return out
