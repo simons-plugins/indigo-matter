@@ -16,7 +16,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
 
-import { type Endpoint, Logger, type ServerNode } from "@matter/main";
+import { type Agent, type Endpoint, Logger, type ServerNode } from "@matter/main";
+import { LocalActorContext } from "@matter/main";
+import { FabricIndex } from "@matter/main/types";
 import { DoorLockServer } from "@matter/main/behaviors/door-lock";
 import { OnOffServer } from "@matter/main/behaviors/on-off";
 
@@ -81,10 +83,27 @@ function childOf(server: ServerNode, indigoDeviceId: number): Endpoint {
 
 const lockStateOf = (endpoint: Endpoint): unknown => (endpoint.stateOf("doorLock") as Record<string, unknown>).lockState;
 
+/**
+ * Run `fn` the way a REMOTE invoke arrives: with a fabric in the acting context.
+ * A plain `endpoint.act()` has none, and matter.js's stock lock commands refuse that earlier
+ * ("Lock commands need the fabric of a remote requester") — so a test written that way would
+ * pass by accident on any command the bridge fails to override.
+ */
+async function asController(endpoint: Endpoint, fn: (agent: Agent) => unknown): Promise<unknown> {
+    return LocalActorContext.act("controller-invoke", async context => {
+        const remote = Object.create(context, { fabric: { value: FabricIndex(1) } });
+        return fn(endpoint.agentFor(remote as never));
+    });
+}
+
 /** What a controller's invoke gets back: `"success"` or the thrown message. */
-async function invoke(endpoint: Endpoint, which: "lockDoor" | "unlockDoor"): Promise<string> {
+async function invoke(endpoint: Endpoint, which: "lockDoor" | "unlockDoor" | "unlockWithTimeout"): Promise<string> {
     try {
-        await endpoint.act(agent => agent.get(DoorLockServer)[which]({}));
+        await asController(endpoint, agent =>
+            which === "unlockWithTimeout"
+                ? agent.get(DoorLockServer).unlockWithTimeout({ timeout: 30 })
+                : agent.get(DoorLockServer)[which]({}),
+        );
         return "success";
     } catch (error) {
         return `rejected: ${error instanceof Error ? error.message : String(error)}`;
@@ -265,5 +284,69 @@ describe("a command before the protocol server exists (#422)", () => {
         const start = source.indexOf("node.start()");
         assert.ok(construct > 0 && start > 0, "main.ts shape changed");
         assert.ok(construct < start, "BridgeWsServer must exist before node.start() so commands are never dropped silently");
+    });
+});
+
+describe("UnlockWithTimeout (command 3) is refused, never run by stock matter.js", () => {
+    /** Count LockOperation events so "no operation event" is asserted, not assumed. */
+    function watchOperations(door: Endpoint): unknown[] {
+        const seen: unknown[] = [];
+        const events = door.eventsOf("doorLock") as unknown as Record<string, { on(l: (p: unknown) => void): void }>;
+        events.lockOperation?.on(payload => seen.push(payload));
+        return seen;
+    }
+
+    it("with a client attached: failed, lockState unchanged, no operation event, no command frame", async () => {
+        const storagePath = newStorage();
+        const { bridge, logged } = newBridge(storagePath);
+        await bridge.start();
+        const server = new BridgeWsServer({ port: 0, bridge, bridgeVersion: BRIDGE_VERSION, matterJsVersion, log: m => logged.push(m) });
+        await server.listen();
+        const client = await TestClient.connect(server.port);
+        try {
+            await client.next();
+            const reply = await client.request({
+                message_id: "a1",
+                command: "attach",
+                args: { protocolVersion: PROTOCOL_VERSION, pluginVersion: "2026.41.0", endpoints: [DOOR_SPEC] },
+            });
+            assert.equal(reply.error_code, undefined, JSON.stringify(reply));
+            const door = childOf(bridge.server, FRONT_DOOR);
+            const operations = watchOperations(door);
+            const before = lockStateOf(door);
+            const result = await invoke(door, "unlockWithTimeout");
+            console.log(`#423 unlockWithTimeout attached: ${result}; lockState ${before} -> ${lockStateOf(door)}; operation events ${operations.length}`);
+            assert.match(result, /^rejected: .*UnlockWithTimeout is not supported/);
+            assert.equal(lockStateOf(door), before, "lockState moved on a command the plugin never heard");
+            assert.equal(operations.length, 0, "a LockOperation event was raised for a command nothing executed");
+            await assert.rejects(client.next(300), /./, "a command frame reached the plugin for a refused command");
+            assert.ok(logged.some(l => /UnlockWithTimeout/.test(l) && /not supported/.test(l)), "no warning line");
+        } finally {
+            client.close();
+            await server.close();
+            await bridge.close();
+        }
+    });
+
+    it("with no client attached: failed, lockState unchanged, no operation event", async () => {
+        const storagePath = newStorage();
+        await seedStorage(storagePath);
+        const { bridge } = newBridge(storagePath);
+        await bridge.start();
+        const server = new BridgeWsServer({ port: 0, bridge, bridgeVersion: BRIDGE_VERSION, matterJsVersion, log: () => {} });
+        await server.listen();
+        try {
+            const door = childOf(bridge.server, FRONT_DOOR);
+            const operations = watchOperations(door);
+            const before = lockStateOf(door);
+            const result = await invoke(door, "unlockWithTimeout");
+            console.log(`#423 unlockWithTimeout detached: ${result}; lockState ${before} -> ${lockStateOf(door)}; operation events ${operations.length}`);
+            assert.match(result, /^rejected: .*UnlockWithTimeout is not supported/);
+            assert.equal(lockStateOf(door), before);
+            assert.equal(operations.length, 0);
+        } finally {
+            await server.close();
+            await bridge.close();
+        }
     });
 });

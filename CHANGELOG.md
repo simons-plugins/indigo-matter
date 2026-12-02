@@ -17,6 +17,13 @@ The plugin itself is unchanged.
 - Commands that arrive just after the bridge comes online, before its connection to the plugin is
   ready, were dropped without any line in the log (#422). They are now logged as dropped, like any other
   command sent while the plugin is not attached.
+- A second, older fault in the same lock: a controller can send "unlock with timeout" (Matter command 3,
+  which the lock lists as supported). The bridge handled it entirely by itself: the controller was told
+  success and the lock showed Unlocked and later relocked, but the command was never sent to Indigo, so the
+  real door did not move. This has been the case in every published bridge node version up to and including
+  0.19.0. The bridge now refuses that command (the controller is told it failed), leaves the lock's state
+  alone, and logs a warning. It is not turned into a plain unlock, because the bridge cannot relock the door
+  afterwards.
 - Not changed: when the plugin is connected but then fails to act on a lock command, the controller is
   still told success (the bridge has no way to hear back), and the lock's state stays as it was.
 

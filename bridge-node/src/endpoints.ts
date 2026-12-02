@@ -1546,6 +1546,28 @@ class IndigoDoorLockServer extends DoorLockServer.with() {
     override unlockDoor(): MaybePromise {
         emitCommand(this.endpoint.id, "unlock", {}, true);
     }
+
+    /**
+     * REFUSED, never run. UnlockWithTimeout (command 3) stays on the accepted-command list because
+     * matter.js lists it for this cluster configuration (the stock-parity test pins [0, 1, 3]), so a controller
+     * can invoke it. Left alone it ran the stock path: an empty `handleLockOperation`, then `lockState`
+     * set to Unlocked, a LockOperation event, and an auto-relock timer — and nothing was ever sent to the
+     * plugin, attached or not (#423 follow-up). It cannot be forwarded as a plain `unlock` either: the bridge
+     * has no way to make the plugin relock after the timeout, so that would leave a door unlocked that the
+     * controller believes will relock. So: fail it, without calling `super`, touching state, raising an
+     * event or starting a timer. `Status.Failure` is the status the other undeliverable lock paths use.
+     */
+    override unlockWithTimeout(_request: DoorLock.UnlockWithTimeoutRequest): MaybePromise {
+        const message = `UnlockWithTimeout is not supported by this bridge: it cannot relock the door after the timeout`;
+        const sink = COMMAND_SINKS.get(this.endpoint.id);
+        const warning = `Refused UnlockWithTimeout for endpoint ${this.endpoint.id}: ${message}`;
+        if (sink !== undefined) {
+            sink.log(warning);
+        } else {
+            logger.warn(warning);
+        }
+        throw new StatusResponseError(message, Status.Failure);
+    }
 }
 
 /**

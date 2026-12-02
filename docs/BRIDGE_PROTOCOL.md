@@ -1378,6 +1378,15 @@ told success, and the next `attach` pushes the truth back. There is still no fra
 learns that an attached plugin failed to act on a command, so a lock command that reached the plugin is
 answered as success whatever the plugin then does; `lockState` moves only on the plugin's `set_state`.
 
+**`UnlockWithTimeout` is refused.** The lock lists Matter command 3 (UnlockWithTimeout) as accepted, but the
+bridge cannot make the plugin relock the door after a timeout. The node therefore fails that invoke
+(Matter `Failure` status) and does nothing else: no `command` event reaches the plugin, `lockState` does
+not change, no `LockOperation` event is raised and no timer starts. It logs one warning naming the endpoint.
+It is deliberately not forwarded as a plain `unlock`, which would leave a door unlocked that the
+controller believes will relock. Before this fix (every bridge node up to and including 0.19.0) the invoke
+ran matter.js's stock handler instead: `lockState` became Unlocked, a `LockOperation` event was raised,
+a relock timer was started and the controller was told success, while the plugin heard nothing.
+
 **`args.reason` (issue #203, additive — `protocolVersion` stays 2).** A `command` the NODE raises
 itself rather than relaying an ecosystem may carry `args.reason`. The only value today is
 `"countdown_lost_on_restart"`, on `{"command": "onOff", "args": {"value": false, "reason":
