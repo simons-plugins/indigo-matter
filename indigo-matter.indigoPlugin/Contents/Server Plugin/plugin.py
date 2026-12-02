@@ -42,7 +42,8 @@ import ct_bounds
 from ct_calibration import CTCalibrationEngine
 import device_settings
 from device_names import device_log_name as _device_log_name
-from device_sync import DeviceSync, NoHandlerForDevice, NodeDeviceTombstones
+from device_sync import (NODE_ENERGY_KEYS, NO_METER_TEXT, DeviceSync, NoHandlerForDevice,
+                         NodeDeviceTombstones)
 from diagnostics_menu_mixin import DiagnosticsMenuMixin, MatterUnavailable
 import bridge_health
 import export_bridge
@@ -2506,36 +2507,65 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         moves slowly enough that SQL Logger would log a huge negative delta
         immediately followed by an equally huge positive one once the real
         value returned. The guard below is what prevents that: before
-        writing, read the device's CURRENT ``curEnergyLevel`` uiValue directly
-        off ``indigo.devices`` (the one place this method can see live state
-        without a matter-server round trip). If it is already something other
-        than blank or the ``<no meter>`` placeholder, a real reading is on the
-        device and this method does nothing — device_sync's own priming pass
-        owns that value from here. That includes "unknown" (#397): a reading marked
-        unknown for a null still belongs to a device that HAS a meter.
+        writing, read the device's CURRENT energy states directly off
+        ``indigo.devices`` (the one place this method can see live state
+        without a matter-server round trip). A real reading is on the device,
+        and this method does nothing, when EITHER stored value (``curEnergyLevel``
+        or ``accumEnergyTotal``) is not 0, or when either one's display text
+        is something other than blank or the ``<no meter>`` placeholder — device_sync's
+        own priming pass owns that value from here. The stored value is the evidence
+        that survives (#417): no handler sends a display text for a real reading, and
+        a reading that differs from the stored value removes the text, so blank text
+        is NOT "no meter". The text check still covers "unknown" (#397): a reading
+        marked unknown for a null belongs to a device that HAS a meter.
 
-        Never raises: a cosmetic label must not be able to stop device start,
-        and neither must a failed evidence check — on a read failure this
-        primes as if the device had no reading at all, same as before this
-        guard existed.
+        Two limits, neither fixed here. (1) A node whose power AND energy both read
+        exactly 0 looks like a fresh node, so it shows ``<no meter>`` after a plugin
+        start or a settings save, and keeps it until the reading changes or the plugin
+        next reconnects to matter-server (a subscription sends nothing while the value
+        stays 0, and nothing orders the first reconcile after ``deviceStartComm``);
+        each such start also moves the device's last-communication time. Not measured
+        on a real device. When a real reading does arrive it replaces the placeholder
+        (``DeviceSync._with_unknown_cleared``). (2) A node device that once held its
+        own reading and whose meter later becomes linked to a child device (or
+        disappears) keeps its last stored value, because this guard can no longer
+        reset it (follow-up issue #420).
+
+        Never raises: a cosmetic label must not be able to stop device start.
+        A device absent from ``indigo.devices`` is primed (nothing to protect);
+        any other failure to read the evidence is NOT primed and is warned about.
         """
         try:
-            existing_ui = str(indigo.devices[dev.id].states.get("curEnergyLevel.ui", ""))
-        except KeyError:
-            # The device is not in indigo.devices at all, so it cannot be
-            # holding a real reading for the guard to protect — and if it is
-            # genuinely gone the apply_states below lands on nothing. Falls
-            # through to the unconditional prime deliberately: the state must
-            # not be left at Indigo's plausible-looking bare 0 (#190) just
-            # because a device was mid-creation when startComm ran. Pinned by
-            # test_prime_absent_node_energy_state_primes_when_the_evidence_read_fails.
-            existing_ui = ""
+            try:
+                live = indigo.devices[dev.id]
+            except KeyError:
+                # The device is not in indigo.devices at all, so it cannot be
+                # holding a real reading for the guard to protect — and if it is
+                # genuinely gone the apply_states below lands on nothing. Falls
+                # through to the prime deliberately: the state must not be left
+                # at Indigo's plausible-looking bare 0 (#190) just because a
+                # device was mid-creation when startComm ran. Pinned by
+                # test_prime_absent_node_energy_state_primes_a_device_absent_from_indigo_devices.
+                # ONLY this lookup's KeyError means "absent"; the evidence below is
+                # evaluated outside this handler so a KeyError there cannot read as it.
+                leave_alone = False
+            else:
+                held = live.states
+                # A real reading carries NO display text (no handler sends a uiValue, and on
+                # Indigo 2026.1 a reading that differs from the stored value removes the text),
+                # so blank text is not "no meter". A stored value other than 0 on either state
+                # is the evidence a meter exists (#417). Absent counts as 0; any other kind of
+                # value (negative, None, odd types) counts as a reading, because priming is the
+                # destructive half. Display text other than blank / the placeholder (e.g.
+                # "unknown", #397) on EITHER state also means a meter.
+                leave_alone = (
+                    any(held.get(key, 0) != 0 for key in NODE_ENERGY_KEYS)
+                    or any(str(held.get(f"{key}.ui", "")) not in ("", NO_METER_TEXT)
+                           for key in NODE_ENERGY_KEYS))
         except Exception as exc:  # pylint: disable=broad-except
-            # A DIFFERENT failure, and the distinction is the whole fix. This
-            # is not "no such device" — it is the lookup itself failing, which
-            # means the device most likely still exists and may well be
-            # holding a real reading. The guard could not be EVALUATED, so do
-            # not prime.
+            # The lookup or the evidence could not be READ or EVALUATED, and that is not
+            # "no such device": the device most likely still exists and may well be
+            # holding a real reading, so do not prime.
             #
             # Priming is the destructive half of this method — the docstring
             # above records that an unguarded prime clobbers a real ep-0
@@ -2545,8 +2575,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # standing between that and every deviceStartComm, and startComm
             # re-fires on EVERY prop change.
             #
-            # Skipping a prime costs a bare "0" in the display until
-            # device_sync's own _prime_states pass runs on the next connect.
+            # Skipping a prime costs a bare "0" in the display until the next
+            # deviceStartComm (or, for a metered node, the next reconcile).
             # Skipping the GUARD costs logged data that was real. The previous
             # handler collapsed both failures into one and chose priming for
             # both ("a failed read must not block priming"), which let a
@@ -2554,16 +2584,16 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # trustworthy and the device most likely still there — do the
             # damage the guard exists to prevent.
             self.logger.warning(
-                "could not read the current energy reading of device %s (%s) — not flagging it "
-                "as meterless, because that could overwrite a real reading", dev.id, exc)
+                "could not read or evaluate the current energy reading of device %s (%s) — not "
+                "flagging it as meterless, because that could overwrite a real reading",
+                dev.id, exc, exc_info=True)
             return
-        if existing_ui not in ("", "<no meter>"):
-            return  # a real reading (or one shown "unknown", #397) is on the device — leave it alone
+        if leave_alone:
+            return  # a real reading (#417), or one shown "unknown" (#397), is on the device
         try:
             self.device_sync.apply_states(
                 dev.id,
-                [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
-                 {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+                [{"key": key, "value": 0, "uiValue": NO_METER_TEXT} for key in NODE_ENERGY_KEYS],
                 # a placeholder is not evidence the node is reachable (issue #402)
                 clear_error=False)
         except Exception as exc:  # pylint: disable=broad-except
@@ -2576,8 +2606,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # cosmetic. The guard above is not: its failure can destroy a real
             # reading, which is why it no longer swallows (2026.29.7). Here the
             # write has already been cleared as safe by that guard, so losing
-            # it costs a bare 0 in the display until device_sync's own
-            # _prime_states pass runs on the next connect.
+            # it costs a bare 0 in the display until the next deviceStartComm
+            # (or, for a metered node, the next reconcile's priming pass).
             self.logger.debug("could not flag absent node energy state for %s: %s", dev.id, exc)
 
     def _prime_retired_on_time_state(self, dev) -> None:

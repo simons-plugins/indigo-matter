@@ -77,6 +77,10 @@ import settings_report
 from device_names import device_log_name
 from protocol import MatterCommand
 
+#: The display text of a matterNode's energy states when the plugin finds no evidence of an ep-0 meter (#204, #417).
+NO_METER_TEXT = "<no meter>"
+NODE_ENERGY_KEYS = ("curEnergyLevel", "accumEnergyTotal")
+
 # Seconds, counted from the first health tick, before a start-up "unknown" flag is written
 # even though no reconcile completed (matter-server never connected, or every resync
 # failed), #405.
@@ -4467,8 +4471,9 @@ class DeviceSync:
         seen this run and log at debug afterwards (see :meth:`_write_keeping_error`).
 
         Every write also passes :meth:`_with_unknown_cleared`: a key whose display text was
-        marked "unknown" for a null reading (#397) and that is written with no ``uiValue`` of
-        its own gets ``uiValue=""``, so the text does not outlive the null.
+        marked "unknown" for a null reading (#397), or is a matterNode energy state's
+        "<no meter>" placeholder (#417), and that is written with no ``uiValue`` of
+        its own gets ``uiValue=""``, so the text does not outlive the null or the placeholder.
         """
         try:
             dev = indigo.devices[dev_id]
@@ -4489,8 +4494,9 @@ class DeviceSync:
         if count_as_read:
             kvlist = self._drop_unstorable_settings(dev, kvlist)
             kvlist = self._with_setting_display(dev, kvlist)
-        # A write with no uiValue over a state flagged "unknown" (#397) gets uiValue="" so the
-        # text is cleared; see _with_unknown_cleared. Applies to every write, count_as_read or not.
+        # A write with no uiValue over a state flagged "unknown" (#397) or "<no meter>" (#417)
+        # gets uiValue="" so the text is cleared; see _with_unknown_cleared. Applies to every
+        # write, count_as_read or not.
         kvlist = self._with_unknown_cleared(dev, kvlist)
         if not kvlist:
             return set()
@@ -4787,7 +4793,7 @@ class DeviceSync:
         return out
 
     def _with_unknown_cleared(self, dev: Any, kvlist: list) -> list:
-        """Clear a null reading's "unknown" display text when a real write arrives (#397).
+        """Clear an "unknown" (#397) or "<no meter>" (#417) display text when a real write arrives.
 
         Measured on Indigo 2026.1 (ADR-0022): whether a write with no ``uiValue`` removes
         ``.ui`` depends on the state and on whether the value changed (``sensorValue``
@@ -4795,8 +4801,12 @@ class DeviceSync:
         string state not even then), but an explicit ``uiValue=""`` removed it in every case
         tested. So the one rule that holds everywhere is: an entry with no ``uiValue``, for
         a key that is not a writable setting, whose held ``"<key>.ui"`` is exactly
-        "unknown", gets ``uiValue=""``. The test is on the server-held ``.ui`` alone (it
-        survives a restart; no in-memory set), and ONLY while flagged: an unconditional ""
+        "unknown", gets ``uiValue=""``. The same goes for the matterNode energy states
+        (``curEnergyLevel``/``accumEnergyTotal``) whose text is the "<no meter>" placeholder
+        (#417): a real reading proves there is a meter, and a reading equal to the placeholder's 0
+        would otherwise keep the text (a same-valued energy write keeps ``.ui``). The test is on the
+        server-held ``.ui`` alone (it survives a restart; no in-memory set), and ONLY while
+        flagged (with "unknown" or the placeholder): an unconditional ""
         would make every write differ from the held state and defeat the #402 skip. A writable
         setting is never touched here: ADR-0020 owns its "unknown" and its display. An entry
         with its own ``uiValue`` (a sensor's, or the flag write itself) is left as it is.
@@ -4808,8 +4818,10 @@ class DeviceSync:
             out = []
             for kv in kvlist:
                 key = kv.get("key")
+                text = held.get(f"{key}.ui")
                 if ("uiValue" not in kv and key not in settings
-                        and held.get(f"{key}.ui") == "unknown"):
+                        and (text == "unknown"
+                             or (text == NO_METER_TEXT and key in NODE_ENERGY_KEYS))):
                     kv = {**kv, "uiValue": ""}
                 out.append(kv)
             return out

@@ -3,6 +3,24 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.40.2 — A node's real power or energy reading is no longer reset to 0 when the device restarts
+
+- A Matter node device that has a real power or energy meter of its own (an ordinary reading on endpoint 0,
+  not one shown on a plug or switch) had that reading overwritten with 0 and "<no meter>" every time the
+  device started: at plugin start, and on any save of its settings. The plugin took blank display text to
+  mean "no meter", but a real reading has no display text of its own. It now treats any stored power or
+  energy value other than 0 as a real reading, and any display text other than blank or "<no meter>" (such as
+  "unknown") on either state the same way, and leaves it alone. A node with no meter still shows 0 and
+  "<no meter>".
+- A real reading that arrives while "<no meter>" is shown now replaces it. Known limit: a node whose power
+  AND energy both read exactly 0 looks like a node with no meter, so it shows "<no meter>" after a plugin
+  start or a settings save, and stays that way until the reading changes or the plugin next reconnects to
+  matter-server (nothing is sent while the value stays 0). Each such start also moves the device's
+  last-communication time. This has not been measured on a real device. Also not fixed here: a node device
+  that once held its own reading and whose meter later becomes linked to a child device (or disappears)
+  keeps its last stored value (follow-up issue #420).
+  (issue #417)
+
 ## 2026.40.1 — A measurement or lock that reports no value shows "unknown"
 
 - When a device reports a temperature, humidity, light level, pressure, flow, CO2, PM2.5, TVOC, power or

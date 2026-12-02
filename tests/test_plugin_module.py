@@ -672,20 +672,85 @@ def test_prime_absent_node_energy_state_skips_a_device_with_a_real_reading(
     ``deviceStartComm`` re-fires on EVERY prop change (nodeBaseName restamp,
     ``_reassert_capability_props``, any Edit-dialog Save — there is no
     ``didDeviceCommPropertyChange`` override to narrow it), not just first
-    start. A node whose ``curEnergyLevel`` already carries a real uiValue
-    (reverse ordering: the real reading landed BEFORE this start-comm re-fire)
+    start. A node that already holds a real reading (reverse ordering: the
+    real reading landed BEFORE this start-comm re-fire; a real reading carries
+    no display text, so the evidence is the stored value, #417)
     must be left completely untouched — priming here would clobber it with 0,
     exactly the #190 'phantom zero' mistake this whole feature exists to
     avoid."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
     mock_indigo_base.devices = {
-        42: SimpleNamespace(states={"curEnergyLevel.ui": "45 W", "curEnergyLevel": 45.0}),
+        # What a real reading looks like on the server (#417): no handler sends a uiValue, and a
+        # reading that differs from the stored value removes the display text, so ".ui" is absent.
+        42: SimpleNamespace(states={"curEnergyLevel": 45.0, "accumEnergyTotal": 0}),
     }
     stub = SimpleNamespace(logger=MagicMock(), device_sync=MagicMock())
     dev = SimpleNamespace(id=42)
     plugin_cls._prime_absent_node_energy_state(stub, dev)
     stub.device_sync.apply_states.assert_not_called()
+
+
+@pytest.mark.parametrize("states", [
+    {"curEnergyLevel": 45.0, "accumEnergyTotal": 0},
+    {"curEnergyLevel": 0, "accumEnergyTotal": 12.5},
+    {"curEnergyLevel": 45.0, "curEnergyLevel.ui": "", "accumEnergyTotal": 12.5, "accumEnergyTotal.ui": ""},
+    {"curEnergyLevel": -120.0, "accumEnergyTotal": 0},
+    {"curEnergyLevel": None, "accumEnergyTotal": 0},
+    {"curEnergyLevel": 0, "accumEnergyTotal": None},
+], ids=["power-only", "energy-only", "both-blank-text", "negative-power", "none-power", "none-energy"])
+def test_prime_absent_node_energy_state_keeps_a_non_zero_reading_with_blank_text(
+        plugin_cls, mock_indigo_base, states):
+    """#417: a real reading carries no display text, so blank text is not "no meter". A non-zero
+    stored value on EITHER state is evidence of a meter, and the write must not even be attempted
+    (the recorder is fatal AND records, since write paths catch exceptions)."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    mock_indigo_base.devices = {42: SimpleNamespace(states=dict(states))}
+    calls = []
+
+    def fatal(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("a write was attempted over a real reading")
+    stub = SimpleNamespace(logger=MagicMock(), device_sync=SimpleNamespace(apply_states=fatal))
+    plugin_cls._prime_absent_node_energy_state(stub, SimpleNamespace(id=42))
+    assert calls == []
+
+
+@pytest.mark.parametrize("states", [
+    {},
+    {"curEnergyLevel": 0, "accumEnergyTotal": 0},
+    {"curEnergyLevel": 0, "curEnergyLevel.ui": "", "accumEnergyTotal": 0, "accumEnergyTotal.ui": ""},
+], ids=["fresh", "bare-zeros", "zeros-blank-text"])
+def test_prime_absent_node_energy_state_still_flags_a_meterless_node(plugin_cls, mock_indigo_base, states):
+    """The other half of #417: with nothing but zeros and no text, the node is meterless as far as
+    the plugin can tell, and still gets 0 / "<no meter>"."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    mock_indigo_base.devices = {42: SimpleNamespace(states=dict(states))}
+    stub = SimpleNamespace(logger=MagicMock(), device_sync=MagicMock())
+    plugin_cls._prime_absent_node_energy_state(stub, SimpleNamespace(id=42))
+    stub.device_sync.apply_states.assert_called_once_with(
+        42, [{"key": "curEnergyLevel", "value": 0, "uiValue": "<no meter>"},
+             {"key": "accumEnergyTotal", "value": 0, "uiValue": "<no meter>"}],
+        clear_error=False)
+
+
+def test_prime_absent_node_energy_state_treats_any_unexpected_stored_value_as_evidence(
+        plugin_cls, mock_indigo_base):
+    """Only an exact zero (or nothing) is "no evidence". A stored value of any other kind, which a
+    plain comparison cannot call zero, leaves the node alone: priming is the destructive half."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    mock_indigo_base.devices = {42: SimpleNamespace(states={"curEnergyLevel": object()})}
+    calls = []
+
+    def fatal(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("must not write")
+    stub = SimpleNamespace(logger=MagicMock(), device_sync=SimpleNamespace(apply_states=fatal))
+    plugin_cls._prime_absent_node_energy_state(stub, SimpleNamespace(id=42))
+    assert calls == []
 
 
 def test_prime_absent_node_energy_state_leaves_a_reading_shown_as_unknown_alone(
@@ -702,6 +767,51 @@ def test_prime_absent_node_energy_state_leaves_a_reading_shown_as_unknown_alone(
     stub.device_sync.apply_states.assert_not_called()
 
 
+@pytest.mark.parametrize("states", [
+    {"curEnergyLevel": 0, "curEnergyLevel.ui": "unknown", "accumEnergyTotal": 0},
+    {"curEnergyLevel": 0, "accumEnergyTotal": 0, "accumEnergyTotal.ui": "unknown"},
+], ids=["power-unknown", "energy-unknown"])
+def test_prime_absent_node_energy_state_leaves_either_state_shown_as_unknown_alone(
+        plugin_cls, mock_indigo_base, states):
+    """The text of EITHER state counts (#397): both values are 0 here, so only the text check can
+    protect the device, and it must look at both states. Write is fatal AND recorded."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    mock_indigo_base.devices = {42: SimpleNamespace(states=dict(states))}
+    calls = []
+
+    def fatal(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("must not write")
+    stub = SimpleNamespace(logger=MagicMock(), device_sync=SimpleNamespace(apply_states=fatal))
+    plugin_cls._prime_absent_node_energy_state(stub, SimpleNamespace(id=42))
+    assert calls == []
+
+
+def test_a_keyerror_while_evaluating_the_evidence_is_not_read_as_a_device_gone(
+        plugin_cls, mock_indigo_base):
+    """Only the lookup's KeyError means "absent" (which primes). A KeyError raised later, from the
+    states object, is a failure to evaluate: no prime, and a warning that carries the traceback."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    class _States:
+        def get(self, *_a, **_k):
+            raise KeyError("curEnergyLevel")
+    mock_indigo_base.devices = {42: SimpleNamespace(states=_States())}
+    calls = []
+
+    def fatal(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("must not write")
+    stub = SimpleNamespace(logger=MagicMock(), device_sync=SimpleNamespace(apply_states=fatal))
+    plugin_cls._prime_absent_node_energy_state(stub, SimpleNamespace(id=42))
+    assert calls == []
+    warning = stub.logger.warning.call_args
+    assert "could not read or evaluate" in warning.args[0]
+    assert warning.kwargs.get("exc_info") is True
+
+
 def test_prime_absent_node_energy_state_never_raises(plugin_cls, mock_indigo_base):
     """Cosmetic — a device_sync failure here must not stop device start."""
     from types import SimpleNamespace
@@ -714,12 +824,12 @@ def test_prime_absent_node_energy_state_never_raises(plugin_cls, mock_indigo_bas
     assert stub.logger.debug.called
 
 
-def test_prime_absent_node_energy_state_primes_when_the_evidence_read_fails(
+def test_prime_absent_node_energy_state_primes_a_device_absent_from_indigo_devices(
         plugin_cls, mock_indigo_base):
-    """A failed evidence read (device vanished, states unreadable, ...) must
-    not silently swallow priming — it degrades to the old unconditional
-    behaviour rather than leaving the state at Indigo's plausible-looking 0
-    default forever."""
+    """Only a device ABSENT from indigo.devices (KeyError on the lookup) is primed: it holds
+    no reading to protect, and must not be left at Indigo's plausible-looking 0 default.
+    Any other failure to read or evaluate the evidence does not prime (see
+    ``test_an_unreadable_energy_reading_does_not_prime_over_it``)."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
     mock_indigo_base.devices = {}  # dev.id not present → KeyError on lookup

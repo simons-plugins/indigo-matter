@@ -463,11 +463,17 @@ def test_a_sensor_recovers_from_unknown_with_its_own_display(ds, indigo_env):
 
 
 class _TouchFatal:
-    """A device whose every state write raises: proves nothing was written."""
+    """A device whose every state write raises AND is recorded in ``dev.attempts``. The write paths
+    catch the raise, so only ``dev.attempts == []`` proves nothing was attempted."""
 
     @staticmethod
     def arm(dev):
-        def boom(*_a, **_k):
+        """Make every write raise AND record it: the write paths catch exceptions, so an
+        attempted write cannot be seen from a raise alone. Assert ``dev.attempts == []``."""
+        dev.attempts = []
+
+        def boom(*a, **k):
+            dev.attempts.append((a, k))
             raise _Strict("a write happened")
         dev.updateStatesOnServer = boom
         dev.updateStateOnServer = boom
@@ -481,8 +487,9 @@ def test_a_restart_whose_snapshot_is_still_null_writes_nothing(ds, indigo_env):
     assert dev.states["onOffState.ui"] == "unknown"
     restarted = type(ds)(ds.registry, ds.logger)          # a new plugin run: no in-memory memory
     _TouchFatal.arm(dev)
-    restarted.reconcile_all([nulled])                      # would raise if it wrote
+    restarted.reconcile_all([nulled])                      # an attempted write lands in dev.attempts
     restarted.handle_event(_wire(108, "1/257/0", None))
+    assert dev.attempts == [], "a write was attempted (and swallowed by the write path)"
     assert dev.states["onOffState.ui"] == "unknown"
 
 
@@ -690,21 +697,27 @@ def test_a_refused_flag_write_warns_once_not_on_every_null(ds, indigo_env, mock_
 
 
 def test_a_batch_that_raises_does_not_skip_the_deferred_flags(ds, indigo_env, mock_logger):
+    """A batch of real readings that raises must not stop the "unknown" flag for the null in the same
+    priming pass. The snapshot carries a real mapped attribute (battery) beside the null temperature,
+    so a batch IS sent; the test records that the injected failure was reached. It also pins that
+    the batch failure propagates out of ``_prime_states`` (``pytest.raises``) after the flag is written."""
     ds.create_from_raw(TEMP, "Temp")
-    ds.create_from_raw(RELAY, "Plug")
     dev = _dev_of(ds, 103)
+    dev.states["batteryLevel"] = 0          # a state the PowerSource handler maps to
     original = ds.apply_states
+    reached = []
 
     def apply(dev_id, kvlist, **kw):
         if not any(kv.get("uiValue") == "unknown" for kv in kvlist) and dev_id == dev.id:
+            reached.append([kv["key"] for kv in kvlist])
             raise RuntimeError("batch exploded")
         return original(dev_id, kvlist, **kw)
     ds.apply_states = apply
-    # a real reading for onOffState-less temp is not possible, so use a second attribute of the
-    # same device in the batch: min measured is not mapped, so drive _prime_states directly
     from matter_model import parse_node
-    node = parse_node({**TEMP, "attributes": {**TEMP["attributes"], "1/1026/0": None}})
-    ds._prime_states(node, dev.id, 1, "matterTemperatureSensor")
+    node = parse_node({**TEMP, "attributes": {**TEMP["attributes"], "1/1026/0": None, "0/47/12": 180}})
+    with pytest.raises(RuntimeError, match="batch exploded"):
+        ds._prime_states(node, dev.id, 1, "matterTemperatureSensor")
+    assert reached and "batteryLevel" in reached[0], "the injected batch failure was never reached"
     assert dev.states["sensorValue.ui"] == "unknown"
 
 
