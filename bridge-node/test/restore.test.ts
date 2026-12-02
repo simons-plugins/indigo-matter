@@ -2465,3 +2465,52 @@ describe("restore binds to the DRIVING device, and never to a retired identity (
     });
 
 });
+
+describe("a device that fails in an attach reconcile (issue #379), on a real node", () => {
+    it("attach answers with a result whose failedEndpoints is what get_status reports, and a restart does not rebuild the failed recreate", async () => {
+        const storagePath = storage();
+        await seedTwoAccessories(storagePath);
+        const first = await boot(storagePath);
+        try {
+            const aggregator = [...first.bridge.server.parts].find(part => part.id === "aggregator")!;
+            const patchable = aggregator as unknown as { add: (...args: unknown[]) => Promise<unknown> };
+            const realAdd = patchable.add.bind(aggregator);
+            patchable.add = (...args: unknown[]) =>
+                (args[0] as Endpoint).id === uniqueIdFor(KITCHEN)
+                    ? Promise.reject(new Error("matter.js refused to add the endpoint"))
+                    : realAdd(...args);
+
+            // Kitchen changes role under the same identity: a recreate, whose create will fail.
+            const { status } = await attach(first.client, "a1", [
+                { ...KITCHEN_SPEC, role: "dimmableLight", states: { onOff: true, level: 50 } },
+                LOUNGE_SPEC,
+            ]);
+            assert.equal(status.error_code, undefined, JSON.stringify(status));
+            const result = status.result as { failedEndpoints: { indigoDeviceId: number; stage: string; live: boolean }[] };
+            assert.deepEqual(
+                result.failedEndpoints.map(f => [f.indigoDeviceId, f.stage, f.live]),
+                [[KITCHEN, "recreate", false]],
+            );
+            assert.deepEqual(first.bridge.getStatus().failedEndpoints, result.failedEndpoints);
+            assert.deepEqual(Object.keys(numbersOf(first.bridge)).map(Number), [LOUNGE]);
+            assert.ok(
+                first.bridge.getStatus().warnings.some(w => w.startsWith("export failed for device")),
+                "an old plugin hears about it through `warnings`",
+            );
+        } finally {
+            await first.close();
+        }
+
+        const second = await boot(storagePath);
+        try {
+            assert.deepEqual(
+                Object.keys(numbersOf(second.bridge)).map(Number),
+                [LOUNGE],
+                "the endpoint whose recreate failed is not resurrected from the map",
+            );
+            assert.deepEqual(second.bridge.getStatus().failedEndpoints, [], "the list is memory only");
+        } finally {
+            await second.close();
+        }
+    });
+});

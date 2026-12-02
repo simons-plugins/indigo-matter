@@ -340,6 +340,72 @@ export interface RemoveResult {
 export const STATE_NOT_APPLIED_PHRASE = "the endpoint is live, but its exported state could not be applied";
 
 /**
+ * #379 — the closed set of {@link FailedEndpoint.stage} values: which step of an
+ * attach reconcile (or `upsert_endpoint`/`remove_endpoint`) a device failed at.
+ * `bridge_protocol.FAILURE_STAGES` must name exactly these; a golden-frame test
+ * on each side pins both.
+ */
+export const FailureStage = {
+    /** Build, `aggregator.add`, zeroing a stale onTime, or wiring the command watcher failed. */
+    create: "create",
+    /** The endpoint was created, but its initial states did not apply. */
+    state: "state",
+    /** Label/reachable/states did not apply to an existing endpoint (also the tail of a rekey). */
+    update: "update",
+    /** The old endpoint was closed and the new one not built, or the removal half failed. */
+    recreate: "recreate",
+    /**
+     * The re-key was not applied. Either the target device was still held by an endpoint that is not
+     * leaving it, or the re-wiring failed: the identity stays with (or is put back under) the device it
+     * drove before, `live` true, and a rekey that had landed in the same pass may have been rolled back
+     * to make room (also `rekey`, `live` true). Only when no rollback can make room is the accessory
+     * withdrawn like an un-export (`live` false; it returns at the next attach); if even that close fails
+     * the entry says the accessory is still published but untracked (`live` true, in `reason`).
+     * Also used when an accessory is published and tracked but its command watcher could not be
+     * (re-)wired (`live` true, `reason` says its commands do not reach Indigo until it is re-wired); the
+     * node retries that at every attach and `upsert_endpoint` that touches it, and the entry stays until
+     * it works.
+     */
+    rekey: "rekey",
+    /** `close()` failed; the endpoint is still published. */
+    remove: "remove",
+} as const;
+
+export type FailureStageValue = (typeof FailureStage)[keyof typeof FailureStage];
+
+/**
+ * #379 — the start of the `warnings` entry raised for each failed device, so a
+ * plugin that does not read `failedEndpoints` still hears about it.
+ * `bridge_protocol.FAILED_ENDPOINT_WARNING_PREFIX` must equal it.
+ */
+export const FAILED_ENDPOINT_WARNING_PREFIX = "export failed for device";
+
+/**
+ * #379 §4.3 — one operation an attach reconcile could not (fully) apply, about
+ * one accessory IDENTITY.
+ *
+ * `publishedAs`, `label` and `role` describe the identity the operation was
+ * about; `indigoDeviceId` is the device the plugin asked for it under (for
+ * `remove`: the device it was live under). A device can therefore have several
+ * entries (a migrate onto an exported device whose old identity will not close
+ * fails once per identity). `live` is whether the node still PUBLISHES this
+ * identity, under any device; whether a given DEVICE has an endpoint is read
+ * from {@link StatusReport.endpoints}, never from `live`. `code` is the protocol
+ * error the failure used to abort the whole attach with; `reason` is prose for
+ * logs and carries no stack.
+ */
+export interface FailedEndpoint {
+    indigoDeviceId: number;
+    label: string;
+    role: RoleValue;
+    publishedAs: string;
+    stage: FailureStageValue;
+    live: boolean;
+    code: ErrorCodeValue;
+    reason: string;
+}
+
+/**
  * #203 — the `reason` the node puts in the `args` of an `onOff` command it
  * raises ITSELF (not an ecosystem), to end a timed-on countdown a node restart
  * lost. Additive and ignorable: a plugin that does not read it just turns the
@@ -537,6 +603,17 @@ export interface StatusReport {
      * precedent `subscriptionChurn` set.
      */
     sessionHygiene: SessionHygiene;
+    /**
+     * Operations (one per accessory identity) the last reconcile could not apply (issue #379). Additive since
+     * 0.19.0 with no `protocolVersion` bump, the precedent `sessionHygiene` set.
+     * Always present, empty when none failed. Current, not historical: a
+     * reconcile that reaches mutation replaces it (a refused attach leaves the
+     * previous list), `upsert_endpoint` sets or clears the entry of the identity
+     * it touched, `remove_endpoint` clears the entries of the device it removed.
+     * One entry per failed operation, keyed on `publishedAs`. A client reading
+     * an older node (key absent) must not take that as "none failed".
+     */
+    failedEndpoints: FailedEndpoint[];
 }
 
 export interface EndpointSummary {

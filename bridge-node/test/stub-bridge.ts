@@ -16,7 +16,10 @@ import {
     type DriftEntry,
     type EndpointSpec,
     ErrorCode,
+    FAILED_ENDPOINT_WARNING_PREFIX,
     type FabricInfo,
+    type FailedEndpoint,
+    type FailureStageValue,
     type PairingReport,
     ProtocolError,
     type RemoveFabricResult,
@@ -68,6 +71,10 @@ export interface GoldenFrames {
     command_set_color_temp: GoldenEvent;
     command_set_color: GoldenEvent;
     attach_with_endpoints: GoldenExchange;
+    /** #379 — an attach that succeeds while one of three devices failed. */
+    attach_with_failed_endpoint: GoldenExchange;
+    /** #379 — one `failedEndpoints` entry per stage. */
+    get_status_failed_endpoints: GoldenExchange;
     attach_replace_all: GoldenExchange;
     attach_mass_removal_refused: GoldenExchange;
     upsert_endpoint: GoldenExchange;
@@ -198,7 +205,7 @@ class EndpointModel {
         return this.#endpoints.has(indigoDeviceId);
     }
 
-    reconcile(desired: readonly EndpointSpec[], replaceAll: boolean): void {
+    reconcile(desired: readonly EndpointSpec[], replaceAll: boolean, failing: ReadonlySet<number> = new Set()): void {
         const plan = planReconcile(this.composition(), desired, replaceAll);
         for (const publishedAs of plan.remove) {
             const indigoDeviceId = this.deviceIdFor(publishedAs);
@@ -208,6 +215,9 @@ class EndpointModel {
         }
         for (const spec of [...plan.create, ...plan.recreate]) {
             this.#endpoints.delete(spec.indigoDeviceId);
+            if (failing.has(spec.indigoDeviceId)) {
+                continue; // #379: a device the test told the double to fail is simply not built
+            }
             this.add(spec);
         }
     }
@@ -281,6 +291,20 @@ export class StubBridge implements BridgeFacade {
      */
     poisonStatus = false;
 
+    /**
+     * #379 failure injection, keyed on device id. An attach reconcile reports each injected device
+     * in {@link failedEndpoints} (one entry for the identity it asked for, as the node does) and the
+     * attach itself still succeeds. What it models: `create`/`recreate`/`rekey` (the identity is not
+     * built; `live` is whatever the test says), `state` (built and live) and `update` and `remove`
+     * (the endpoint is left as it was). It raises `FAILED_ENDPOINT_WARNING_PREFIX` warnings like the
+     * node and replaces the list per reconcile. What it does NOT model: the node's real ordering
+     * (removals, rekeys, creates, updates), blocked creates, the all-failed and bridge-health verdicts,
+     * ConfigurationVersion, or the effect of a failure on the endpoint numbers.
+     */
+    readonly injectedFailures = new Map<number, { stage: FailureStageValue; reason: string; live: boolean }>();
+    /** §4.3 — what `get_status` reports as failed; a reconcile replaces it. */
+    failedEndpoints: FailedEndpoint[] = [];
+
     /** §4.3 — what `get_status` reports; the drift tests set these. */
     drift: DriftEntry[] = [];
     driftChecked = false;
@@ -321,6 +345,7 @@ export class StubBridge implements BridgeFacade {
             warnings: [...this.warnings],
             subscriptionChurn: structuredClone(this.subscriptionChurn),
             sessionHygiene: structuredClone(this.sessionHygiene),
+            failedEndpoints: structuredClone(this.failedEndpoints),
         };
     }
 
@@ -390,7 +415,39 @@ export class StubBridge implements BridgeFacade {
     }
 
     async reconcile(endpoints: readonly EndpointSpec[], replaceAll: boolean): Promise<StatusReport> {
-        this.model.reconcile(endpoints, replaceAll);
+        // Only the stages that leave the identity unbuilt keep a device out of the model.
+        const unbuilt = new Set(
+            endpoints
+                .filter(spec => {
+                    const stage = this.injectedFailures.get(spec.indigoDeviceId)?.stage;
+                    return stage === "create" || stage === "recreate" || stage === "rekey";
+                })
+                .map(spec => spec.indigoDeviceId),
+        );
+        this.model.reconcile(endpoints, replaceAll, unbuilt);
+        this.failedEndpoints = endpoints
+            .filter(spec => this.injectedFailures.has(spec.indigoDeviceId))
+            .map(spec => {
+                const injected = this.injectedFailures.get(spec.indigoDeviceId)!;
+                return {
+                    indigoDeviceId: spec.indigoDeviceId,
+                    label: spec.label,
+                    role: spec.role,
+                    publishedAs: spec.publishedAs,
+                    stage: injected.stage,
+                    live: injected.live,
+                    code: "internal" as const,
+                    reason: injected.reason,
+                };
+            });
+        this.warnings = [
+            ...this.warnings.filter(warning => !warning.startsWith(FAILED_ENDPOINT_WARNING_PREFIX)),
+            ...this.failedEndpoints.map(
+                failed =>
+                    `${FAILED_ENDPOINT_WARNING_PREFIX} ${failed.indigoDeviceId} (${failed.label}) ` +
+                    `at stage ${failed.stage}: ${failed.reason}`,
+            ),
+        ];
         return this.getStatus();
     }
 

@@ -711,18 +711,16 @@ describe("noteLastFabricGone voids the endpoint map too (issue #140)", () => {
 });
 
 describe("the drift check runs on every path that can move a number", () => {
-    it("runs after a reconcile that failed part-way through", async () => {
-        // The `finally` is load-bearing and nothing held it there: moving the
-        // check onto the success path broke no test at all. A part-applied
-        // reconcile (registry.ts is explicit that there is no transaction
-        // across several adds) has still CREATED endpoints, and those are
-        // exactly the numbers most worth checking — skipping the check on the
-        // failure path leaves the likeliest drift un-looked-at.
+    it("runs after a reconcile that part-applied (one device failed, #379)", async () => {
+        // A part-applied reconcile has still CREATED endpoints, and those are exactly the
+        // numbers most worth checking. Since #379 this path RESOLVES (it used to throw), so
+        // this pins the success path; the throwing path is pinned by the next test.
         const storagePath = storage();
         const session = await boot(storagePath);
         try {
-            await assert.rejects(
-                session.bridge.reconcile(
+            // Since #379 the reconcile RESOLVES and names the device; the
+            // detector must still run over what was built.
+            const status = await session.bridge.reconcile(
                     [
                         ENDPOINTS[0]!,
                         // A label past Matter's NodeLabel limit: the registry
@@ -733,18 +731,48 @@ describe("the drift check runs on every path that can move a number", () => {
                         { ...ENDPOINTS[1]!, label: "x".repeat(300) },
                     ] as never,
                     false,
-                ),
-            );
+                );
+            assert.deepEqual(status.failedEndpoints.map(f => [f.indigoDeviceId, f.stage]), [
+                [(ENDPOINTS[1] as { indigoDeviceId: number }).indigoDeviceId, "create"],
+            ]);
 
-            // The first endpoint IS there, and `driftChecked` is the
-            // observable: on the success path only, the throw skips the
-            // detector entirely and it stays false forever.
+            // The first endpoint IS there, and `driftChecked` is the observable.
             assert.equal(session.bridge.getStatus().endpointCount, 1, "the reconcile must have part-applied");
             assert.equal(
                 session.bridge.getStatus().driftChecked,
                 true,
                 "the failed reconcile must still have run the detector",
             );
+        } finally {
+            await session.close();
+        }
+    });
+
+    it("runs after a reconcile that THROWS (every operation failed, #379), because the check is in a `finally`", async () => {
+        // The `finally` in `BridgeNode.reconcile` is load-bearing and nothing held it there. Since
+        // #379 the only reconciles that throw after the registry has been asked to mutate are an
+        // unexpected failure and the "every operation failed" / unhealthy-bridge verdicts, so
+        // that is what forces the throw here; `checkDrift` is counted rather than inferred.
+        const session = await boot(storage());
+        try {
+            const bridge = session.bridge as unknown as { checkDrift: () => void };
+            const real = bridge.checkDrift.bind(bridge);
+            let calls = 0;
+            bridge.checkDrift = () => {
+                calls += 1;
+                real();
+            };
+            await assert.rejects(
+                session.bridge.reconcile(
+                    [
+                        { ...ENDPOINTS[0]!, label: "x".repeat(300) },
+                        { ...ENDPOINTS[1]!, label: "x".repeat(300) },
+                    ] as never,
+                    false,
+                ),
+                /all 2 operations failed/,
+            );
+            assert.equal(calls, 1, "the drift check must still run after a throwing reconcile");
         } finally {
             await session.close();
         }

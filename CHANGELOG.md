@@ -3,6 +3,27 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.39.11 — Bridge node 0.19.0 source: one bad device no longer stops an attach (not live yet)
+
+- Up to bridge node 0.18.0, if one exported device failed while the node was applying the list of devices
+  (for example it could not be created), the node stopped at that device, never tried the ones after it,
+  and answered the plugin with an error. The plugin then stayed unattached, so the healthy devices stopped
+  receiving updates. The bridge node's source now attempts every device, answers the plugin with success,
+  and lists what failed in a new `failedEndpoints` field of its status report: one entry per accessory,
+  with the step it failed at and whether the node still publishes that accessory (`live`). Whether a given
+  Indigo device has an accessory is still read from the report's `endpoints`. A plugin that does not read
+  the field gets one warning per failed accessory. If every operation of an attach fails and nothing is
+  published, or the bridge itself is unhealthy, the attach is still refused as a whole, so a broken bridge
+  does not look like several broken devices.
+- The plugin can read the new field (it is parsed and tested), but nothing in the plugin acts on it yet.
+  **Nothing changes for any install until bridge node 0.19.0 is published to npm and the plugin's pin is
+  moved to it, and the pin moves only after the plugin-side handling** (staying attached, warning about
+  each failed device in the Indigo log) has shipped in a later change. Until then this plugin behaves like
+  an older plugin against a 0.19.0 node, which hides two failures (see `docs/BRIDGE_PROTOCOL.md` §4.3).
+  The bridge-node version in `package.json` is now 0.19.0; the plugin still installs 0.18.0. The protocol
+  version stays 2. (issue #379)
+- The bridge-node README no longer tells you to run `npm login`; it points at the repo's token rule.
+
 ## 2026.39.10 — A countdown ending sends Indigo one turn-off
 
 - When a timer (a Matter "on for a time" command) ran out while the bridge node was briefly held

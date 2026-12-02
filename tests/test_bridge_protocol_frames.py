@@ -232,6 +232,121 @@ class TestResponses:
         assert len(churn.peers) == 1
         assert churn.peers[0].peer_node_id == good_peer["peerNodeId"]
 
+    def test_every_status_report_carries_failed_endpoints(self):
+        """§4.3 issue #379: the key is ALWAYS present in a node's StatusReport, empty when none failed."""
+        reports = [
+            (name, ex["response"]["result"]) for name, ex in BY_NAME.items()
+            if isinstance(ex["response"].get("result"), dict) and "sessionHygiene" in ex["response"]["result"]
+        ]
+        assert reports, "no StatusReport frames found"
+        for name, result in reports:
+            assert isinstance(result.get("failedEndpoints"), list), name
+
+    def test_failed_endpoints_absent_means_an_older_node(self):
+        """An older node never sends the key: empty AND `sent=False`, so absence is not "none failed"."""
+        result = dict(FRAMES["get_status"]["response"]["result"])
+        del result["failedEndpoints"]
+        report = bridge_protocol.parse_status(result)
+        assert report.failed_endpoints == []
+        assert report.failed_endpoints_sent is False
+        assert report.failed_endpoints_unreadable == 0
+
+    def test_failed_endpoints_empty_list_is_sent_and_clean(self):
+        report = bridge_protocol.parse_status(FRAMES["get_status"]["response"]["result"])
+        assert report.failed_endpoints == []
+        assert report.failed_endpoints_sent is True
+        assert report.failed_endpoints_unreadable == 0
+
+    def test_failed_endpoint_parses_fully(self):
+        report = bridge_protocol.parse_status(
+            FRAMES["attach_with_failed_endpoint"]["response"]["result"])
+        assert report.failed_endpoints_sent is True
+        assert report.failed_endpoints_unreadable == 0
+        assert report.endpoint_count == 2
+        (failed,) = report.failed_endpoints
+        assert failed == bridge_protocol.FailedEndpoint(
+            indigo_device_id=123456791, label="Porch Light", role="dimmableLight",
+            published_as="indigo-123456791", stage=bridge_protocol.STAGE_CREATE, live=False,
+            code="internal", reason="aggregator.add failed: endpoint id already in use")
+        assert report.warnings[0].startswith(bridge_protocol.FAILED_ENDPOINT_WARNING_PREFIX)
+
+    def test_malformed_failed_entries_are_counted_never_dropped_or_guessed(self):
+        good = FRAMES["attach_with_failed_endpoint"]["response"]["result"]["failedEndpoints"][0]
+        missing_live = {k: v for k, v in good.items() if k != "live"}
+        string_live = {**good, "live": "false"}
+        no_id = {k: v for k, v in good.items() if k != "indigoDeviceId"}
+        string_id = {**good, "indigoDeviceId": "123456791"}
+        bool_id = {**good, "indigoDeviceId": True}
+        result = {**FRAMES["get_status"]["response"]["result"],
+                  "failedEndpoints": ["junk", None, missing_live, string_live, no_id, string_id, bool_id, good]}
+        report = bridge_protocol.parse_status(result)  # must not raise
+        assert report.failed_endpoints_sent is True
+        assert report.failed_endpoints_unreadable == 7
+        assert [f.indigo_device_id for f in report.failed_endpoints] == [123456791]
+
+    def test_failed_endpoint_entry_missing_live_is_unreadable(self):
+        good = FRAMES["attach_with_failed_endpoint"]["response"]["result"]["failedEndpoints"][0]
+        entry = {k: v for k, v in good.items() if k != "live"}
+        report = bridge_protocol.parse_status(
+            {**FRAMES["get_status"]["response"]["result"], "failedEndpoints": [entry]})
+        assert report.failed_endpoints == []
+        assert report.failed_endpoints_unreadable == 1
+
+    def test_two_entries_for_one_device_are_both_kept(self):
+        """Failures are per identity: a device can carry several (golden frame, device 123456796)."""
+        report = bridge_protocol.parse_status(FRAMES["get_status_failed_endpoints"]["response"]["result"])
+        same = [f for f in report.failed_endpoints if f.indigo_device_id == 123456796]
+        assert sorted(f.stage for f in same) == [bridge_protocol.STAGE_CREATE, bridge_protocol.STAGE_REMOVE]
+        assert len({f.published_as for f in same}) == 2
+        assert report.failed_endpoints_unreadable == 0
+        assert all(f.stage_known for f in report.failed_endpoints)
+
+    @pytest.mark.parametrize("value", [{}, {"a": 1}, "oops", 7, None, True, 0])
+    def test_a_present_non_list_failed_endpoints_is_sent_and_unreadable(self, value):
+        """Only an ABSENT key means an older node; a present value that is not a list was sent."""
+        result = {**FRAMES["get_status"]["response"]["result"], "failedEndpoints": value}
+        report = bridge_protocol.parse_status(result)
+        assert report.failed_endpoints == []
+        assert report.failed_endpoints_sent is True
+        assert report.failed_endpoints_unreadable >= 1
+
+    @pytest.mark.parametrize("live", [0, 1, "true", None])
+    def test_a_non_bool_live_is_unreadable_never_coerced(self, live):
+        good = FRAMES["attach_with_failed_endpoint"]["response"]["result"]["failedEndpoints"][0]
+        result = {**FRAMES["get_status"]["response"]["result"], "failedEndpoints": [{**good, "live": live}]}
+        report = bridge_protocol.parse_status(result)
+        assert report.failed_endpoints == []
+        assert report.failed_endpoints_unreadable == 1
+
+    @pytest.mark.parametrize("stage", ["", "teleport", None, 3])
+    def test_an_unknown_or_empty_stage_is_kept_and_flagged_not_counted_unreadable(self, stage):
+        good = FRAMES["attach_with_failed_endpoint"]["response"]["result"]["failedEndpoints"][0]
+        result = {**FRAMES["get_status"]["response"]["result"], "failedEndpoints": [{**good, "stage": stage}]}
+        report = bridge_protocol.parse_status(result)
+        assert report.failed_endpoints_unreadable == 0
+        (entry,) = report.failed_endpoints
+        assert entry.stage_known is False
+        assert entry.indigo_device_id == good["indigoDeviceId"]
+
+    def test_every_failure_stage_appears_in_a_golden_frame(self):
+        seen = set()
+        for exchange in BY_NAME.values():
+            result = exchange["response"].get("result")
+            if isinstance(result, dict):
+                seen.update(entry["stage"] for entry in result.get("failedEndpoints", []))
+        assert seen == set(bridge_protocol.FAILURE_STAGES)
+        assert seen == {bridge_protocol.STAGE_CREATE, bridge_protocol.STAGE_STATE,
+                        bridge_protocol.STAGE_UPDATE, bridge_protocol.STAGE_RECREATE,
+                        bridge_protocol.STAGE_REKEY, bridge_protocol.STAGE_REMOVE}
+
+    def test_every_golden_failed_endpoint_has_its_prefixed_warning(self):
+        result = FRAMES["get_status_failed_endpoints"]["response"]["result"]
+        failed = bridge_protocol.parse_status(result).failed_endpoints
+        assert len(failed) == len(bridge_protocol.FAILURE_STAGES) + 1  # one stage-per-entry + a second for one device
+        assert len(result["warnings"]) == len(failed)
+        for warning in result["warnings"]:
+            assert warning.startswith(bridge_protocol.FAILED_ENDPOINT_WARNING_PREFIX)
+
     def test_session_hygiene_healthy(self):
         """§4.3 issue #283 "Finding 2" — a bridge whose hygiene sweep is wired
         and has closed nothing parses to a checked, empty, all-zero verdict."""
@@ -422,6 +537,9 @@ class TestEvents:
         source = (pathlib.Path(__file__).parent.parent / "bridge-node" / "src" / "protocol.ts").read_text()
         assert f'"{bridge_protocol.COUNTDOWN_LOST_REASON}"' in source
         assert f'"{bridge_protocol.STATE_NOT_APPLIED_PHRASE}"' in source
+        assert f'"{bridge_protocol.FAILED_ENDPOINT_WARNING_PREFIX}"' in source
+        for stage in bridge_protocol.FAILURE_STAGES:
+            assert f'"{stage}"' in source
 
     def test_fabrics_changed_normalises(self):
         data = EVENTS["fabrics_changed_added"]["data"]

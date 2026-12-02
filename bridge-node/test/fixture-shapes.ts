@@ -84,6 +84,211 @@ export const status = {
     warnings: [],
     subscriptionChurn: CHURN_HEALTHY,
     sessionHygiene: HYGIENE_HEALTHY,
+    failedEndpoints: [],
+} satisfies StatusReport;
+
+/**
+ * #379 §4.3 — an `attach` of three devices answers with the two that were built
+ * and a `failedEndpoints` entry for the third. The attach SUCCEEDED: the failure
+ * rides the report, plus the prefixed `warnings` line an older plugin reads.
+ */
+export const statusWithFailedEndpoint = {
+    commissioned: true,
+    fabrics: [
+        {
+            fabricIndex: 1,
+            label: "Apple Home",
+            vendorId: 4937
+        }
+    ],
+    endpointCount: 2,
+    endpoints: [
+        {
+            indigoDeviceId: 123456789,
+            endpointNumber: 2,
+            publishedAs: "indigo-123456789",
+            role: "onOffLight"
+        },
+        {
+            indigoDeviceId: 123456790,
+            endpointNumber: 3,
+            publishedAs: "indigo-123456790",
+            role: "dimmableLight"
+        }
+    ],
+    drift: [],
+    driftChecked: false,
+    warnings: [
+        "export failed for device 123456791 (Porch Light) at stage create: aggregator.add failed: endpoint id already in use"
+    ],
+    subscriptionChurn: {
+        checked: true,
+        active: false,
+        peers: []
+    },
+    sessionHygiene: {
+        checked: true,
+        peers: [],
+        closed: {
+            superseded: 0,
+            dead: 0,
+            rotated: 0
+        }
+    },
+    failedEndpoints: [
+        {
+            indigoDeviceId: 123456791,
+            label: "Porch Light",
+            role: "dimmableLight",
+            publishedAs: "indigo-123456791",
+            stage: "create",
+            live: false,
+            code: "internal",
+            reason: "aggregator.add failed: endpoint id already in use"
+        }
+    ]
+} satisfies StatusReport;
+
+/**
+ * #379 §4.3 — `get_status` carrying one `failedEndpoints` entry per {@link FailureStage}, plus a second
+ * entry for device 123456796 (its old identity would not close, so the create of its new one was blocked).
+ * `live` is per IDENTITY: 123456794's recreate entry is live because the OLD endpoint is still published
+ * (see `endpoints`, which shows it as an onOffLight), while 123456795's rekey entry is not live because the
+ * accessory was withdrawn.
+ */
+export const statusFailedEndpoints = {
+    commissioned: true,
+    fabrics: [
+        {
+            fabricIndex: 1,
+            label: "Apple Home",
+            vendorId: 4937
+        }
+    ],
+    endpointCount: 4,
+    endpoints: [
+        {
+            indigoDeviceId: 123456792,
+            endpointNumber: 4,
+            publishedAs: "indigo-123456792",
+            role: "dimmableLight"
+        },
+        {
+            indigoDeviceId: 123456793,
+            endpointNumber: 5,
+            publishedAs: "indigo-123456793",
+            role: "onOffLight"
+        },
+        {
+            indigoDeviceId: 123456794,
+            endpointNumber: 6,
+            publishedAs: "indigo-123456794",
+            role: "onOffLight"
+        },
+        {
+            indigoDeviceId: 123456796,
+            endpointNumber: 7,
+            publishedAs: "indigo-123456796",
+            role: "onOffPlugInUnit"
+        }
+    ],
+    drift: [],
+    driftChecked: false,
+    warnings: [
+        "export failed for device 123456791 (Porch Light) at stage create: aggregator.add failed: endpoint id already in use",
+        "export failed for device 123456792 (Hall Light) at stage state: device 123456792 (dimmableLight): the endpoint is live, but its exported state could not be applied and it may show stale state until the plugin pushes it again: level out of range",
+        "export failed for device 123456793 (Study Lamp) at stage update: label write failed",
+        "export failed for device 123456794 (Shed Light) at stage recreate: endpoint 123456794 failed to close: close failed",
+        "export failed for device 123456795 (Cellar Light) at stage rekey: the accessory was withdrawn because it could not be re-keyed (command watcher could not be re-wired); it returns at the next attach",
+        "export failed for device 123456796 (Garage Plug) at stage remove: endpoint 123456796 failed to close: close failed",
+        "export failed for device 123456796 (Garage Light) at stage create: not created: device 123456796 is still publishing accessory identity indigo-123456796"
+    ],
+    subscriptionChurn: {
+        checked: true,
+        active: false,
+        peers: []
+    },
+    sessionHygiene: {
+        checked: true,
+        peers: [],
+        closed: {
+            superseded: 0,
+            dead: 0,
+            rotated: 0
+        }
+    },
+    failedEndpoints: [
+        {
+            indigoDeviceId: 123456791,
+            label: "Porch Light",
+            role: "dimmableLight",
+            publishedAs: "indigo-123456791",
+            stage: "create",
+            live: false,
+            code: "internal",
+            reason: "aggregator.add failed: endpoint id already in use"
+        },
+        {
+            indigoDeviceId: 123456792,
+            label: "Hall Light",
+            role: "dimmableLight",
+            publishedAs: "indigo-123456792",
+            stage: "state",
+            live: true,
+            code: "internal",
+            reason: "device 123456792 (dimmableLight): the endpoint is live, but its exported state could not be applied and it may show stale state until the plugin pushes it again: level out of range"
+        },
+        {
+            indigoDeviceId: 123456793,
+            label: "Study Lamp",
+            role: "onOffLight",
+            publishedAs: "indigo-123456793",
+            stage: "update",
+            live: true,
+            code: "internal",
+            reason: "label write failed"
+        },
+        {
+            indigoDeviceId: 123456794,
+            label: "Shed Light",
+            role: "dimmableLight",
+            publishedAs: "indigo-123456794",
+            stage: "recreate",
+            live: true,
+            code: "internal",
+            reason: "endpoint 123456794 failed to close: close failed"
+        },
+        {
+            indigoDeviceId: 123456795,
+            label: "Cellar Light",
+            role: "onOffLight",
+            publishedAs: "indigo-123456795",
+            stage: "rekey",
+            live: false,
+            code: "internal",
+            reason: "the accessory was withdrawn because it could not be re-keyed (command watcher could not be re-wired); it returns at the next attach"
+        },
+        {
+            indigoDeviceId: 123456796,
+            label: "Garage Plug",
+            role: "onOffPlugInUnit",
+            publishedAs: "indigo-123456796",
+            stage: "remove",
+            live: true,
+            code: "internal",
+            reason: "endpoint 123456796 failed to close: close failed"
+        },
+        {
+            indigoDeviceId: 123456796,
+            label: "Garage Light",
+            role: "onOffLight",
+            publishedAs: "indigo-123456796~2",
+            stage: "create",
+            live: false,
+            code: "internal",
+            reason: "not created: device 123456796 is still publishing accessory identity indigo-123456796"
+        }
+    ]
 } satisfies StatusReport;
 
 /**
@@ -101,6 +306,7 @@ export const statusEmpty = {
     warnings: [],
     subscriptionChurn: CHURN_HEALTHY,
     sessionHygiene: HYGIENE_HEALTHY,
+    failedEndpoints: [],
 } satisfies StatusReport;
 
 /** §3.1 with `intent: "replace_all"`: the live set is emptied deliberately. */
@@ -114,6 +320,7 @@ export const statusReplaceAll = {
     warnings: [],
     subscriptionChurn: CHURN_HEALTHY,
     sessionHygiene: HYGIENE_HEALTHY,
+    failedEndpoints: [],
 } satisfies StatusReport;
 
 /**
@@ -168,6 +375,7 @@ export const statusChurning = {
         peers: [{ peerNodeId: "41869fbd537ef01", fabricIndex: 2, liveSessions: 5 }],
         closed: { superseded: 0, dead: 0, rotated: 0 },
     },
+    failedEndpoints: [],
 } satisfies StatusReport;
 
 /** §3.2 — the live endpoint's Matter number, for the plugin's own records. */
@@ -348,6 +556,7 @@ export const rebuiltStatus = {
     warnings: [],
     subscriptionChurn: CHURN_HEALTHY,
     sessionHygiene: HYGIENE_HEALTHY,
+    failedEndpoints: [],
 } satisfies StatusReport;
 
 /**

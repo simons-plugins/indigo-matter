@@ -56,9 +56,11 @@ import {
     type CommandEventData,
     type EndpointSpec,
     ErrorCode,
+    FAILED_ENDPOINT_WARNING_PREFIX,
     ProtocolError,
     Role,
     type RoleValue,
+    STATE_NOT_APPLIED_PHRASE,
 } from "../src/protocol.js";
 import { EndpointRegistry } from "../src/registry.js";
 import { golden } from "./stub-bridge.js";
@@ -501,9 +503,9 @@ describe("reconcile (§3.1)", () => {
 
     it("accounts for a reconcile that fails after it has started mutating", async () => {
         // Once matter.js has been asked to add or close anything there is no
-        // transaction to roll back to, so the contract is honesty rather than
-        // atomicity: bump ConfigurationVersion because the set really did
-        // change, and say how far it got and what is live now.
+        // transaction to roll back to. Since #379 the reconcile RESOLVES and the
+        // failure rides `failedEndpoints`; ConfigurationVersion still moves,
+        // once, because the bridged-node set really did change.
         const h = await harness();
         const version = (): number =>
             (h.node.state.basicInformation as { configurationVersion?: number }).configurationVersion ?? 0;
@@ -513,20 +515,20 @@ describe("reconcile (§3.1)", () => {
 
             // 2 is removed (mutation happens), then 3 is created with states no
             // onOffLight can consume — a failure with the batch half-applied.
-            await rejects(
-                () =>
-                    h.registry.reconcile(
-                        [spec(1, Role.onOffLight), spec(3, Role.onOffLight, { states: { level: 50 } })],
-                        false,
-                    ),
-                ErrorCode.malformedArgs,
+            await h.registry.reconcile(
+                [spec(1, Role.onOffLight), spec(3, Role.onOffLight, { states: { level: 50 } })],
+                false,
             );
 
             assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [1]);
             assert.equal(version(), start + 1, "a part-applied reconcile still changed the bridged-node set");
-            const aborted = h.logs.filter(line => line.startsWith("reconcile aborted after"));
-            assert.equal(aborted.length, 1, h.logs.join("\n"));
-            assert.equal(aborted[0], "reconcile aborted after 1/3 operations; live set now [1] (requested [1, 3])");
+            const failed = h.registry.failedEndpoints();
+            assert.equal(failed.length, 1);
+            assert.equal(failed[0]!.indigoDeviceId, 3);
+            assert.equal(failed[0]!.stage, "create");
+            assert.equal(failed[0]!.live, false);
+            assert.equal(failed[0]!.code, ErrorCode.malformedArgs);
+            assert.ok(h.logs.some(line => line.includes("1 failed")), h.logs.join("\n"));
         } finally {
             await h.close();
         }
@@ -653,7 +655,7 @@ describe("a close that fails (§3.3)", () => {
         }
     });
 
-    it("aborts a paced batch mid-way with the failed endpoint still accounted for", async () => {
+    it("carries on past a close that fails, reporting it and removing the rest of the batch", async () => {
         const h = await harness({ removalPacingMs: 0 });
         try {
             await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
@@ -661,15 +663,15 @@ describe("a close that fails (§3.3)", () => {
             assert.ok(second !== undefined);
             breakClose(second);
 
-            await rejects(() => h.registry.reconcile([], true), ErrorCode.internal);
+            await h.registry.reconcile([], true);
 
-            // 1 was removed, 2 failed and stayed, 3 was never attempted — and
-            // the log says exactly that rather than implying a clean rollback.
-            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [2, 3]);
-            assert.ok(
-                h.logs.includes("reconcile aborted after 1/3 operations; live set now [2, 3] (requested [])"),
-                h.logs.join("\n"),
+            // 1 and 3 were removed, 2 failed and stayed: before #379 3 was never attempted.
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [2]);
+            assert.deepEqual(
+                h.registry.failedEndpoints().map(f => [f.indigoDeviceId, f.stage, f.live]),
+                [[2, "remove", true]],
             );
+            assert.ok(h.logs.some(line => line.includes("1 failed")), h.logs.join("\n"));
         } finally {
             await h.close();
         }
@@ -2279,7 +2281,7 @@ describe("driving-device rekey (issue #246/ADR-0011)", () => {
         }
     });
 
-    it("throws instead of skipping a rekey whose fromDeviceId is no longer live (planner/live disagreement)", async () => {
+    it("refuses the whole attach when two rekeys claim the same source identity, before mutating anything", async () => {
         // Two desired specs racing for the SAME identity — a shape
         // `parseEndpointSpecs` refuses at the wire layer, constructed here
         // directly against `reconcile()` to reach the registry's own runtime
@@ -2310,6 +2312,11 @@ describe("driving-device rekey (issue #246/ADR-0011)", () => {
                     error.message.includes("disagree"),
                 error.message,
             );
+            // A broken invariant is a whole-attach failure BEFORE any mutation:
+            // device 1 is still live under its own key and nothing moved.
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [1]);
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            await h.registry.setState(1, { onOff: true });
         } finally {
             await h.close();
         }
@@ -4117,7 +4124,7 @@ describe("a create-time applyStates failure (issue #355)", () => {
         }
     });
 
-    it("a create whose states cannot be applied fails the reconcile, stays live, and bumps ConfigurationVersion", async () => {
+    it("a create whose states cannot be applied is reported as `state`, stays live, and bumps ConfigurationVersion", async () => {
         const h = await harness();
         const version = (): number =>
             (h.node.state.basicInformation as { configurationVersion?: number }).configurationVersion ?? 0;
@@ -4132,13 +4139,14 @@ describe("a create-time applyStates failure (issue #355)", () => {
                 }
                 return originalSet.apply(this, args);
             };
-            const error = await rejects(
-                () => h.registry.reconcile([spec(7, Role.dimmableLight, { states: { onOff: true, level: 60 } })], false),
-                ErrorCode.internal,
-            );
+            await h.registry.reconcile([spec(7, Role.dimmableLight, { states: { onOff: true, level: 60 } })], false);
             proto.set = originalSet;
-            assert.match(error.message, /device 7/);
-            assert.match(error.message, /storage refused the create-time level/);
+            const [failed] = h.registry.failedEndpoints();
+            assert.ok(failed !== undefined);
+            assert.equal(failed.stage, "state");
+            assert.equal(failed.live, true);
+            assert.match(failed.reason, /device 7/);
+            assert.match(failed.reason, /storage refused the create-time level/);
             assert.equal([...h.aggregator.parts].length, 1, "the endpoint stays registered for the next update to retry");
             assert.ok(version() > start, `ConfigurationVersion must move: ${start} -> ${version()}`);
         } finally {
@@ -6016,6 +6024,1454 @@ describe("PowerSource / battery (issue #220)", () => {
             // §4.1: the cluster set is monotonic — a battery LOSS is "no
             // evidence right now", never a removal.
             assert.ok(descriptorOf(endpoint).serverList.map(Number).includes(47));
+        } finally {
+            await h.close();
+        }
+    });
+});
+
+describe("an attach reconcile attempts every device and reports the ones that failed (issue #379)", () => {
+    type Patchable = { add: (...args: unknown[]) => Promise<unknown> };
+    const version = (h: Harness): number =>
+        (h.node.state.basicInformation as { configurationVersion?: number }).configurationVersion ?? 0;
+    const treeIds = (h: Harness): string[] => [...h.aggregator.parts].map(part => part.id).sort();
+    const idsOf = (...ids: number[]): string[] => ids.map(endpointIdFor).sort();
+    const numbers = (h: Harness): Record<number, number> =>
+        Object.fromEntries(h.registry.summaries().map(s => [s.indigoDeviceId, s.endpointNumber]));
+    const summary = (h: Harness): [number, string, boolean][] =>
+        h.registry.failedEndpoints().map(f => [f.indigoDeviceId, f.stage, f.live]);
+    const detail = (h: Harness): [string, number, string, boolean][] =>
+        h.registry.failedEndpoints().map(f => [f.publishedAs, f.indigoDeviceId, f.stage, f.live]);
+    const labelOf = (h: Harness, id: number): string | undefined =>
+        (
+            [...h.aggregator.parts]
+                .find(part => part.id === endpointIdFor(id))
+                ?.stateOf("bridgedDeviceBasicInformation") as { nodeLabel?: string } | undefined
+        )?.nodeLabel;
+
+    /** Make `aggregator.add` throw for one device id until the returned function is called. */
+    function failAdd(h: Harness, id: number): () => void {
+        const aggregator = h.aggregator as unknown as Patchable;
+        const real = aggregator.add.bind(h.aggregator);
+        aggregator.add = (...args: unknown[]): Promise<unknown> => {
+            if ((args[0] as Endpoint).id === endpointIdFor(id)) {
+                return Promise.reject(new Error("matter.js refused to add the endpoint"));
+            }
+            return real(...args);
+        };
+        return () => {
+            aggregator.add = real;
+        };
+    }
+
+    /** Make `Endpoint.prototype.set` reject writes touching `cluster` on one endpoint id. */
+    function failSet(endpointId: string, cluster: string, message: string): () => void {
+        const proto = Endpoint.prototype as unknown as { set: (...args: unknown[]) => Promise<void> };
+        const original = proto.set;
+        proto.set = function (this: Endpoint, ...args: unknown[]): Promise<void> {
+            const values = args[0] as Record<string, unknown> | undefined;
+            if (this.id === endpointId && values?.[cluster] !== undefined) {
+                return Promise.reject(new Error(message));
+            }
+            return original.apply(this, args);
+        };
+        return () => {
+            proto.set = original;
+        };
+    }
+
+    it("1. an add that throws for device 2 of 3 resolves, names only 2, and a retry creates it without moving the others", async () => {
+        const h = await harness();
+        try {
+            const start = version(h);
+            const unpatch = failAdd(h, 2);
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+
+            assert.deepEqual(summary(h), [[2, "create", false]]);
+            assert.equal(h.registry.failedEndpoints()[0]!.code, ErrorCode.internal);
+            assert.deepEqual(treeIds(h), idsOf(1, 3), "2 is absent from the Matter tree, 1 and 3 present");
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [1, 3]);
+            assert.equal(version(h), start + 1, "ConfigurationVersion moves once, whatever else failed");
+            assert.ok(
+                [...h.warnings.keys()].includes(`export-failed:${uniqueIdFor(2)}`) &&
+                    h.warnings.get(`export-failed:${uniqueIdFor(2)}`)!.startsWith(FAILED_ENDPOINT_WARNING_PREFIX),
+            );
+            h.recordIdentities();
+            const before = numbers(h);
+
+            // The same device on retry: closing the half-added endpoint must have freed its id.
+            unpatch();
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            assert.deepEqual(treeIds(h), idsOf(1, 2, 3));
+            const after = numbers(h);
+            assert.equal(after[1], before[1]);
+            assert.equal(after[3], before[3]);
+            assert.deepEqual(
+                h.map.check(
+                    h.registry.identities().map(identity => ({
+                        uniqueId: identity.publishedAs,
+                        endpointNumber: identity.endpointNumber,
+                        role: identity.role,
+                        label: identity.label,
+                        battery: identity.battery,
+                        deviceId: identity.indigoDeviceId,
+                    })),
+                ),
+                [],
+                "no drift",
+            );
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(2)}`), false);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("1b. an add that really adds the endpoint and THEN throws leaves nothing in the tree, and the retry succeeds", async () => {
+        // Test 1 rejects before matter.js sees the endpoint, so it cannot show that closing a
+        // half-added endpoint frees its `Endpoint.id`. This one lets the real `add` finish first.
+        const h = await harness();
+        const aggregator = h.aggregator as unknown as Patchable;
+        const real = aggregator.add.bind(h.aggregator);
+        try {
+            aggregator.add = async (...args: unknown[]): Promise<unknown> => {
+                const added = await real(...args);
+                if ((args[0] as Endpoint).id === endpointIdFor(2)) {
+                    throw new Error("failed after the endpoint was added");
+                }
+                return added;
+            };
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            assert.deepEqual(summary(h), [[2, "create", false]]);
+            assert.deepEqual(treeIds(h), idsOf(1, 3), "the half-added endpoint was taken back out of the tree");
+
+            aggregator.add = real;
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            assert.deepEqual(treeIds(h), idsOf(1, 2, 3), "its id was free for the retry");
+        } finally {
+            aggregator.add = real;
+            await h.close();
+        }
+    });
+
+    it("2. an initial-state failure is `state`, the endpoint is live and in the tree, and the others have their states", async () => {
+        const h = await harness();
+        const restore = failSet(uniqueIdFor(2), "levelControl", "storage refused the create-time level");
+        try {
+            await h.registry.reconcile(
+                [1, 2, 3].map(id => spec(id, Role.dimmableLight, { states: { onOff: true, level: 40 + id } })),
+                false,
+            );
+            restore();
+            assert.deepEqual(summary(h), [[2, "state", true]]);
+            assert.equal(h.registry.failedEndpoints()[0]!.code, ErrorCode.internal);
+            assert.match(h.registry.failedEndpoints()[0]!.reason, new RegExp(STATE_NOT_APPLIED_PHRASE));
+            assert.deepEqual(treeIds(h), idsOf(1, 2, 3));
+            for (const id of [1, 3]) {
+                const part = [...h.aggregator.parts].find(p => p.id === endpointIdFor(id));
+                assert.equal(part!.stateOf("onOff").onOff, true);
+                assert.equal(part!.stateOf("levelControl").currentLevel, Math.round(((40 + id) / 100) * 254));
+            }
+        } finally {
+            restore();
+            await h.close();
+        }
+    });
+
+    it("3. an update that throws is `update`, live, and the other devices are still renamed", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            const restore = failSet(endpointIdFor(2), "bridgedDeviceBasicInformation", "storage refused the rename");
+            await h.registry.reconcile(
+                [1, 2, 3].map(id => spec(id, Role.onOffLight, { label: `Renamed ${id}` })),
+                false,
+            );
+            restore();
+            assert.deepEqual(summary(h), [[2, "update", true]]);
+            assert.equal(labelOf(h, 1), "Renamed 1");
+            assert.equal(labelOf(h, 3), "Renamed 3");
+            assert.deepEqual(treeIds(h), idsOf(1, 2, 3));
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("4. a recreate whose new endpoint cannot be built is `recreate`, not live, absent from the tree, and keeps its number", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            h.recordIdentities();
+            const before = numbers(h);
+            const unpatch = failAdd(h, 2);
+            // Same accessory identity, new role: the pre-#240 recreate-in-place path.
+            await h.registry.reconcile(
+                [spec(1, Role.onOffLight), spec(2, Role.dimmableLight), spec(3, Role.onOffLight)],
+                false,
+            );
+            assert.deepEqual(summary(h), [[2, "recreate", false]]);
+            assert.deepEqual(treeIds(h), idsOf(1, 3), "the old endpoint was closed and the new one never built");
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [1, 3]);
+            assert.equal(h.map.numberFor(uniqueIdFor(2)), before[2], "the map still holds its number");
+
+            unpatch();
+            await h.registry.reconcile(
+                [spec(1, Role.onOffLight), spec(2, Role.dimmableLight), spec(3, Role.onOffLight)],
+                false,
+            );
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            assert.equal(numbers(h)[2], before[2], "the same number once it can be built");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("4b. a recreate whose removal half fails skips the create: reported `recreate`, still live with its old role", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight), spec(2, Role.onOffLight)], false);
+            const old = [...h.aggregator.parts].find(part => part.id === endpointIdFor(1))!;
+            breakClose(old);
+            await h.registry.reconcile([spec(1, Role.dimmableLight), spec(2, Role.onOffLight)], false);
+            assert.deepEqual(summary(h), [[1, "recreate", true]]);
+            const [entry] = h.registry.failedEndpoints();
+            assert.equal(entry!.role, Role.dimmableLight, "the entry describes the identity the operation was about");
+            assert.match(entry!.reason, /refused to close/, "and its reason names the close failure");
+            assert.deepEqual(treeIds(h), idsOf(1, 2), "no duplicate endpoint id was added");
+            assert.deepEqual(h.registry.summaries().map(s => s.role), [Role.onOffLight, Role.onOffLight]);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("5. a close that throws for an un-exported device is `remove`, still in the tree, and the other creates and updates land", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            const victim = [...h.aggregator.parts].find(part => part.id === endpointIdFor(1))!;
+            breakClose(victim);
+            await h.registry.reconcile(
+                [spec(3, Role.onOffLight, { label: "Renamed 3" }), spec(4, Role.onOffLight)],
+                false,
+            );
+            assert.deepEqual(summary(h), [[1, "remove", true]]);
+            assert.deepEqual(treeIds(h), idsOf(1, 3, 4), "1 is still published, 2 is gone, 4 was created");
+            assert.equal(labelOf(h, 3), "Renamed 3");
+        } finally {
+            await h.close();
+        }
+    });
+
+    /** Make the NEXT command-watcher wiring on `endpoint` throw once (the restore after it works). */
+    function failWatchOnce(endpoint: Endpoint): void {
+        const real = endpoint.eventsOf.bind(endpoint);
+        let armed = true;
+        (endpoint as unknown as { eventsOf: unknown }).eventsOf = (...args: unknown[]) => {
+            if (armed) {
+                armed = false;
+                throw new Error("could not wire the command watcher");
+            }
+            return (real as (...a: unknown[]) => unknown)(...args);
+        };
+    }
+
+    it("6. a rekey whose watcher wiring throws is `rekey`, restored under its old id, and a second rekey still applies", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight), spec(2, Role.onOffLight)], false);
+            const first = [...h.aggregator.parts].find(part => part.id === endpointIdFor(1))!;
+            failWatchOnce(first);
+            await h.registry.reconcile(
+                [
+                    spec(101, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
+                    spec(102, Role.onOffLight, { publishedAs: uniqueIdFor(2) }),
+                ],
+                false,
+            );
+            // `live` is per IDENTITY: it is back under device 1 and still published.
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 101, "rekey", true]]);
+            assert.deepEqual(
+                h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                [
+                    [1, uniqueIdFor(1)],
+                    [102, uniqueIdFor(2)],
+                ],
+                "restored under the old id; the second rekey applied",
+            );
+            assert.deepEqual(treeIds(h), idsOf(1, 2));
+            await h.registry.setState(1, { onOff: true });
+            h.commands.length = 0;
+            await first.act(agent => agent.get(OnOffLighting).off());
+            await first.act(agent => agent.get(OnOffLighting).on());
+            assert.ok(h.commands.some(c => c.indigoDeviceId === 1), "its commands still reach the device it drove");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("6b. a rekey whose trailing update fails is `update`, live under the NEW id", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            const restore = failSet(endpointIdFor(1), "bridgedDeviceBasicInformation", "storage refused the rename");
+            await h.registry.reconcile(
+                [spec(101, Role.onOffLight, { publishedAs: uniqueIdFor(1), label: "Moved" })],
+                false,
+            );
+            restore();
+            assert.deepEqual(summary(h), [[101, "update", true]]);
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [101], "the rekey stands");
+            assert.deepEqual(treeIds(h), idsOf(1), "and nothing was added or removed in the tree");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("7. checks made before any mutation still fail the whole attach and change nothing", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            const start = version(h);
+            // An unsupported role anywhere in the set: refused before 1's update is attempted.
+            await rejects(
+                () =>
+                    h.registry.reconcile(
+                        [spec(1, Role.onOffLight, { label: "New name" }), spec(4, "notARole" as RoleValue)],
+                        false,
+                    ),
+                ErrorCode.internal,
+            );
+            // The mass-removal guard: an empty desired set without replace_all.
+            await rejects(() => h.registry.reconcile([], false), ErrorCode.massRemovalRefused);
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [1, 2, 3]);
+            assert.equal(labelOf(h, 1), "Device 1");
+            assert.equal(version(h), start);
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("8. the failure list is current: a later reconcile without the device drops it; upsert sets and clears; remove clears", async () => {
+        const h = await harness();
+        try {
+            let unpatch = failAdd(h, 2);
+            await h.registry.reconcile([1, 2].map(id => spec(id, Role.onOffLight)), false);
+            assert.deepEqual(summary(h), [[2, "create", false]]);
+            unpatch();
+
+            // A reconcile that no longer asks for the device drops its entry (and its warning).
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(2)}`), false);
+
+            // A failed upsert sets it, a successful one clears it.
+            unpatch = failAdd(h, 5);
+            await assert.rejects(() => h.registry.upsert(spec(5, Role.onOffLight)), /refused to add/);
+            assert.deepEqual(summary(h), [[5, "create", false]]);
+            assert.ok(h.warnings.has(`export-failed:${uniqueIdFor(5)}`));
+            unpatch();
+            await h.registry.upsert(spec(5, Role.onOffLight));
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(5)}`), false);
+
+            // An upsert whose state fails keeps `internal` + the phrase, and records `state`.
+            const restore = failSet(uniqueIdFor(6), "levelControl", "no level");
+            const error = await rejects(
+                () => h.registry.upsert(spec(6, Role.dimmableLight, { states: { onOff: true, level: 50 } })),
+                ErrorCode.internal,
+            );
+            restore();
+            assert.ok(error.message.includes(STATE_NOT_APPLIED_PHRASE), error.message);
+            assert.deepEqual(summary(h), [[6, "state", true]]);
+
+            // remove_endpoint clears it.
+            await h.registry.remove(6);
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(6)}`), false);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("9. the prefixed warning is raised on failure and withdrawn on recovery", async () => {
+        const h = await harness();
+        try {
+            const unpatch = failAdd(h, 2);
+            await h.registry.reconcile([1, 2].map(id => spec(id, Role.onOffLight)), false);
+            const warning = h.warnings.get(`export-failed:${uniqueIdFor(2)}`);
+            assert.ok(warning?.startsWith(FAILED_ENDPOINT_WARNING_PREFIX), String(warning));
+            assert.match(warning!, /device 2 \(Device 2\)/);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(1)}`), false);
+            unpatch();
+            await h.registry.reconcile([1, 2].map(id => spec(id, Role.onOffLight)), false);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(2)}`), false);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("10. when EVERY operation of a reconcile fails it is a whole-attach error, not N broken devices", async () => {
+        const h = await harness();
+        const aggregator = h.aggregator as unknown as Patchable;
+        const real = aggregator.add.bind(h.aggregator);
+        try {
+            aggregator.add = () => Promise.reject(new Error("matter.js is unwell"));
+            const error = await rejects(
+                () => h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false),
+                ErrorCode.internal,
+            );
+            assert.match(error.message, /all 3 operations failed; first: matter\.js is unwell/);
+            assert.equal(h.registry.size, 0);
+            assert.deepEqual(treeIds(h), []);
+        } finally {
+            aggregator.add = real;
+            await h.close();
+        }
+    });
+
+    it("10b. ONE device failing alone is still a success with one entry", async () => {
+        const h = await harness();
+        try {
+            failAdd(h, 1);
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            assert.deepEqual(summary(h), [[1, "create", false]]);
+            assert.equal(h.registry.size, 0);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("10d. two state-apply failures on endpoints that WERE created still resolve: nothing is refused while devices are live", async () => {
+        const h = await harness();
+        const restore1 = failSet(uniqueIdFor(1), "levelControl", "no level");
+        const restore2 = failSet(uniqueIdFor(2), "levelControl", "no level");
+        try {
+            await h.registry.reconcile(
+                [1, 2].map(id => spec(id, Role.dimmableLight, { states: { onOff: true, level: 50 } })),
+                false,
+            );
+            restore1();
+            restore2();
+            assert.deepEqual(summary(h), [[1, "state", true], [2, "state", true]]);
+            assert.equal(h.registry.size, 2);
+        } finally {
+            restore1();
+            restore2();
+            await h.close();
+        }
+    });
+
+    it("10c. an unhealthy aggregator fails the whole attach, naming the cause, even when not every operation failed", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            await h.aggregator.close();
+            // 1 is an update and 2 and 3 are creates: not every operation need fail for the verdict.
+            const error = await rejects(
+                () => h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false),
+                ErrorCode.internal,
+            );
+            assert.match(error.message, /the bridge cannot take endpoints: the aggregator endpoint is gone/);
+        } finally {
+            await h.close();
+        }
+    });
+});
+
+describe("failures are per accessory identity, and a rekey never leaves an untracked endpoint (issue #379 review)", () => {
+    type Patchable = { add: (...args: unknown[]) => Promise<unknown> };
+    const treeIds = (h: Harness): string[] => [...h.aggregator.parts].map(part => part.id).sort();
+    const idsOf = (...ids: (number | string)[]): string[] =>
+        ids.map(id => (typeof id === "number" ? endpointIdFor(id) : id)).sort();
+    const detail = (h: Harness): [string, number, string, boolean][] =>
+        h.registry.failedEndpoints().map(f => [f.publishedAs, f.indigoDeviceId, f.stage, f.live]);
+    const partOf = (h: Harness, id: string): Endpoint => [...h.aggregator.parts].find(part => part.id === id)!;
+    const labelOf = (h: Harness, id: number): string | undefined =>
+        (partOf(h, endpointIdFor(id))?.stateOf("bridgedDeviceBasicInformation") as { nodeLabel?: string } | undefined)
+            ?.nodeLabel;
+
+    function failAdd(h: Harness, id: number): () => void {
+        const aggregator = h.aggregator as unknown as Patchable;
+        const real = aggregator.add.bind(h.aggregator);
+        aggregator.add = (...args: unknown[]): Promise<unknown> =>
+            (args[0] as Endpoint).id === endpointIdFor(id)
+                ? Promise.reject(new Error("matter.js refused to add the endpoint"))
+                : real(...args);
+        return () => {
+            aggregator.add = real;
+        };
+    }
+
+    function failSet(endpointId: string, cluster: string, message: string): () => void {
+        const proto = Endpoint.prototype as unknown as { set: (...args: unknown[]) => Promise<void> };
+        const original = proto.set;
+        proto.set = function (this: Endpoint, ...args: unknown[]): Promise<void> {
+            const values = args[0] as Record<string, unknown> | undefined;
+            if (this.id === endpointId && values?.[cluster] !== undefined) {
+                return Promise.reject(new Error(message));
+            }
+            return original.apply(this, args);
+        };
+        return () => {
+            proto.set = original;
+        };
+    }
+
+    /** Every `eventsOf` on the endpoint with this id throws until restored — i.e. the command watcher cannot be wired. */
+    function failWatch(endpointId: string): () => void {
+        const proto = Endpoint.prototype as unknown as { eventsOf: (...args: unknown[]) => unknown };
+        const original = proto.eventsOf;
+        proto.eventsOf = function (this: Endpoint, ...args: unknown[]): unknown {
+            if (this.id === endpointId) {
+                throw new Error("could not wire the command watcher");
+            }
+            return original.apply(this, args);
+        };
+        return () => {
+            proto.eventsOf = original;
+        };
+    }
+
+    it("1. a migrate whose old identity will not close: one endpoint in the tree, a `remove` for the old and a `create` for the new identity", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([5, 6].map(id => spec(id, Role.onOffLight)), false);
+            breakClose(partOf(h, endpointIdFor(5)));
+            const next = `${uniqueIdFor(5)}~2`;
+            await h.registry.reconcile(
+                [
+                    spec(5, Role.onOffLight, { publishedAs: next }),
+                    spec(6, Role.onOffLight, { label: "Renamed 6" }),
+                    spec(7, Role.onOffLight),
+                ],
+                false,
+            );
+            assert.deepEqual(treeIds(h), idsOf(5, 6, 7), "exactly one endpoint for device 5, and it is the OLD identity");
+            assert.deepEqual(
+                detail(h),
+                [
+                    [uniqueIdFor(5), 5, "remove", true],
+                    [next, 5, "create", false],
+                ],
+                "each entry names its own identity",
+            );
+            const created = h.registry.failedEndpoints().find(f => f.publishedAs === next)!;
+            assert.match(created.reason, new RegExp(uniqueIdFor(5)), "the reason names the identity that blocks it");
+            assert.equal(labelOf(h, 6), "Renamed 6", "the rest of the batch applied");
+            assert.deepEqual(h.registry.summaries().map(s => s.publishedAs), [uniqueIdFor(5), uniqueIdFor(6), uniqueIdFor(7)]);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("2. a rekey into a key whose removal failed: the identity stays live under its old device and both entries name their own identity", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 101].map(id => spec(id, Role.onOffLight)), false);
+            breakClose(partOf(h, endpointIdFor(101)));
+            // Nothing but the blocked rekey and the stuck removal: both fail, yet endpoints are live,
+            // so the attach resolves with the entries.
+            await h.registry.reconcile([spec(101, Role.onOffLight, { publishedAs: uniqueIdFor(1) })], false);
+            assert.deepEqual(
+                h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                [
+                    [1, uniqueIdFor(1)],
+                    [101, uniqueIdFor(101)],
+                ],
+                "nothing moved",
+            );
+            await h.registry.setState(1, { onOff: true });
+            assert.deepEqual(
+                detail(h),
+                [
+                    [uniqueIdFor(1), 101, "rekey", true],
+                    [uniqueIdFor(101), 101, "remove", true],
+                ].sort((a, b) => (a[0] as string).localeCompare(b[0] as string)).sort((a, b) => (a[1] as number) - (b[1] as number)),
+            );
+            assert.deepEqual(treeIds(h), idsOf(1, 101));
+        } finally {
+            await h.close();
+        }
+    });
+
+    /**
+     * Fail chosen command-watcher WIRINGS (1-based ordinal per endpoint id, counted from the call
+     * to this function). `eventsOf` is called once per watched behaviour, so a wiring is
+     * `perWiring` calls; learn it with {@link probeWiring} on a fresh endpoint first.
+     */
+    function failWiringOrdinals(
+        plan: Record<string, number[]>,
+        perWiring: number,
+        onFail: () => void = () => {},
+    ): () => void {
+        const proto = Endpoint.prototype as unknown as { eventsOf: (...args: unknown[]) => unknown };
+        const original = proto.eventsOf;
+        const calls = new Map<string, number>();
+        proto.eventsOf = function (this: Endpoint, ...args: unknown[]): unknown {
+            const wanted = plan[this.id];
+            if (wanted !== undefined) {
+                const n = (calls.get(this.id) ?? 0) + 1;
+                calls.set(this.id, n);
+                const ordinal = Math.floor((n - 1) / perWiring) + 1;
+                if (wanted.includes(ordinal)) {
+                    // The throw aborts the rest of this wiring's calls: count them as made.
+                    calls.set(this.id, ordinal * perWiring);
+                    onFail();
+                    throw new Error("could not wire the command watcher");
+                }
+            }
+            return original.apply(this, args);
+        };
+        return () => {
+            proto.eventsOf = original;
+        };
+    }
+
+    /** How many `eventsOf` calls one command-watcher wiring of an onOffLight makes (measured on a successful rekey). */
+    async function probeWiring(): Promise<number> {
+        const h = await harness();
+        const proto = Endpoint.prototype as unknown as { eventsOf: (...args: unknown[]) => unknown };
+        const original = proto.eventsOf;
+        let n = 0;
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            proto.eventsOf = function (this: Endpoint, ...args: unknown[]): unknown {
+                n += 1;
+                return original.apply(this, args);
+            };
+            await h.registry.reconcile([spec(2, Role.onOffLight, { publishedAs: uniqueIdFor(1) })], false);
+            return n;
+        } finally {
+            proto.eventsOf = original;
+            await h.close();
+        }
+    }
+
+    /** Ecosystem turns the endpoint on: the commands that reach the plugin, by device id. */
+    async function commandsFrom(h: Harness, ...ids: string[]): Promise<number[]> {
+        h.commands.length = 0;
+        for (const id of ids) {
+            await partOf(h, id).act(agent => agent.get(OnOffLighting).on());
+        }
+        return h.commands.map(c => c.indigoDeviceId);
+    }
+
+    const swap = [
+        spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(106) }),
+        spec(106, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
+    ];
+
+    it("3. a swap cycle whose second rekey cannot be wired is rolled back, not withdrawn: both identities stay with their ORIGINAL devices", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
+            const before = h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]);
+            const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1] }, per);
+            await h.registry.reconcile(swap, false);
+            restore();
+            assert.deepEqual(h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]), before);
+            assert.deepEqual(treeIds(h), idsOf(1, 106), "nothing was withdrawn");
+            assert.deepEqual(detail(h), [
+                [uniqueIdFor(1), 106, "rekey", true],
+                [uniqueIdFor(106), 1, "rekey", true],
+            ].sort((a, b) => (a[1] as number) - (b[1] as number)));
+            assert.match(
+                h.registry.failedEndpoints().find(f => f.publishedAs === uniqueIdFor(106))!.reason,
+                /rolled back to device 106/,
+            );
+            assert.deepEqual(await commandsFrom(h, uniqueIdFor(1), uniqueIdFor(106)), [1, 106], "each routed once, to its own device");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("3b. a three-cycle with ONE watcher failure ends with all three identities under their original devices and nothing withdrawn", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            const before = h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]);
+            const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1] }, per);
+            await h.registry.reconcile(
+                [
+                    spec(2, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
+                    spec(3, Role.onOffLight, { publishedAs: uniqueIdFor(2) }),
+                    spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(3) }),
+                ],
+                false,
+            );
+            restore();
+            assert.deepEqual(h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs, s.endpointNumber]), before);
+            assert.deepEqual(treeIds(h), idsOf(1, 2, 3), "tree unchanged");
+            assert.equal(h.registry.failedEndpoints().length, 3, JSON.stringify(detail(h)));
+            assert.ok(h.registry.failedEndpoints().every(f => f.stage === "rekey" && f.live));
+            assert.deepEqual(
+                await commandsFrom(h, uniqueIdFor(1), uniqueIdFor(2), uniqueIdFor(3)),
+                [1, 2, 3],
+                "commands for each device routed exactly once",
+            );
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("3c. if the rollback's own re-wiring fails too, the accessory is withdrawn (last resort), nothing is left untracked", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
+            // indigo-106 lands (wiring 1); indigo-1 then fails its wiring and needs indigo-106 rolled back, but that re-wiring (2) fails too.
+            const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1], [uniqueIdFor(106)]: [2] }, per);
+            await h.registry.reconcile(swap, false);
+            restore();
+            assert.deepEqual(treeIds(h), idsOf(106), "the withdrawn endpoint is not left in the Matter tree");
+            assert.deepEqual(
+                h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                [[1, uniqueIdFor(106)]],
+                "and every endpoint in the tree is tracked",
+            );
+            const entry = h.registry.failedEndpoints().find(f => f.publishedAs === uniqueIdFor(1))!;
+            assert.deepEqual([entry.stage, entry.live], ["rekey", false]);
+            assert.match(entry.reason, /withdrawn/);
+            assert.deepEqual(await commandsFrom(h, uniqueIdFor(106)), [1], "the survivor is single-wired to its new device");
+
+            // The next attach brings the withdrawn identity back under the same number.
+            await h.registry.reconcile(swap, false);
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            assert.equal(h.registry.summaries().find(s => s.publishedAs === uniqueIdFor(1))!.indigoDeviceId, 106);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("3d. if the withdrawal itself fails the entry says the accessory is still published and untracked", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
+            breakClose(partOf(h, uniqueIdFor(1)));
+            const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1], [uniqueIdFor(106)]: [2] }, per);
+            await h.registry.reconcile(swap, false);
+            restore();
+            const entry = h.registry.failedEndpoints().find(f => f.publishedAs === uniqueIdFor(1))!;
+            assert.equal(entry.stage, "rekey");
+            assert.equal(entry.live, true);
+            assert.match(entry.reason, /still published, but the node no longer tracks it/);
+            assert.ok(h.logs.some(line => line.includes("could not be put back and could not be withdrawn")));
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("3e. a chain into a blocked target withdraws nothing, whatever the order of the desired list", async () => {
+        for (const order of ["forward", "reverse"] as const) {
+            const h = await harness();
+            try {
+                await h.registry.reconcile([1, 2, 3, 5].map(id => spec(id, Role.onOffLight)), false);
+                breakClose(partOf(h, uniqueIdFor(3)));
+                const specs = [
+                    spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(2), label: "Moved 2" }),
+                    spec(3, Role.onOffLight, { publishedAs: uniqueIdFor(1), label: "Moved 1" }),
+                    spec(5, Role.onOffLight, { label: "Renamed 5" }),
+                ];
+                await h.registry.reconcile(order === "forward" ? specs : [...specs].reverse(), false);
+                assert.deepEqual(treeIds(h), idsOf(1, 2, 3, 5), `${order}: nothing withdrawn`);
+                assert.deepEqual(
+                    h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                    [1, 2, 3, 5].map(id => [id, uniqueIdFor(id)]),
+                    `${order}: I1 stays under 1, I2 under 2`,
+                );
+                assert.equal(labelOf(h, 5), "Renamed 5", `${order}: the rest of the batch applied`);
+                assert.deepEqual(
+                    [labelOf(h, 1), labelOf(h, 2)],
+                    ["Device 1", "Device 2"],
+                    `${order}: a blocked rekey mutates nothing (no label written, nothing to roll back)`,
+                );
+                assert.deepEqual(
+                    detail(h).sort(),
+                    [
+                        [uniqueIdFor(1), 3, "rekey", true],
+                        [uniqueIdFor(2), 1, "rekey", true],
+                        [uniqueIdFor(3), 3, "remove", true],
+                    ].sort(),
+                    `${order}: both rekeys blocked, I3's remove reported`,
+                );
+            } finally {
+                await h.close();
+            }
+        }
+    });
+
+    it("3f. a whole-bridge verdict thrown inside the rekey phase leaves every endpoint in the tree tracked", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            let gone = false;
+            Object.defineProperty(h.aggregator.lifecycle, "isGone", { get: () => gone, configurable: true });
+            const restore = failWiringOrdinals({ [uniqueIdFor(1)]: [1] }, per, () => {
+                gone = true; // the aggregator reports gone at the first rekey failure
+            });
+            await rejects(
+                () =>
+                    h.registry.reconcile(
+                        [
+                            spec(2, Role.onOffLight, { publishedAs: uniqueIdFor(1) }),
+                            spec(3, Role.onOffLight, { publishedAs: uniqueIdFor(2) }),
+                            spec(1, Role.onOffLight, { publishedAs: uniqueIdFor(3) }),
+                        ],
+                        false,
+                    ),
+                ErrorCode.internal,
+            );
+            restore();
+            assert.deepEqual(
+                h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                [1, 2, 3].map(id => [id, uniqueIdFor(id)]),
+                "every endpoint in the tree is still in the live map",
+            );
+            assert.deepEqual(treeIds(h), idsOf(1, 2, 3));
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("4. a recreate whose driving device changed and whose close fails names that identity and stays live", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            breakClose(partOf(h, uniqueIdFor(1)));
+            await h.registry.reconcile([spec(2, Role.dimmableLight, { publishedAs: uniqueIdFor(1) })], false);
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 2, "recreate", true]]);
+            assert.deepEqual(h.registry.summaries().map(s => [s.indigoDeviceId, s.role]), [[1, Role.onOffLight]]);
+            assert.deepEqual(treeIds(h), idsOf(1));
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("5a. upsert: a battery-gain recreate whose close fails records `recreate`; one whose create fails records `recreate` too, not `create`", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            const close = breakClose(partOf(h, endpointIdFor(1)));
+            await rejects(() => h.registry.upsert(spec(1, Role.onOffLight, { battery: true })), ErrorCode.internal);
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 1, "recreate", true]]);
+            close.restore();
+
+            const unpatch = failAdd(h, 1);
+            await assert.rejects(() => h.registry.upsert(spec(1, Role.onOffLight, { battery: true })), /refused to add/);
+            unpatch();
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 1, "recreate", false]]);
+            await h.registry.upsert(spec(1, Role.onOffLight, { battery: true }));
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("5b. upsert: an update-path failure records `update`, and a later success clears it", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            const restore = failSet(endpointIdFor(1), "bridgedDeviceBasicInformation", "storage refused the rename");
+            await assert.rejects(() => h.registry.upsert(spec(1, Role.onOffLight, { label: "New" })), /refused the rename/);
+            restore();
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 1, "update", true]]);
+            await h.registry.upsert(spec(1, Role.onOffLight, { label: "New" }));
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            assert.equal(h.warnings.has(`export-failed:${uniqueIdFor(1)}`), false);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("5c. remove_endpoint: a failed close records `remove` and still throws; a device that is not live clears its entries", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            const close = breakClose(partOf(h, endpointIdFor(1)));
+            await rejects(() => h.registry.remove(1), ErrorCode.internal);
+            assert.deepEqual(detail(h), [[uniqueIdFor(1), 1, "remove", true]]);
+            close.restore();
+            assert.deepEqual(await h.registry.remove(1), { removed: true });
+            assert.deepEqual(h.registry.failedEndpoints(), [], "a successful removal clears the device's entries");
+
+            const unpatch = failAdd(h, 5);
+            await h.registry.reconcile([spec(5, Role.onOffLight)], false);
+            unpatch();
+            assert.deepEqual(detail(h), [[uniqueIdFor(5), 5, "create", false]]);
+            assert.deepEqual(await h.registry.remove(5), { removed: false });
+            assert.deepEqual(h.registry.failedEndpoints(), [], "removing a device that is not live clears its failed create");
+            assert.equal(h.warnings.size, 0);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("6. a command watcher that cannot be wired during create is `create`, not live, absent from the tree, and the rest of the batch applies", async () => {
+        const h = await harness();
+        const restore = failWatch(endpointIdFor(2));
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            restore();
+            assert.deepEqual(detail(h), [[uniqueIdFor(2), 2, "create", false]]);
+            assert.deepEqual(treeIds(h), idsOf(1, 3), "the endpoint was taken back out of the tree");
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [1, 3]);
+        } finally {
+            restore();
+            await h.close();
+        }
+    });
+
+    it("7. a close that fails while cleaning up a failed add is reported in the reason, not swallowed", async () => {
+        const h = await harness();
+        const aggregator = h.aggregator as unknown as Patchable;
+        const real = aggregator.add.bind(h.aggregator);
+        try {
+            aggregator.add = async (...args: unknown[]): Promise<unknown> => {
+                const added = await real(...args);
+                const endpoint = args[0] as Endpoint;
+                if (endpoint.id === endpointIdFor(2)) {
+                    breakClose(endpoint);
+                    throw new Error("failed after the endpoint was added");
+                }
+                return added;
+            };
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            const [entry] = h.registry.failedEndpoints();
+            assert.equal(entry!.stage, "create");
+            assert.match(entry!.reason, /failed after the endpoint was added/);
+            assert.match(entry!.reason, /close the half-added endpoint failed: matter\.js refused to close/);
+            assert.ok(h.logs.some(line => line.startsWith("Cleanup after a failed add")), h.logs.join("\n"));
+        } finally {
+            aggregator.add = real;
+            await h.close();
+        }
+    });
+
+    it("8. a rekey whose source is not live (planner and live set disagree) fails the whole attach before mutating anything", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight), spec(5, Role.onOffLight)], false);
+            const registry = h.registry as unknown as { liveComposition: () => Map<string, unknown> };
+            const real = registry.liveComposition.bind(h.registry);
+            // The planner is told identity indigo-1 is live under device 99, which `#live` has never heard of.
+            registry.liveComposition = () => {
+                const composition = real();
+                composition.set(uniqueIdFor(1), { indigoDeviceId: 99, role: Role.onOffLight, battery: false });
+                return composition;
+            };
+            const error = await rejects(
+                () =>
+                    h.registry.reconcile(
+                        [spec(2, Role.onOffLight, { publishedAs: uniqueIdFor(1) }), spec(5, Role.onOffLight, { label: "x" })],
+                        false,
+                    ),
+                ErrorCode.internal,
+            );
+            registry.liveComposition = real;
+            assert.match(error.message, /under device 99/);
+            assert.match(error.message, /disagree/);
+            assert.deepEqual(h.registry.summaries().map(s => s.indigoDeviceId), [1, 5], "the live map is untouched");
+            assert.equal(labelOf(h, 5), "Device 5", "nothing was applied");
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+        } finally {
+            await h.close();
+        }
+    });
+});
+
+describe("rekey chains, rollbacks and unwired accessories (issue #379 review, adversarial)", () => {
+    const treeIds = (h: Harness): string[] => [...h.aggregator.parts].map(part => part.id).sort();
+    const partOf = (h: Harness, id: string): Endpoint => [...h.aggregator.parts].find(part => part.id === id)!;
+    const labelOfId = (h: Harness, id: string): string | undefined =>
+        (partOf(h, id)?.stateOf("bridgedDeviceBasicInformation") as { nodeLabel?: string } | undefined)?.nodeLabel;
+    const U = uniqueIdFor;
+    const cfg = (h: Harness): number =>
+        (h.node.state.basicInformation as { configurationVersion?: number }).configurationVersion ?? 0;
+    const mv = (to: number, from: number, extra: Partial<EndpointSpec> = {}) =>
+        spec(to, Role.onOffLight, { publishedAs: U(from), ...extra });
+
+    function failWiringOrdinals(plan: Record<string, number[]>, perWiring: number, onFail: (id: string, ord: number) => void = () => {}): () => void {
+        const proto = Endpoint.prototype as unknown as { eventsOf: (...args: unknown[]) => unknown };
+        const original = proto.eventsOf;
+        const calls = new Map<string, number>();
+        proto.eventsOf = function (this: Endpoint, ...args: unknown[]): unknown {
+            const wanted = plan[this.id];
+            if (wanted !== undefined) {
+                const n = (calls.get(this.id) ?? 0) + 1;
+                calls.set(this.id, n);
+                const ordinal = Math.floor((n - 1) / perWiring) + 1;
+                if (wanted.includes(ordinal)) {
+                    calls.set(this.id, ordinal * perWiring);
+                    onFail(this.id, ordinal);
+                    throw new Error("could not wire the command watcher");
+                }
+            }
+            return original.apply(this, args);
+        };
+        return () => {
+            proto.eventsOf = original;
+        };
+    }
+    let perCache: number | undefined;
+    async function probeWiring(): Promise<number> {
+        if (perCache !== undefined) return perCache;
+        const h = await harness();
+        const proto = Endpoint.prototype as unknown as { eventsOf: (...args: unknown[]) => unknown };
+        const original = proto.eventsOf;
+        let n = 0;
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight)], false);
+            proto.eventsOf = function (this: Endpoint, ...args: unknown[]): unknown {
+                n += 1;
+                return original.apply(this, args);
+            };
+            await h.registry.reconcile([spec(2, Role.onOffLight, { publishedAs: uniqueIdFor(1) })], false);
+            perCache = n;
+            return n;
+        } finally {
+            proto.eventsOf = original;
+            await h.close();
+        }
+    }
+    function failSet(endpointId: string, cluster: string, message: string): () => void {
+        const proto = Endpoint.prototype as unknown as { set: (...args: unknown[]) => Promise<void> };
+        const original = proto.set;
+        proto.set = function (this: Endpoint, ...args: unknown[]): Promise<void> {
+            const values = args[0] as Record<string, unknown> | undefined;
+            if (this.id === endpointId && values?.[cluster] !== undefined) {
+                return Promise.reject(new Error(message));
+            }
+            return original.apply(this, args);
+        };
+        return () => {
+            proto.set = original;
+        };
+    }
+
+    /** Invariants. `untracked`: identities expected published-but-untracked. */
+    async function inv(h: Harness, desired: EndpointSpec[], tag: string, untracked: string[] = []): Promise<void> {
+        const sums = h.registry.summaries();
+        const tracked = sums.map(s => s.publishedAs);
+        assert.equal(new Set(tracked).size, tracked.length, `${tag}: identity under two device ids ${JSON.stringify(sums)}`);
+        assert.deepEqual(treeIds(h), [...tracked, ...untracked].sort(), `${tag}: tree vs live map`);
+        // watcher: each tracked endpoint emits once under its filed device
+        for (const s of sums) {
+            h.commands.length = 0;
+            await partOf(h, s.publishedAs).act(agent => agent.get(OnOffLighting).on());
+            await partOf(h, s.publishedAs).act(agent => agent.get(OnOffLighting).off());
+            assert.deepEqual(
+                h.commands.map(c => c.indigoDeviceId),
+                [s.indigoDeviceId, s.indigoDeviceId],
+                `${tag}: watcher of ${s.publishedAs} filed under ${s.indigoDeviceId}`,
+            );
+        }
+        h.commands.length = 0;
+        const failures = h.registry.failedEndpoints();
+        for (const f of failures) {
+            const isLive = tracked.includes(f.publishedAs) || untracked.includes(f.publishedAs);
+            assert.equal(f.live, isLive, `${tag}: live flag of ${f.publishedAs} ${JSON.stringify(f)}`);
+        }
+        for (const d of desired) {
+            const at = sums.find(s => s.publishedAs === d.publishedAs);
+            if (at === undefined || at.indigoDeviceId !== d.indigoDeviceId) {
+                assert.ok(
+                    failures.some(f => f.publishedAs === d.publishedAs),
+                    `${tag}: ${d.publishedAs} wanted at ${d.indigoDeviceId}, is at ${at?.indigoDeviceId}, not reported: ${JSON.stringify(failures)}`,
+                );
+            }
+        }
+    }
+
+    async function converge(h: Harness, desired: EndpointSpec[], numbers: Map<string, number>, tag: string): Promise<void> {
+        await h.registry.reconcile(desired, false);
+        assert.deepEqual(h.registry.failedEndpoints(), [], `${tag}: converge failures`);
+        const sums = h.registry.summaries();
+        for (const d of desired) {
+            const at = sums.find(s => s.publishedAs === d.publishedAs);
+            assert.equal(at?.indigoDeviceId, d.indigoDeviceId, `${tag}: converge ${d.publishedAs}`);
+            const was = numbers.get(d.publishedAs);
+            if (was !== undefined) assert.equal(at!.endpointNumber, was, `${tag}: number of ${d.publishedAs}`);
+            assert.equal(labelOfId(h, d.publishedAs), d.label, `${tag}: label of ${d.publishedAs}`);
+        }
+        assert.equal(sums.length, desired.length, `${tag}: converge size`);
+        await inv(h, desired, `${tag}/converged`);
+    }
+    const numbersOf = (h: Harness) => new Map(h.registry.summaries().map(s => [s.publishedAs, s.endpointNumber]));
+    function perms<T>(xs: T[]): T[][] {
+        if (xs.length <= 1) return [xs];
+        return xs.flatMap((x, i) => perms([...xs.slice(0, i), ...xs.slice(i + 1)]).map(p => [x, ...p]));
+    }
+
+    it("ADV1 a chain of 3 into a blocked target beside an independent swap and a create gives the same result in several orders", async () => {
+        for (const [pi, order] of perms([0, 1, 2, 3, 4, 5]).filter((_, i) => i % 120 === 0).entries()) {
+            const h = await harness();
+            try {
+                await h.registry.reconcile([1, 2, 3, 9, 20, 21].map(id => spec(id, Role.onOffLight)), false);
+                const nums = numbersOf(h);
+                const br = breakClose(partOf(h, U(9)));
+                const desired = [mv(2, 1), mv(3, 2), mv(9, 3), mv(21, 20), mv(20, 21), spec(4, Role.onOffLight)];
+                const d = order.map(i => desired[i]!);
+                const v0 = cfg(h);
+                await h.registry.reconcile(d, false);
+                const tag = `ADV1 p${pi}`;
+                await inv(h, d, tag);
+                assert.deepEqual(
+                    h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]),
+                    [[1, U(1)], [2, U(2)], [3, U(3)], [4, U(4)], [9, U(9)], [20, U(21)], [21, U(20)]],
+                    tag,
+                );
+                assert.ok(cfg(h) > v0, `${tag}: the add of 4 bumps ConfigurationVersion`);
+                br.restore();
+                await converge(h, d, nums, tag);
+            } finally {
+                await h.close();
+            }
+        }
+    });
+
+    for (const failing of [1, 2, 3]) {
+        for (const [pi, order] of perms([0, 1, 2]).filter((_, i) => i % 2 === 0).entries()) {
+            it(`ADV2 3-cycle, wiring of I${failing} fails, order p${pi}: everything tracked, wired once, converges`, async () => {
+                const per = await probeWiring();
+                const h = await harness();
+                try {
+                    await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+                    const nums = numbersOf(h);
+                    const desired = [mv(2, 1), mv(3, 2), mv(1, 3)];
+                    const d = order.map(i => desired[i]!);
+                    const v0 = cfg(h);
+                    const restore = failWiringOrdinals({ [U(failing)]: [1] }, per);
+                    await h.registry.reconcile(d, false);
+                    restore();
+                    await inv(h, d, `ADV2 I${failing} p${pi}`);
+                    assert.equal(cfg(h), v0, "no add or close: no ConfigurationVersion bump");
+                    await converge(h, d, nums, `ADV2 I${failing} p${pi}`);
+                } finally {
+                    await h.close();
+                }
+            });
+        }
+    }
+
+    it("ADV3 two swaps and a 4-cycle with four wiring failures in one pass stay consistent and converge", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3, 4, 10, 11, 12, 13].map(id => spec(id, Role.onOffLight)), false);
+            const nums = numbersOf(h);
+            const d = [mv(2, 1), mv(1, 2), mv(4, 3), mv(3, 4), mv(11, 10), mv(12, 11), mv(13, 12), mv(10, 13)];
+            const v0 = cfg(h);
+            const restore = failWiringOrdinals({ [U(2)]: [1], [U(4)]: [1], [U(11)]: [1], [U(13)]: [1] }, per);
+            await h.registry.reconcile(d, false);
+            restore();
+            await inv(h, d, "ADV3");
+            assert.equal(cfg(h), v0);
+            await converge(h, d, nums, "ADV3");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("ADV4 a 4-cycle whose last rekey fails and whose rollback fails part-way: nothing untracked, every affected identity reported", async () => {
+        // A re-wiring that fails part-way into a rollback chain cannot be predicted, so I1 is rolled back
+        // although I4 is then withdrawn anyway (withdrawal needs two independent wiring failures).
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3, 4].map(id => spec(id, Role.onOffLight)), false);
+            const nums = numbersOf(h);
+            const d = [mv(2, 1), mv(3, 2), mv(4, 3), mv(1, 4)];
+            const restore = failWiringOrdinals({ [U(4)]: [1], [U(2)]: [2] }, per);
+            await h.registry.reconcile(d, false);
+            restore();
+            await inv(h, d, "ADV4");
+            const byId = new Map(h.registry.failedEndpoints().map(f => [f.publishedAs, f]));
+            assert.equal(byId.get(U(4))?.live, false, "I4 was withdrawn");
+            assert.match(byId.get(U(4))!.reason, /withdrawn/);
+            assert.match(byId.get(U(1))!.reason, /rolled back/, "I1 was undone, and says why");
+            await converge(h, d, nums, "ADV4");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("ADV5 a rollback whose re-wiring AND restore both fail leaves the accessory published but unwired: reported, and the next attach re-wires it", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            const d = [mv(2, 1), mv(3, 2), mv(1, 3)];
+            const restore = failWiringOrdinals({ [U(3)]: [1], [U(2)]: [2, 3] }, per);
+            await h.registry.reconcile(d, false);
+            restore();
+            const entry = h.registry.failedEndpoints().find(f => f.publishedAs === U(2));
+            assert.ok(entry !== undefined, `no entry names the deaf accessory: ${JSON.stringify(h.registry.failedEndpoints())}`);
+            assert.deepEqual([entry.stage, entry.live], ["rekey", true]);
+            assert.match(entry.reason, /command watcher is not wired/);
+            // It sits where the desired list wants it, so only a deliberate re-wire can fix it.
+            await h.registry.reconcile(d, false);
+            assert.deepEqual(h.registry.failedEndpoints(), [], "re-wired, so the entry is gone");
+            h.commands.length = 0;
+            await partOf(h, U(2)).act(agent => agent.get(OnOffLighting).on());
+            await partOf(h, U(2)).act(agent => agent.get(OnOffLighting).off());
+            assert.deepEqual(h.commands.map(c => [c.indigoDeviceId, (c.args as { value: boolean }).value]), [[3, true], [3, false]]);
+            await inv(h, d, "ADV5 after");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("ADV5b an unwired accessory stays reported while its watcher still cannot be wired, and upsert_endpoint re-wires it first", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+            const d = [mv(2, 1), mv(3, 2), mv(1, 3)];
+            let restore = failWiringOrdinals({ [U(3)]: [1], [U(2)]: [2, 3] }, per);
+            await h.registry.reconcile(d, false);
+            restore();
+            // The next attach cannot wire it either: the entry must NOT be cleared by the start-of-reconcile reset.
+            restore = failWiringOrdinals({ [U(2)]: [1] }, per);
+            await h.registry.reconcile(d, false);
+            restore();
+            assert.ok(h.registry.failedEndpoints().some(f => f.publishedAs === U(2) && /not wired/.test(f.reason)));
+            // An upsert that touches it re-wires it (no injection now) and clears the entry.
+            await h.registry.upsert(mv(3, 2));
+            assert.equal(h.registry.failedEndpoints().some(f => f.publishedAs === U(2)), false);
+            h.commands.length = 0;
+            await partOf(h, U(2)).act(agent => agent.get(OnOffLighting).on());
+            assert.deepEqual(h.commands.map(c => c.indigoDeviceId), [3]);
+        } finally {
+            await h.close();
+        }
+    });
+
+    /** Leave identity I2 published, tracked under device 3 and unwired (every later wiring of it keeps failing). */
+    async function deafI2(h: Harness, per: number): Promise<{ d: EndpointSpec[]; restore: () => void }> {
+        await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+        const d = [mv(2, 1), mv(3, 2), mv(1, 3)];
+        const first = failWiringOrdinals({ [U(3)]: [1], [U(2)]: [2, 3] }, per);
+        await h.registry.reconcile(d, false);
+        first();
+        const manyOrdinals = Array.from({ length: 40 }, (_, i) => i + 1);
+        return { d, restore: failWiringOrdinals({ [U(2)]: manyOrdinals }, per) };
+    }
+    const entryOf = (h: Harness, id: string) => h.registry.failedEndpoints().find(f => f.publishedAs === id)!;
+    const afters = (reason: string): number => reason.split("(after:").length - 1;
+
+    it("ADV5c repeated upserts and reconciles while an accessory stays unwired never chain the reason or re-raise the warning", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        let restore = (): void => {};
+        try {
+            const deaf = await deafI2(h, per);
+            restore = deaf.restore;
+            const key = `export-failed:${U(2)}`;
+            const reasons: string[] = [entryOf(h, U(2)).reason];
+            const raised = (): number => h.logs.filter(line => line.startsWith(`Accessory ${U(2)} `)).length;
+            const warning = h.warnings.get(key);
+            const raisedBefore = raised();
+            for (let i = 0; i < 3; i++) {
+                await h.registry.upsert(mv(3, 2));
+                reasons.push(entryOf(h, U(2)).reason);
+            }
+            for (let i = 0; i < 2; i++) {
+                await h.registry.reconcile(deaf.d, false);
+                reasons.push(entryOf(h, U(2)).reason);
+            }
+            assert.ok(reasons.every(r => r === reasons[0]), `the reason changed: ${JSON.stringify(reasons)}`);
+            assert.ok(afters(reasons[0]!) <= 1, reasons[0]);
+            assert.match(reasons[0]!, /not wired/);
+            assert.equal(h.warnings.get(key), warning, "the warning text did not grow");
+            assert.equal(raised(), raisedBefore, "and nothing was re-recorded when nothing changed");
+        } finally {
+            restore();
+            await h.close();
+        }
+    });
+
+    it("ADV5d an upsert whose update fails on an unwired accessory still says it is unwired", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        let restore = (): void => {};
+        let restoreSet = (): void => {};
+        try {
+            restore = (await deafI2(h, per)).restore;
+            restoreSet = failSet(U(2), "bridgedDeviceBasicInformation", "storage refused the rename");
+            await assert.rejects(() => h.registry.upsert(mv(3, 2, { label: "Renamed" })), /refused the rename/);
+            const entry = entryOf(h, U(2));
+            assert.deepEqual([entry.stage, entry.live], ["rekey", true]);
+            assert.match(entry.reason, /not wired/);
+            assert.match(entry.reason, /after: .*refused the rename/);
+            assert.equal(afters(entry.reason), 1);
+        } finally {
+            restoreSet();
+            restore();
+            await h.close();
+        }
+    });
+
+    it("ADV5e a remove_endpoint whose close fails and whose restore re-wire also fails says the endpoint is unwired", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        let restore = (): void => {};
+        try {
+            restore = (await deafI2(h, per)).restore;
+            breakClose(partOf(h, U(2)));
+            await rejects(() => h.registry.remove(3), ErrorCode.internal);
+            const entry = entryOf(h, U(2));
+            assert.match(entry.reason, /not wired/);
+            assert.match(entry.reason, /after: .*failed to close/);
+            assert.equal(entry.live, true);
+        } finally {
+            restore();
+            await h.close();
+        }
+    });
+
+    it("ADV6 a landed rekey whose trailing update failed, rolled back by a later failure, converges", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
+            const nums = numbersOf(h);
+            const d = [
+                spec(106, Role.onOffLight, { publishedAs: U(1), label: "New 106", states: { onOff: true } }),
+                spec(1, Role.onOffLight, { publishedAs: U(106), label: "New 1", states: { onOff: true } }),
+            ];
+            const r1 = failSet(U(1), "onOff", "state refused");
+            const r2 = failWiringOrdinals({ [U(106)]: [1] }, per);
+            await h.registry.reconcile(d, false);
+            r1();
+            r2();
+            await inv(h, d, "ADV6");
+            await converge(h, d, nums, "ADV6");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("ADV6b the same, then the plugin reverts: the label written by the rolled-back update is corrected", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 106].map(id => spec(id, Role.onOffLight)), false);
+            const nums = numbersOf(h);
+            const d = [
+                spec(106, Role.onOffLight, { publishedAs: U(1), label: "New 106", states: { onOff: true } }),
+                spec(1, Role.onOffLight, { publishedAs: U(106), label: "New 1", states: { onOff: true } }),
+            ];
+            const r1 = failSet(U(1), "onOff", "state refused");
+            const r2 = failWiringOrdinals({ [U(106)]: [1] }, per);
+            await h.registry.reconcile(d, false);
+            r1();
+            r2();
+            await converge(h, [1, 106].map(id => spec(id, Role.onOffLight)), nums, "ADV6b revert");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("ADV7 a failed rekey beside a create for the vacated device id, a remove at the target and a battery recreate", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3, 5].map(id => spec(id, Role.onOffLight)), false);
+            const nums = numbersOf(h);
+            const d = [
+                mv(2, 1),
+                spec(1, Role.onOffLight, { publishedAs: U(7) }),
+                spec(3, Role.onOffLight),
+                spec(5, Role.onOffLight, { battery: true }),
+            ];
+            const v0 = cfg(h);
+            const restore = failWiringOrdinals({ [U(1)]: [1] }, per);
+            await h.registry.reconcile(d, false);
+            restore();
+            await inv(h, d, "ADV7");
+            assert.ok(cfg(h) > v0);
+            await converge(h, d, nums, "ADV7");
+        } finally {
+            await h.close();
+        }
+    });
+
+    for (const at of [1, 2, 3]) {
+        it(`ADV8 a whole-bridge throw at rekey #${at} of a 3-cycle leaves every endpoint tracked and the next attach converges`, async () => {
+            const per = await probeWiring();
+            const h = await harness();
+            try {
+                await h.registry.reconcile([1, 2, 3].map(id => spec(id, Role.onOffLight)), false);
+                const nums = numbersOf(h);
+                let gone = false;
+                Object.defineProperty(h.aggregator.lifecycle, "isGone", { get: () => gone, configurable: true });
+                const d = [mv(2, 1), mv(3, 2), mv(1, 3)];
+                const v0 = cfg(h);
+                const restore = failWiringOrdinals({ [U(at)]: [1] }, per, () => {
+                    gone = true;
+                });
+                await rejects(() => h.registry.reconcile(d, false), ErrorCode.internal);
+                restore();
+                gone = false;
+                await inv(h, [], `ADV8 #${at}`);
+                assert.equal(cfg(h), v0);
+                assert.deepEqual(h.registry.summaries().map(s => [s.indigoDeviceId, s.publishedAs]), [1, 2, 3].map(i => [i, U(i)]));
+                await converge(h, d, nums, `ADV8 #${at}`);
+            } finally {
+                await h.close();
+            }
+        });
+    }
+
+    it("ADV9 a whole-bridge verdict thrown after placeBack withdrew an endpoint still bumps ConfigurationVersion", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2, 3, 4].map(id => spec(id, Role.onOffLight)), false);
+            let gone = false;
+            Object.defineProperty(h.aggregator.lifecycle, "isGone", { get: () => gone, configurable: true });
+            const d = [mv(2, 1), mv(3, 2), mv(4, 3), mv(1, 4)];
+            const v0 = cfg(h);
+            const restore = failWiringOrdinals({ [U(4)]: [1], [U(2)]: [2] }, per, id => {
+                if (id === U(2)) {
+                    gone = true;
+                }
+            });
+            await rejects(() => h.registry.reconcile(d, false), ErrorCode.internal);
+            restore();
+            gone = false;
+            assert.ok(!treeIds(h).includes(U(4)), "I4 was withdrawn (closed)");
+            assert.ok(cfg(h) > v0, "a close succeeded, so ConfigurationVersion must be bumped");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("ADV11 a rekey whose wiring AND restore wiring both fail is reported as unwired, and the next attach re-wires it", async () => {
+        const per = await probeWiring();
+        const h = await harness();
+        try {
+            await h.registry.reconcile([1, 2].map(id => spec(id, Role.onOffLight)), false);
+            const d = [mv(5, 1), spec(2, Role.onOffLight)];
+            const restore = failWiringOrdinals({ [U(1)]: [1, 2] }, per);
+            await h.registry.reconcile(d, false);
+            restore();
+            const entry = h.registry.failedEndpoints().find(f => f.publishedAs === U(1))!;
+            assert.deepEqual([entry.stage, entry.live], ["rekey", true]);
+            assert.match(entry.reason, /command watcher is not wired/);
+            assert.match(entry.reason, /failed to re-key/, "and keeps the reason the rekey failed");
+            await h.registry.reconcile(d, false);
+            assert.deepEqual(h.registry.failedEndpoints(), []);
+            h.commands.length = 0;
+            await partOf(h, U(1)).act(agent => agent.get(OnOffLighting).on());
+            await partOf(h, U(1)).act(agent => agent.get(OnOffLighting).off());
+            assert.deepEqual(h.commands.map(c => c.indigoDeviceId), [5, 5]);
         } finally {
             await h.close();
         }

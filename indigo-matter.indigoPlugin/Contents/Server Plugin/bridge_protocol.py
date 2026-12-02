@@ -125,6 +125,26 @@ COUNTDOWN_LOST_REASON = "countdown_lost_on_restart"
 #: ``bridge-node/src/protocol.ts`` (a test pins the pair).
 STATE_NOT_APPLIED_PHRASE = "the endpoint is live, but its exported state could not be applied"
 
+#: #379 — the prefix of the ``warnings`` entry an OLD plugin (one that does not read
+#: ``failedEndpoints``) is given for each device an attach could not export. Must equal
+#: ``FAILED_ENDPOINT_WARNING_PREFIX`` in ``bridge-node/src/protocol.ts`` (a test pins the pair).
+FAILED_ENDPOINT_WARNING_PREFIX = "export failed for device"
+
+#: #379 — ``StatusReport.failedEndpoints`` (additive, ``protocolVersion`` stays 2).
+KEY_FAILED_ENDPOINTS = "failedEndpoints"
+
+#: #379 — the closed set of ``FailedEndpoint.stage`` values. Must equal ``FAILURE_STAGES``
+#: in ``bridge-node/src/protocol.ts`` (``FailureStage``).
+STAGE_CREATE = "create"
+STAGE_STATE = "state"
+STAGE_UPDATE = "update"
+STAGE_RECREATE = "recreate"
+STAGE_REKEY = "rekey"
+STAGE_REMOVE = "remove"
+FAILURE_STAGES = frozenset({
+    STAGE_CREATE, STAGE_STATE, STAGE_UPDATE, STAGE_RECREATE, STAGE_REKEY, STAGE_REMOVE,
+})
+
 ERROR_CODES = frozenset({
     ERR_UNKNOWN_COMMAND, ERR_MALFORMED_ARGS, ERR_VERSION_MISMATCH, ERR_NOT_ATTACHED,
     ERR_UNKNOWN_DEVICE, ERR_UNKNOWN_ROLE, ERR_ROLE_CHANGE, ERR_MASS_REMOVAL_REFUSED,
@@ -533,6 +553,29 @@ class SessionHygiene:
 
 
 @dataclass
+class FailedEndpoint:
+    """One operation an attach reconcile could not (fully) apply (§4.3, issue #379).
+
+    The entry is about one accessory IDENTITY: ``published_as``, ``label`` and ``role``
+    describe it, and ``indigo_device_id`` is the device the plugin asked for it under (a
+    device can have several entries). ``live`` says whether the node still PUBLISHES that
+    identity, under any device; whether a given DEVICE has an endpoint is read from
+    ``StatusReport.endpoints``, never from ``live``. ``stage`` is normally one of the
+    ``STAGE_*`` values; ``stage_known`` is False for any other string (a newer node may add
+    stages), which is kept rather than dropped because the failure is real.
+    """
+    indigo_device_id: int
+    label: str
+    role: str
+    published_as: str
+    stage: str
+    live: bool
+    code: str
+    reason: str
+    stage_known: bool = True
+
+
+@dataclass
 class StatusReport:
     """The result of ``attach``/``get_status``/``rebuild_endpoint_map`` (§4.3)."""
     commissioned: bool
@@ -562,6 +605,18 @@ class StatusReport:
     #: from an older node — which never sends this field — parses as
     #: ``checked=False``: it never looked, which is "unknown", never "healthy".
     session_hygiene: SessionHygiene = field(default_factory=SessionHygiene)
+    #: §4.3, issue #379 — operations the last reconcile could not apply, one per
+    #: accessory identity. Additive since bridge-node 0.19.0 with no ``protocolVersion``
+    #: bump. An empty list is only "nothing failed" when ``failed_endpoints_sent`` is true
+    #: and ``failed_endpoints_unreadable`` is 0: an older node never sends the key and so
+    #: never looked.
+    failed_endpoints: list = field(default_factory=list)
+    #: False ONLY when the key was absent (an older node). A present value that is not a
+    #: list (dict, string, number, null) is ``True`` with ``failed_endpoints_unreadable >= 1``.
+    failed_endpoints_sent: bool = False
+    #: Entries that arrived but could not be read (no int ``indigoDeviceId``, or no
+    #: real bool ``live``). Counted, never dropped silently and never guessed at.
+    failed_endpoints_unreadable: int = 0
 
 
 @dataclass
@@ -673,9 +728,52 @@ def parse_fabrics(data: Any) -> list:
             if fabric is not None]
 
 
+def _parse_failed_endpoint(item: Any) -> Optional[FailedEndpoint]:
+    """One §4.3 ``FailedEndpoint``, tolerantly — ``None`` when it cannot be trusted.
+
+    ``indigoDeviceId`` must be a real int and ``live`` a real bool: ``live`` says
+    whether the node still publishes that accessory identity, so a missing or mistyped one is never
+    defaulted (``bool("false")`` is True).
+    """
+    if not isinstance(item, dict):
+        return None
+    device_id = item.get(ARG_INDIGO_DEVICE_ID)
+    live = item.get("live")
+    if isinstance(device_id, bool) or not isinstance(device_id, int) or not isinstance(live, bool):
+        return None
+    return FailedEndpoint(
+        indigo_device_id=device_id,
+        label=str(item.get("label", "") or ""),
+        role=str(item.get("role", "") or ""),
+        published_as=str(item.get(ARG_PUBLISHED_AS, "") or ""),
+        stage=str(item.get("stage", "") or ""),
+        live=live,
+        code=str(item.get("code", "") or ""),
+        reason=str(item.get(KEY_REASON, "") or ""),
+        stage_known=item.get("stage") in FAILURE_STAGES,
+    )
+
+
+def parse_failed_endpoints(data: Any) -> tuple:
+    """Normalise a PRESENT ``failedEndpoints`` value to ``(entries, sent, unreadable_count)``.
+
+    A value that is not a list cannot be read at all: it is ``sent`` and counts as one
+    unreadable item, never as "an older node that did not send the key" (that case is the
+    key being absent, decided by :func:`parse_status`).
+    """
+    if not isinstance(data, list):
+        return [], True, 1
+    entries = [_parse_failed_endpoint(item) for item in data]
+    return [e for e in entries if e is not None], True, sum(1 for e in entries if e is None)
+
+
 def parse_status(result: Any) -> StatusReport:
     """Normalise a ``StatusReport`` payload (§4.3)."""
     data = result or {}
+    if KEY_FAILED_ENDPOINTS in data:
+        failed, failed_sent, failed_unreadable = parse_failed_endpoints(data[KEY_FAILED_ENDPOINTS])
+    else:
+        failed, failed_sent, failed_unreadable = [], False, 0
     return StatusReport(
         commissioned=bool(data.get("commissioned", False)),
         fabrics=parse_fabrics(data.get("fabrics")),
@@ -694,6 +792,9 @@ def parse_status(result: Any) -> StatusReport:
         warnings=[str(item) for item in (data.get("warnings") or [])],
         subscription_churn=parse_subscription_churn(data.get("subscriptionChurn")),
         session_hygiene=parse_session_hygiene(data.get("sessionHygiene")),
+        failed_endpoints=failed,
+        failed_endpoints_sent=failed_sent,
+        failed_endpoints_unreadable=failed_unreadable,
     )
 
 
