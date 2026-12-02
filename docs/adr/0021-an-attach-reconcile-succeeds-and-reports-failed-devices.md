@@ -95,37 +95,60 @@ failed, and needs no protocol version bump that would halt export on every insta
 * `ConfigurationVersion` is bumped once if any add or close succeeded, whatever else failed.
 
 **Plugin-side handling (plugin 2026.40.0, issue #379 part 2).** The plugin reads the list after every
-attach and status poll and acts on it, only when the key was SENT (an absent key is "unknown"):
+attach and status poll and acts on it, only when the key was SENT (an absent key is "unknown", never "none
+failed"; a value that is not a list at all is unknown too):
 
-* **Warn once per identity.** One WARNING per failed `publishedAs`, naming the Indigo device (name and
-  id), what failed at that `stage`, whether the accessory is still in the ecosystems (`live`) and the node's
-  `reason`. Latched on `(stage, live)`: a standing failure is said once, a change is said again. The latch
-  survives a reconnect (a bouncing socket must not repeat it) and starts empty each plugin run. An entry
-  that could not be parsed is counted and said once. When an identity leaves the list, "exported again" is
-  logged only if the device now has an endpoint in `endpoints`; otherwise it was un-exported and the latch
-  is dropped silently. The node's own prefixed `warnings` are not repeated when the list was sent.
-* **Retry rule.** A device with a failure entry and no endpoint cannot take `set_state`, so a state change
-  for it sends a full `upsert_endpoint` instead, at most once per device per 60 seconds and one in flight,
-  and reads `get_status` back (the upsert answers only an endpoint number). A device whose failure is
-  `live: true` and has an endpoint keeps receiving `set_state`.
+* **Warn once per identity.** One WARNING per failed `publishedAs`, naming the Indigo device (its Indigo
+  name, else the node's label, else "unnamed device", and its id), what failed at that `stage`, whether the
+  accessory is still in the ecosystems (`live`) and the node's `reason`. Latched on `(stage, live)`: a
+  standing failure is said once, a change is said again. The latch survives a reconnect (a bouncing socket
+  must not repeat it), is cleared when the node stops sending the list, and starts empty each plugin run.
+  Entries that could not be read are counted and said once per count. When an identity leaves the list: a
+  `remove` entry logs that the accessory has now been removed from the ecosystems; any other logs "exported
+  again" only if the device now has an endpoint in `endpoints`; otherwise it was un-exported and the latch
+  is dropped silently.
+* **Node warnings.** The node's own prefixed `warnings` are hidden only when the plugin fully handled the
+  list and no entry was unreadable; if the handler fails (one latched warning, health becomes unknown) or
+  entries could not be read, the node's text is kept because it is then the only report.
+* **Retry rule.** A device whose entry is `create` or `recreate` and which has no endpoint cannot take
+  `set_state` (a `rekey` entry is never retried: the node refuses a plain upsert for it and records
+  nothing). A state change for it sends a full `upsert_endpoint` instead, at most once per device per 60
+  seconds and one in flight, and reads `get_status` back (the upsert answers only an endpoint number). A
+  change dropped by that limit is not lost: the status poll sends exactly one retry, built from the current
+  state, once the 60 seconds have passed. A device that never changes is also retried from the poll every 5
+  minutes (gentler, because nothing asked for it and a permanent failure would otherwise cost a create
+  attempt per minute for ever). A retry failure is a WARNING once per device and error code unless it is the
+  node's own recorded `internal` failure (debug). After any successful `upsert_endpoint` or
+  `remove_endpoint` the local snapshot is updated at once. A device whose failure is `live: true` and has
+  an endpoint keeps receiving `set_state`.
 * **Debt rule.** The outstanding un-export debt (`replace_all`) is not discharged while the status lists a
-  `remove`-stage entry, because that accessory is still published; the plugin warns with the count, keeps
-  the debt (so the next attach carries `replace_all` again) and, in the attach-handler path, keeps the client
-  and agent running.
-* **Callers that report success.** A migrate checks that its new identity and device have no entry before
-  confirming; the failure is logged and the dialog says it was saved but not applied.
-* **Two health states, final under ADR-0007.** `matterBridgeHealth` gains `exportFailures` (Integer count,
-  `-1` with uiValue "unknown" when the node did not send the list or health is unknown, never 0) and
-  `exportFailuresDetail` (failed device names, bounded, empty when none). The export dialog marks a
-  failed row from the same in-memory snapshot.
-* **Refused-attach texts** say a node is older than 0.19.0 only when its hello version proves it.
+  `remove` entry (that accessory is still published) or cannot be confirmed (unreadable entries, a list
+  that is not a list, or an unknown stage, which could be a removal). The plugin warns, keeps the debt and,
+  in the attach-handler path, keeps the client and agent running. While connected the status poll re-sends
+  the attach carrying `replace_all` (with the normal spec list) every 5 minutes, one in flight, through the
+  same handler; every reconnect carries it too. The mid-session un-export path names the stuck accessories,
+  keeps the debt, and closes as before; the debt is tried again at the next attach.
+* **Callers that report success.** A migrate counts only `rekey`, `create`, `recreate` and `remove` entries
+  for its device or new identity as "not applied"; an `update` or `state` entry means the re-key stayed
+  applied and gives a separate warning; a list that was sent but not fully readable (or an unknown stage)
+  answers "saved, but whether the bridge node applied it is unknown". An older node keeps the old
+  behaviour.
+* **Two health states, final under ADR-0007.** `matterBridgeHealth` gains `exportFailures` (Integer: the
+  accessories the node could not build, update, re-key or remove, plus failure reports the plugin could not
+  read; `-1` with uiValue "unknown", rather than 0, when the node did not send a readable list or health is
+  unknown) and `exportFailuresDetail` (failed accessory labels, bounded, empty when none or unknown). The
+  export dialog marks an exported device's row from the same in-memory snapshot, which is dropped whenever
+  the client goes away or health is marked unknown.
+* **Refused-attach texts** say a node is older than 0.19.0 only when its hello version proves it (a
+  `0.19.0` pre-release is not older), point at the Install/update menu only when the pinned version carries
+  the fix, and mention partial application only for refusals that can be a mid-reconcile stop (`internal`).
 
 ### Consequences
 
 * Good, because the plugin stays attached and the other devices keep receiving state.
 * Good, because the failure is named, structured and attributed to the right identity, and old plugins
   still see a warning.
-* Bad, because an old plugin (plugin 2026.39.11 until the plugin-side handling ships) sees every attach
+* Bad, because an old plugin (plugin 2026.39.11 and earlier) sees every attach
   as a success: under `replace_all` a `remove`-stage failure leaves the endpoint published while the
   plugin clears its un-export debt (and stops the node, so the memory-only warning is never read), and a
   `rekey`-stage failure leaves the identity driven by the old device while the plugin confirms the

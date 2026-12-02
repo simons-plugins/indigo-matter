@@ -2427,7 +2427,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         except Exception as exc:  # pylint: disable=broad-except
             # refresh failure must not block startComm
             # WARNING, not debug (issue #288 review finding E): since #288 a
-            # failure here can mean ten of matterBridgeHealth's twelve states
+            # failure here can mean twelve of matterBridgeHealth's fourteen states
             # are missing — Indigo silently discards a write to an undeclared
             # key, so the shared `_write_health_state` call stalls (including
             # `subscriptionHealth` itself) until the device is next restarted

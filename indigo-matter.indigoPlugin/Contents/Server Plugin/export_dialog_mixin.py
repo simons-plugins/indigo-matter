@@ -345,7 +345,8 @@ class ExportDialogMixin:
         try:
             ids = self.export_bridge.export_failed_device_ids()
             return ids if isinstance(ids, (set, frozenset)) else frozenset()
-        except Exception:  # pylint: disable=broad-except
+        except Exception as exc:  # pylint: disable=broad-except
+            self.logger.debug("export problem markers unavailable (%s)", exc)
             return frozenset()
 
     @degrades_to_list_error
@@ -406,7 +407,10 @@ class ExportDialogMixin:
                     continue
                 if is_exported and dev.id in failed:
                     # #379: the node could not build/update this one. A snapshot read, no I/O.
-                    row = (row[0], f"{row[1]} — export failed, see log")
+                    # Only EXPORTED rows are marked: a failure for a device that is no longer in
+                    # the export list (typically a `remove`-stage entry after an un-export) has no
+                    # row to mark, and the log and the health device carry it instead.
+                    row = (row[0], f"{row[1]} — export problem, see log")
                 (exported_rows if is_exported else other_rows).append(row)
             except Exception as exc:  # pylint: disable=broad-except
                 self._log_row_failure(exc, first=not failures)

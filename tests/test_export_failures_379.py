@@ -45,10 +45,6 @@ def status(failed=None, *, endpoints=(), warnings=(), unreadable=None):
     return bridge_protocol.parse_status(payload)
 
 
-def count_said(logger, fragment: str) -> int:
-    return sum(1 for text in (warnings_of(logger),) for _ in range(text.count(fragment)))
-
-
 @pytest.fixture
 def h(bridge_mod, mock_logger, devices):
     harness = Harness(bridge_mod, mock_logger, devices,
@@ -145,23 +141,41 @@ class TestOlderNode:
 class TestPrefixedWarningsAreHiddenOnlyWhenSent:
     PREFIXED = f"{bridge_protocol.FAILED_ENDPOINT_WARNING_PREFIX} 102 (Hall Dimmer) at stage create: boom"
 
+    @staticmethod
+    def _both(h, st):
+        """Callers run the failure handler first, then the node-warning report (A3)."""
+        h.bridge._apply_export_failures(st)
+        h.bridge._report_node_warnings(st)
+
     def test_hidden_when_the_list_was_sent_but_other_warnings_still_say(self, h, mock_logger):
-        h.bridge._report_node_warnings(
-            status([failure()], warnings=[self.PREFIXED, "could not write the endpoint map"]))
+        self._both(h, status([failure()], warnings=[self.PREFIXED, "could not write the endpoint map"]))
         said = warnings_of(mock_logger)
         assert "could not write the endpoint map" in said
         assert self.PREFIXED not in said
 
     def test_a_failure_clearing_does_not_re_announce_a_standing_other_warning(self, h, mock_logger):
         other = "could not write the endpoint map"
-        h.bridge._report_node_warnings(status([failure()], warnings=[self.PREFIXED, other]))
-        h.bridge._report_node_warnings(status([], warnings=[other]))
+        self._both(h, status([failure()], warnings=[self.PREFIXED, other]))
+        self._both(h, status([], warnings=[other]))
         assert warnings_of(mock_logger).count(other) == 1
 
-    def test_only_prefixed_warnings_means_nothing_is_said_and_the_latch_empties(self, h, mock_logger):
-        h.bridge._report_node_warnings(status([failure()], warnings=[self.PREFIXED]))
-        assert warnings_of(mock_logger) == ""
+    def test_only_prefixed_warnings_means_the_node_text_is_not_repeated_and_the_latch_empties(
+            self, h, mock_logger):
+        self._both(h, status([failure()], warnings=[self.PREFIXED]))
+        assert "the bridge node reports" not in warnings_of(mock_logger)
         assert h.bridge._node_warnings == frozenset()
+
+    def test_kept_when_some_entries_could_not_be_read(self, h, mock_logger):
+        """The node's own text is then the only thing naming the unreadable failure."""
+        self._both(h, status([failure()], warnings=[self.PREFIXED], unreadable={"nonsense": 1}))
+        assert self.PREFIXED in warnings_of(mock_logger)
+
+    def test_kept_when_the_failure_handler_itself_crashed(self, h, mock_logger, monkeypatch):
+        monkeypatch.setattr(h.bridge, "_failure_text", lambda entry: 1 / 0)
+        self._both(h, status([failure()], warnings=[self.PREFIXED]))
+        said = warnings_of(mock_logger)
+        assert self.PREFIXED in said, "a handler crash must not hide the only report of the failure"
+        assert "could not process the bridge node's export failure report" in said
 
 
 class TestGoldenFrames:
@@ -185,20 +199,70 @@ class TestGoldenFrames:
 
 
 class TestNeverRaises:
-    @pytest.mark.parametrize("junk", [
-        None, object(), SimpleNamespace(),
-        SimpleNamespace(failed_endpoints_sent=True),
-        SimpleNamespace(failed_endpoints_sent=True, failed_endpoints=[object(), 5, None],
-                        endpoints=None, failed_endpoints_unreadable="x"),
-        SimpleNamespace(failed_endpoints_sent=True, failed_endpoints=7, endpoints=7),
+    @pytest.mark.parametrize("junk,expected", [
+        (None, 0),                                              # nothing observed: untouched
+        (object(), -1),                                         # key not sent: older node
+        (SimpleNamespace(), -1),
+        (SimpleNamespace(failed_endpoints_sent=True), 0),       # sent, empty: a real zero
+        (SimpleNamespace(failed_endpoints_sent=True, failed_endpoints=[object(), None],
+                         endpoints=[], failed_endpoints_unreadable=0), 2),   # counted, not dropped
+        (SimpleNamespace(failed_endpoints_sent=True, failed_endpoints=[object(), 5, None],
+                         endpoints=None, failed_endpoints_unreadable=1), 4),
     ])
-    def test_garbage_status_is_absorbed(self, h, junk):
-        h.bridge._apply_export_failures(junk)        # must not raise
+    def test_garbage_is_absorbed_and_the_outcome_is_pinned(self, h, junk, expected):
+        """Garbage entries are unreadable reports, counted in the number (never dropped to
+        flatter it); a missing key is unknown; nothing raises."""
+        h.bridge._on_attached(status([]))
+        h.bridge._apply_export_failures(junk)
+        assert h.health_devices[0].states["exportFailures"] == expected
+        assert h.health_devices[0].discarded == []
 
-    def test_a_failing_health_device_does_not_stop_the_warning(self, h, mock_logger):
-        h.health_device_fail = True
+    @pytest.mark.parametrize("junk", [
+        SimpleNamespace(failed_endpoints_sent=True, failed_endpoints=7, endpoints=7),
+        SimpleNamespace(failed_endpoints_sent=True, failed_endpoints=[], endpoints=7),
+    ])
+    def test_garbage_that_breaks_the_handler_is_said_and_reads_as_unknown(self, h, mock_logger, junk):
+        """A swallowed exception must not be silent (A3): one warning per streak, health unknown,
+        snapshot not current."""
         h.bridge._on_attached(status([failure()]))
+        assert h.health_devices[0].states["exportFailures"] == 1
+        assert h.bridge._apply_export_failures(junk) is False
+        assert h.bridge._apply_export_failures(junk) is False
+        assert warnings_of(mock_logger).count("could not process the bridge node's export failure report") == 1
+        assert h.health_devices[0].states["exportFailures"] == -1
+        assert h.bridge.failure_report_state() == "incomplete"
+        assert h.bridge.export_failed_device_ids() == frozenset()
+
+    @pytest.mark.parametrize("how", ["write_fails", "health_method_raises"])
+    def test_a_failing_health_device_cannot_sink_the_debt_rule_or_the_warning(
+            self, bridge_mod, mock_logger, devices, monkeypatch, how):
+        """The attach path must survive the health device failing INSIDE the failure handler:
+        the un-export debt is still kept (the verdict comes from the status, not the device) and
+        the failure is still said."""
+        from fakes import FakeHealthDevice
+        harness = Harness(bridge_mod, mock_logger, devices, [])
+        harness.start()
+        dev = FakeHealthDevice(9000)
+        harness.health_devices.append(dev)
+        devices.add(dev)
+        if how == "write_fails":
+            dev.fail_writes = True
+        else:
+            monkeypatch.setattr(harness.bridge._health, "_apply_export_failures",
+                                lambda *a, **k: 1 / 0)
+        harness.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] = 2
+        harness.bridge._on_attached(status([failure(101, stage="remove", live=True)]),
+                                    carried_replace_all=True)
+        assert harness.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] == 2
         assert "export problem" in warnings_of(mock_logger)
+        assert "NOT finished" in warnings_of(mock_logger)
+
+    def test_the_handler_warning_re_arms_after_a_good_report(self, h, mock_logger):
+        junk = SimpleNamespace(failed_endpoints_sent=True, failed_endpoints=[], endpoints=7)
+        h.bridge._apply_export_failures(junk)
+        h.bridge._apply_export_failures(status([]))
+        h.bridge._apply_export_failures(junk)
+        assert warnings_of(mock_logger).count("could not process the bridge node's export failure report") == 2
 
 
 class TestStatePushAndRetry:
@@ -210,6 +274,7 @@ class TestStatePushAndRetry:
         return h.bridge._now
 
     def _change(self, h, level):
+        h.devices[102].brightness = level            # what a spec built NOW reads
         h.bridge.device_updated(DimmerDevice(102, "Hall Dimmer", onState=True, brightness=40),
                                 DimmerDevice(102, "Hall Dimmer", onState=True, brightness=level))
 
@@ -259,13 +324,95 @@ class TestStatePushAndRetry:
         assert "is exported again" in infos_of(mock_logger)
         assert h.bridge.failures_for(device_id=102) == []
 
-    def test_a_failed_retry_is_quiet_and_does_not_clear_the_failure(self, h, mock_logger):
+    def test_a_failed_retry_does_not_clear_the_failure(self, h):
         self._failed_no_endpoint(h)
         h.client.fail["upsert_endpoint"] = RuntimeError("still cannot build")
+        self._change(h, 90)
+        assert h.bridge.failures_for(device_id=102)
+
+    def test_a_node_recorded_internal_failure_is_debug_only(self, h, mock_logger):
+        self._failed_no_endpoint(h)
+        h.client.fail["upsert_endpoint"] = bridge_protocol.BridgeProtocolError(
+            bridge_protocol.ERR_INTERNAL, "aggregator.add failed")
         before = warnings_of(mock_logger)
         self._change(h, 90)
         assert warnings_of(mock_logger) == before
-        assert h.bridge.failures_for(device_id=102)
+
+    def test_any_other_retry_failure_is_a_warning_once_per_device_and_code(self, h, mock_logger):
+        clock = self._failed_no_endpoint(h)
+        h.client.fail["upsert_endpoint"] = ConnectionError("socket died")
+        self._change(h, 90)
+        clock.advance(61)
+        self._change(h, 91)
+        said = warnings_of(mock_logger)
+        assert said.count("retrying the export of device 102 failed") == 1
+        assert "ConnectionError" in said
+        clock.advance(61)
+        h.client.fail["upsert_endpoint"] = bridge_protocol.BridgeProtocolError(
+            bridge_protocol.ERR_ROLE_CHANGE, "refused")
+        self._change(h, 92)
+        assert warnings_of(mock_logger).count("retrying the export of device 102 failed") == 2
+
+    def test_a_rekey_entry_under_a_device_with_no_endpoint_is_not_retried(self, h):
+        """The node refuses a plain upsert for it (role_change) and records nothing."""
+        h.bridge._now = Clock()
+        h.client.status = status([failure(stage="rekey", live=True)], endpoints=[101])
+        h.bridge._apply_export_failures(h.client.status)
+        self._change(h, 90)
+        assert "upsert_endpoint" not in h.client.names()
+
+    def test_a_recreate_entry_is_retried(self, h):
+        h.bridge._now = Clock()
+        h.client.status = status([failure(stage="recreate")], endpoints=[101])
+        h.bridge._apply_export_failures(h.client.status)
+        self._change(h, 90)
+        assert h.client.names().count("upsert_endpoint") == 1
+
+    def test_a_resave_that_succeeds_ends_the_gate_at_once(self, h):
+        """A5: after `upsert()` lands the device HAS an endpoint, so the next change is a plain
+        set_state, not swallowed until the next poll."""
+        h.bridge._now = Clock()
+        h.client.status = status([failure()], endpoints=[101])
+        h.bridge._apply_export_failures(h.client.status)
+        h.bridge.upsert(102)
+        assert h.bridge.failures_for(device_id=102) == []
+        self._change(h, 90)
+        assert h.client.only("set_state") == ("set_state", 102, {"level": 90})
+
+    def test_a_successful_remove_drops_the_devices_entries(self, h):
+        h.bridge._apply_export_failures(status([failure()], endpoints=[]))
+        h.bridge.remove(102)
+        assert h.bridge.failures_for(device_id=102) == []
+
+    def test_a_change_during_an_in_flight_retry_still_reaches_the_node(self, h):
+        """A5: the retry's spec was built before the change; a second, fresh upsert follows."""
+        self._failed_no_endpoint(h)
+        orig = h.client.upsert_endpoint
+        seen = []
+
+        async def during(spec, timeout=None):
+            if not seen:
+                seen.append(1)
+                self._change(h, 91)          # lands while the first retry is in flight
+            return await orig(spec)
+
+        h.client.upsert_endpoint = during
+        self._change(h, 90)
+        upserts = [c for c in h.client.calls if c[0] == "upsert_endpoint"]
+        assert len(upserts) == 2
+        assert upserts[-1][1].states.get("level") == 91, "the final state is what the node gets last"
+
+    def test_a_change_while_rate_limited_is_carried_by_the_next_retrys_fresh_spec(self, h):
+        clock = self._failed_no_endpoint(h)
+        h.client.fail["upsert_endpoint"] = ConnectionError("down")
+        self._change(h, 90)
+        clock.advance(10)
+        self._change(h, 95)                                  # rate limited, swallowed
+        clock.advance(60)
+        h.client.fail.pop("upsert_endpoint")
+        self._change(h, 96)
+        last = [c for c in h.client.calls if c[0] == "upsert_endpoint"][-1]
+        assert last[1].states.get("level") == 96
 
 
 class TestReplaceAllDebt:
@@ -369,13 +516,49 @@ class TestRefusedAttachTexts:
     def _with_node(self, h, version):
         h.client.hello = SimpleNamespace(bridge_version=version)
 
-    def test_an_older_node_is_named_in_the_part_way_text(self, h, mock_logger):
+    PART_WAY = (bridge_protocol.ERR_INTERNAL,
+                f"device 7: {bridge_protocol.STATE_NOT_APPLIED_PHRASE} and it may show stale state")
+
+    def test_an_older_node_is_named_without_a_useless_menu_pointer_while_the_pin_is_older(
+            self, h, mock_logger):
+        """The pin is 0.18.0: the install menu would reinstall the same version."""
         self._with_node(h, "0.18.0")
-        h.bridge._on_attach_refused(
-            bridge_protocol.ERR_INTERNAL,
-            f"device 7: {bridge_protocol.STATE_NOT_APPLIED_PHRASE} and it may show stale state")
+        h.bridge._on_attach_refused(*self.PART_WAY)
         said = errors_of(mock_logger)
-        assert "older release" in said and "0.18.0" in said and "Install/update the Matter bridge" in said
+        assert "0.18.0" in said and "stop at the first device they cannot build" in said
+        assert "not available yet" in said
+        assert "Install/update the Matter bridge" not in said
+
+    def test_the_menu_is_offered_once_the_pin_reaches_the_fix(self, h, mock_logger, monkeypatch):
+        import bridge_agent
+        monkeypatch.setattr(bridge_agent, "DEFAULT_INSTALL_SPEC", "indigo-matter-bridge@0.19.0")
+        self._with_node(h, "0.18.0")
+        h.bridge._on_attach_refused(*self.PART_WAY)
+        said = errors_of(mock_logger)
+        assert "Install/update the Matter bridge" in said and "not available yet" not in said
+
+    def test_a_prerelease_of_the_fixed_version_is_not_called_older(self, h, mock_logger):
+        self._with_node(h, "0.19.0-rc.1")
+        h.bridge._on_attach_refused(*self.PART_WAY)
+        assert "stop at the first device" not in errors_of(mock_logger)
+
+    @pytest.mark.parametrize("code", [bridge_protocol.ERR_MALFORMED_ARGS,
+                                      bridge_protocol.ERR_VERSION_MISMATCH,
+                                      "mass_removal_refused"])
+    def test_a_pre_mutation_refusal_says_nothing_about_partial_application(
+            self, h, mock_logger, code):
+        self._with_node(h, "0.18.0")
+        h.bridge._on_attach_refused(code, "duplicate publishedAs")
+        said = errors_of(mock_logger)
+        assert "partly applied" not in said and "stop at the first device" not in said
+        assert "No state updates reach your ecosystems until this is fixed" in said
+
+    def test_an_internal_refusal_keeps_the_true_half_of_the_old_message(self, h, mock_logger):
+        self._with_node(h, "0.18.0")
+        h.bridge._on_attach_refused(bridge_protocol.ERR_INTERNAL, "boom")
+        said = errors_of(mock_logger)
+        assert "partly applied" in said
+        assert "No state updates reach your ecosystems until this is fixed" in said
 
     def test_a_current_node_is_not_called_older(self, h, mock_logger):
         self._with_node(h, "0.19.0")
@@ -404,7 +587,7 @@ class TestRefusedAttachTexts:
 
 
 class TestExportDialogMarker:
-    def test_a_failed_device_row_is_marked_and_others_are_not(self, h):
+    def test_the_failed_device_ids_are_exposed_for_the_row_marker(self, h):
         h.bridge._apply_export_failures(status([failure(102)]))
         assert h.bridge.export_failed_device_ids() == frozenset({102})
 
@@ -412,3 +595,437 @@ class TestExportDialogMarker:
         h.bridge._apply_export_failures(status([failure(102)]))
         h.bridge._apply_export_failures(status(None))
         assert h.bridge.export_failed_device_ids() == frozenset()
+
+
+class TestDebtUnconfirmable:
+    """A1: "no remove entry" proves nothing when entries could not be read or are of an unknown kind."""
+
+    def _debt(self, bridge_mod, mock_logger, devices):
+        harness = Harness(bridge_mod, mock_logger, devices, [])
+        harness.start()
+        harness.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] = 2
+        return harness
+
+    @pytest.mark.parametrize("st", [
+        # a remove entry whose `live` is not a bool: it is unreadable, so not a "remove" entry at all
+        status([], unreadable={"indigoDeviceId": 102, "stage": "remove", "live": "no"}),
+        status([failure(stage="teleport")]),
+        bridge_protocol.parse_status({"commissioned": True, "failedEndpoints": "boom"}),
+    ])
+    def test_an_attach_that_cannot_confirm_the_removals_keeps_the_debt(
+            self, bridge_mod, mock_logger, devices, st):
+        h = self._debt(bridge_mod, mock_logger, devices)
+        h.bridge._on_attached(st, carried_replace_all=True)
+        assert h.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] == 2
+        assert "NOT finished" in warnings_of(mock_logger) and "could not confirm" in warnings_of(mock_logger)
+        assert h.client.closed is False
+
+    def test_the_mid_session_un_export_also_keeps_the_debt_when_it_cannot_confirm(
+            self, bridge_mod, mock_logger, devices):
+        h = Harness(bridge_mod, mock_logger, devices, [ExportEntry(101, "onOffLight")])
+        client = h.start()
+        client.status = status([], unreadable={"nonsense": 1})
+        h.store.remove(101)
+        h.bridge.exports_changed()
+        assert h.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] == 1
+        assert "could not confirm" in warnings_of(mock_logger)
+
+    def test_the_mid_session_un_export_names_the_stuck_accessories_before_closing(
+            self, bridge_mod, mock_logger, devices):
+        """A7."""
+        h = Harness(bridge_mod, mock_logger, devices, [ExportEntry(101, "onOffLight")])
+        client = h.start()
+        client.status = status([failure(101, stage="remove", live=True, label="Study Plug")])
+        h.store.remove(101)
+        h.bridge.exports_changed()
+        said = warnings_of(mock_logger)
+        assert '"Study Plug" (Indigo device 101)' in said and "could not be removed" in said
+        assert said.index("export problem") < said.index("NOT finished")
+
+
+class TestStuckUnExportRetry:
+    """A2: a stuck un-export is re-sent from the poll while attached."""
+
+    def _stuck(self, bridge_mod, mock_logger, devices):
+        h = Harness(bridge_mod, mock_logger, devices, [ExportEntry(101, "onOffLight")])
+        h.start()
+        h.bridge._now = Clock()
+        h.client.attached = True
+        h.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] = 2
+        h.bridge._on_attached(status([failure(101, stage="remove", live=True)], endpoints=[101]),
+                              carried_replace_all=True)
+        assert h.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] == 2
+        return h
+
+    def test_the_poll_re_sends_a_replace_all_attach_with_the_normal_specs(
+            self, bridge_mod, mock_logger, devices):
+        h = self._stuck(bridge_mod, mock_logger, devices)
+        h.client.status = status([], endpoints=[101])           # the node can remove it now
+        h.bridge.health_tick()
+        _name, endpoints, replace_all = h.client.only("attach")
+        assert replace_all is True
+        assert [spec.indigo_device_id for spec in endpoints] == [101], "the store is not empty"
+        assert h.client.attach_timeouts[-1] >= bridge_mod.attach_timeout_for(2)
+        assert bridge_mod.PREF_PENDING_REPLACE_ALL not in h.prefs, "routed through _on_attached"
+        assert h.client.closed is False, "the store is non-empty, so the client stays"
+
+    def test_it_is_rate_limited_and_stops_once_discharged(self, bridge_mod, mock_logger, devices):
+        h = self._stuck(bridge_mod, mock_logger, devices)
+        h.client.status = status([failure(101, stage="remove", live=True)], endpoints=[101])
+        h.bridge.health_tick()
+        h.bridge.health_tick()
+        assert h.client.names().count("attach") == 1, "still stuck, but not again inside the interval"
+        h.bridge._now.advance(bridge_mod.UN_EXPORT_RETRY_INTERVAL + 1)
+        h.client.status = status([], endpoints=[101])
+        h.bridge.health_tick()
+        assert h.client.names().count("attach") == 2
+        h.bridge._now.advance(10 * bridge_mod.UN_EXPORT_RETRY_INTERVAL)
+        h.bridge.health_tick()
+        assert h.client.names().count("attach") == 2, "discharged: no more retries"
+
+    def test_no_debt_no_retry(self, bridge_mod, mock_logger, devices):
+        h = Harness(bridge_mod, mock_logger, devices, [ExportEntry(101, "onOffLight")])
+        h.start()
+        h.client.status = status([], endpoints=[101])
+        h.bridge.health_tick()
+        assert "attach" not in h.client.names()
+
+    def test_the_warning_says_what_really_happens(self, bridge_mod, mock_logger, devices):
+        h = self._stuck(bridge_mod, mock_logger, devices)
+        said = warnings_of(mock_logger)
+        assert "about every 5 minutes" in said and "at every reconnect" in said
+        assert "next time you export a device" not in said
+
+
+class TestSnapshotLifetime:
+    def test_marking_health_unknown_drops_the_snapshot_but_not_the_latch(self, h, mock_logger):
+        h.bridge._on_attached(status([failure()]))
+        assert h.bridge.export_failed_device_ids() == frozenset({102})
+        h.bridge._health._mark_health_unknown()
+        assert h.bridge.export_failed_device_ids() == frozenset()
+        assert h.bridge.failure_report_state() == "unsent"
+        h.bridge._on_attached(status([failure()]))          # the node comes back, same failure
+        assert warnings_of(mock_logger).count("export problem") == 1
+
+    def test_stop_drops_the_snapshot(self, h):
+        h.bridge._on_attached(status([failure()]))
+        h.bridge.stop()
+        assert h.bridge.export_failed_device_ids() == frozenset()
+
+    def test_an_older_node_also_clears_the_latches(self, h, mock_logger):
+        h.bridge._apply_export_failures(status([failure()]))
+        h.bridge._apply_export_failures(status(None))
+        h.bridge._apply_export_failures(status([failure()]))
+        assert warnings_of(mock_logger).count("export problem") == 2
+
+    def test_the_lock_is_one_reentrant_lock_and_concurrent_applies_do_not_corrupt(self, h):
+        import threading
+        assert isinstance(h.bridge._failure_lock, type(threading.RLock()))
+        errors = []
+
+        def work(n):
+            try:
+                for i in range(200):
+                    h.bridge._apply_export_failures(status([failure(100 + (i + n) % 5)]))
+                    h.bridge.export_failed_device_ids()
+                    h.bridge.failures_for(device_id=102)
+            except Exception as exc:  # pylint: disable=broad-except
+                errors.append(exc)
+
+        threads = [threading.Thread(target=work, args=(n,)) for n in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+
+
+class TestClearedMessages:
+    def test_a_cleared_remove_entry_says_the_accessory_was_removed_even_with_an_endpoint(
+            self, h, mock_logger):
+        h.bridge._apply_export_failures(status([failure(stage="remove", live=True)], endpoints=[102]))
+        h.bridge._apply_export_failures(status([], endpoints=[102]))
+        assert "has now been removed from your ecosystems" in infos_of(mock_logger)
+        assert "exported again" not in infos_of(mock_logger)
+
+    def test_a_cleared_remove_entry_says_it_when_there_is_no_endpoint_too(self, h, mock_logger):
+        h.bridge._apply_export_failures(status([failure(stage="remove", live=True)]))
+        h.bridge._apply_export_failures(status([]))
+        assert "has now been removed from your ecosystems" in infos_of(mock_logger)
+
+
+class TestHealthHardening:
+    def test_a_recreated_health_device_gets_the_export_state_again(self, h, devices):
+        h.bridge._on_attached(status([failure()]))
+        old = h.health_devices[0]
+        assert old.states["exportFailures"] == 1
+        devices.drop(old.id)
+        h.health_devices.clear()
+        # a churn verdict that CHANGES makes the reporter resolve (and re-create) the device
+        churning = {"checked": True, "active": True, "peers": [
+            {"peerNodeId": "41869fbd537ef01", "fabricIndex": 1, "liveSessions": 5,
+             "invalidDeletions": 3, "windowMinutes": 30, "since": "2026-08-23T09:12:00.000Z"}]}
+        st = status([failure()])
+        st.subscription_churn = bridge_protocol.parse_status(
+            {"commissioned": True, "subscriptionChurn": churning}).subscription_churn
+        h.bridge._on_attached(st)
+        assert h.health_devices, "a replacement was created"
+        assert h.health_devices[0].states["exportFailures"] == 1, "not left at Integer 0"
+
+    def test_a_device_created_by_the_churn_verdict_is_written_in_the_same_tick(self, h):
+        """An older node (no list) with a checked churn verdict: the device is created by the
+        churn path AFTER the failure state was applied, and must not sit at 0 until the next tick."""
+        h.client.attached = True
+        h.client.status = status(None)
+        h.bridge.health_tick()
+        assert h.health_devices[0].states["exportFailures"] == -1
+
+    def test_a_list_that_is_not_a_list_reads_as_unknown_not_one(self, h):
+        h.bridge._on_attached(status([]))
+        h.bridge._apply_export_failures(
+            bridge_protocol.parse_status({"commissioned": True, "failedEndpoints": "boom"}))
+        assert h.health_devices[0].states["exportFailures"] == -1
+        assert h.bridge.failure_report_state() == "incomplete"
+
+    def test_the_unreadable_phrase_is_not_counted_as_a_device_in_more(self, h):
+        failed = [failure(1000 + n, label=f"Accessory number {n:03d} with a long name")
+                  for n in range(40)]
+        h.bridge._on_attached(status(failed, unreadable={"nonsense": 1}))
+        detail = h.health_devices[0].states["exportFailuresDetail"]
+        shown = len(detail.split(" … and ")[0].split(", "))
+        more = int(detail.split(" … and ")[1].split(" more")[0])
+        assert shown + more == 40
+        assert detail.endswith("; 1 report(s) that could not be read")
+        assert h.health_devices[0].states["exportFailures"] == 41
+
+    def test_identity_less_entries_for_one_device_are_not_collapsed(self, h):
+        a = dict(failure(102, stage="create"), publishedAs="")
+        b = dict(failure(102, stage="create"), publishedAs="")
+        c = dict(failure(102, stage="state", live=True), publishedAs="")
+        h.bridge._on_attached(status([a, b, c]))
+        assert h.health_devices[0].states["exportFailures"] == 3
+        assert len(h.bridge.failures_for(device_id=102)) == 3
+
+    def test_the_read_warning_latch_re_arms_after_a_good_read(self, h):
+        h.health_device_finder_raises = RuntimeError("scan failed")
+        h.bridge._apply_export_failures(status(None))
+        assert h.bridge._health._health_read_warned is True
+        h.health_device_finder_raises = None
+        h.bridge._apply_export_failures(status(None))
+        assert h.bridge._health._health_read_warned is False
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 addendum (T1-T10)
+# ---------------------------------------------------------------------------
+from concurrent.futures import Future  # noqa: E402
+
+
+class DeferredRuntime:
+    """Queues coroutines instead of running them — models the real loop being busy."""
+    is_running = True
+
+    def __init__(self):
+        self.submitted = []
+
+    def submit(self, coro):
+        self.submitted.append(coro)
+        return Future()
+
+
+def _fabric_status(failed, fabrics=()):
+    payload = {"commissioned": True, "fabrics": list(fabrics), "endpointCount": 0, "endpoints": [],
+               "drift": [], "driftChecked": True, "warnings": [],
+               "subscriptionChurn": {"checked": True, "active": False, "peers": []}}
+    if failed is not None:
+        payload["failedEndpoints"] = list(failed)
+    return bridge_protocol.parse_status(payload)
+
+
+APPLE = [{"fabricIndex": 1, "label": "Apple Home", "vendorId": 4937}]
+
+
+def _dim(level):
+    return DimmerDevice(102, "Hall Dimmer", onState=True, brightness=level)
+
+
+class TestPollAndHealthRegressions:
+    def test_t1_the_poll_path_applies_failures(self, h, mock_logger):
+        h.client.status = status([failure()])
+        h.bridge.health_tick()
+        assert "export problem" in warnings_of(mock_logger)
+        assert h.health_devices[0].states["exportFailures"] == 1
+
+    def test_t2_a_recreated_health_device_gets_the_standing_count(self, h):
+        failed = [failure(102), failure(101, label="Study Plug")]
+        h.bridge._on_attached(_fabric_status(failed))
+        old = h.health_devices[0]
+        assert old.states["exportFailures"] == 2
+        h.devices.drop(old.id)
+        h.health_devices.clear()
+        st = _fabric_status(failed, APPLE)       # a fabric joins: the churn verdict changes
+        h.bridge._health._apply_subscription_churn(st.subscription_churn, st.fabrics)
+        h.bridge._apply_export_failures(st)
+        assert h.health_devices[0] is not old
+        assert h.health_devices[0].states["exportFailures"] == 2
+
+    def test_t2_older_node_recreated_device_reads_unknown_over_three_ticks(self, h):
+        h.bridge._on_attached(_fabric_status(None))
+        old = h.health_devices[0]
+        assert old.states["exportFailures"] == -1
+        h.devices.drop(old.id)
+        h.health_devices.clear()
+        h.client.attached = True
+        for _ in range(3):
+            h.client.status = _fabric_status(None, APPLE)
+            h.bridge.health_tick()
+        assert h.health_devices[0].states["exportFailures"] == -1
+        assert h.health_devices[0].discarded == []
+
+    def test_t5_a_failed_health_write_is_retried_with_the_same_status(self, h):
+        h.bridge._on_attached(status([]))
+        dev = h.health_devices[0]
+        dev.fail_writes = True
+        h.bridge._apply_export_failures(status([failure()]))
+        dev.fail_writes = False
+        h.bridge._apply_export_failures(status([failure()]))
+        assert dev.states["exportFailures"] == 1
+
+    def test_t6_unknown_before_any_device_then_an_attach_creates_it(self, h):
+        h.bridge._health._mark_health_unknown()
+        assert h.health_devices == []
+        h.bridge._on_attached(status(None))
+        assert h.health_devices[0].states["exportFailures"] == -1
+
+
+class TestRetryScheduling:
+    def _failed(self, h):
+        h.bridge._now = Clock()
+        h.client.status = status([failure()], endpoints=[101])
+        h.bridge._apply_export_failures(h.client.status)
+        return h.bridge._now
+
+    def _change(self, h, level):
+        h.devices[102].brightness = level
+        h.bridge.device_updated(_dim(0), _dim(level))
+
+    def test_t3_a_dropped_change_gets_exactly_one_poll_driven_retry_with_the_current_state(self, h):
+        clock = self._failed(h)
+        h.client.fail["upsert_endpoint"] = RuntimeError("still cannot build")
+        self._change(h, 90)                                  # first retry: fails
+        clock.advance(10)
+        self._change(h, 40)                                  # dropped by the rate limit
+        h.client.fail.pop("upsert_endpoint")
+        h.bridge.health_tick()
+        assert h.client.names().count("upsert_endpoint") == 1, "not before the window has passed"
+        clock.advance(61)
+        for _ in range(3):
+            h.bridge.health_tick()
+        upserts = [c for c in h.client.calls if c[0] == "upsert_endpoint"]
+        assert len(upserts) == 2, "exactly one later retry, no further change needed"
+        assert upserts[-1][1].states.get("level") == 40, "built from the CURRENT state"
+
+    def test_t3_a_quiet_device_is_retried_in_the_background_every_five_minutes(self, bridge_mod, h):
+        clock = self._failed(h)
+        h.client.fail["upsert_endpoint"] = RuntimeError("still cannot build")
+        clock.advance(bridge_mod.EXPORT_BACKGROUND_RETRY_INTERVAL - 1)
+        h.bridge.health_tick()
+        assert "upsert_endpoint" not in h.client.names()
+        clock.advance(2)
+        h.bridge.health_tick()
+        assert h.client.names().count("upsert_endpoint") == 1
+        h.bridge.health_tick()
+        assert h.client.names().count("upsert_endpoint") == 1, "and not again inside the interval"
+        clock.advance(bridge_mod.EXPORT_BACKGROUND_RETRY_INTERVAL + 1)
+        h.bridge.health_tick()
+        assert h.client.names().count("upsert_endpoint") == 2
+
+    def test_t3_a_rekey_failure_is_never_background_retried(self, bridge_mod, h):
+        h.bridge._now = Clock()
+        h.client.status = status([failure(stage="rekey", live=True)], endpoints=[101])
+        h.bridge._apply_export_failures(h.client.status)
+        h.bridge._now.advance(10 * bridge_mod.EXPORT_BACKGROUND_RETRY_INTERVAL)
+        h.bridge.health_tick()
+        assert "upsert_endpoint" not in h.client.names()
+
+    def test_t4_the_in_flight_gate_with_a_runtime_that_does_not_complete(self, h):
+        clock = self._failed(h)
+        runtime = DeferredRuntime()
+        h.bridge._runtime = runtime
+        self._change(h, 90)
+        clock.advance(120)
+        self._change(h, 10)
+        retries = [c for c in runtime.submitted if "_retry" in getattr(c, "__qualname__", "")]
+        for coro in runtime.submitted:
+            coro.close()
+        assert len(retries) == 1, [getattr(c, "__qualname__", c) for c in runtime.submitted]
+
+    def test_t10_the_sixty_second_boundary(self, h):
+        clock = self._failed(h)
+        h.client.fail["upsert_endpoint"] = ConnectionError("down")
+        self._change(h, 90)
+        clock.advance(59.9)
+        self._change(h, 91)
+        assert h.client.names().count("upsert_endpoint") == 1
+        clock.advance(0.1)
+        self._change(h, 92)
+        assert h.client.names().count("upsert_endpoint") == 2
+
+    def test_t10_a_spec_that_cannot_be_built_releases_the_gate_without_burning_the_window(
+            self, h, monkeypatch):
+        self._failed(h)
+        monkeypatch.setattr(h.bridge, "_spec_for", lambda entry: None)
+        self._change(h, 90)
+        assert "upsert_endpoint" not in h.client.names()
+        monkeypatch.undo()
+        self._change(h, 91)
+        assert h.client.names().count("upsert_endpoint") == 1, "no 60 s penalty for a non-attempt"
+
+    def test_t10_recovery_clears_the_retry_clock(self, h):
+        self._failed(h)
+        h.client.fail["upsert_endpoint"] = ConnectionError("down")
+        self._change(h, 90)
+        assert 102 in h.bridge._retry_last
+        h.bridge._apply_export_failures(status([], endpoints=[101, 102]))
+        assert 102 not in h.bridge._retry_last and 102 not in h.bridge._failure_seen
+
+
+class TestFailureNames:
+    def test_t8_the_indigo_device_name_wins_over_the_nodes_label(self, h, mock_logger):
+        h.bridge._apply_export_failures(status([failure(102, label="Stale Label")]))
+        said = warnings_of(mock_logger)
+        assert '"Hall Dimmer" (Indigo device 102)' in said and "Stale Label" not in said
+
+    def test_t8_falls_back_to_the_label_then_to_unnamed(self, h, mock_logger):
+        h.bridge._apply_export_failures(status([failure(555, label="Stale Label")]))
+        assert '"Stale Label" (Indigo device 555)' in warnings_of(mock_logger)
+        h.bridge._apply_export_failures(status([failure(556, label="")]))
+        assert '"unnamed device" (Indigo device 556)' in warnings_of(mock_logger)
+
+    def test_t8_a_failing_lookup_falls_back_to_the_label(self, h, mock_logger, monkeypatch):
+        monkeypatch.setattr(h.bridge, "_device_getter", lambda device_id: 1 / 0)
+        h.bridge._apply_export_failures(status([failure(102, label="Stale Label")]))
+        assert '"Stale Label" (Indigo device 102)' in warnings_of(mock_logger)
+
+
+class TestMigrateChain:
+    def test_t9_reattach_then_the_accessor_the_migrate_uses_reports_the_rekey(
+            self, bridge_mod, mock_logger, devices):
+        devices.add(RelayDevice(106, "Garage Plug"))
+        harness = Harness(bridge_mod, mock_logger, devices, [ExportEntry(101, "onOffPlugInUnit")])
+        harness.start()
+        harness.store.replace_all([ExportEntry(106, "onOffPlugInUnit", published_as="indigo-101")])
+        harness.client.status = status(
+            [failure(106, stage="rekey", live=True, published_as="indigo-101", label="Garage Plug")],
+            endpoints=[101])
+        assert harness.bridge.reattach() is True
+        found = harness.bridge.failures_for(device_id=106, published_as="indigo-101")
+        assert [f.stage for f in found] == ["rekey"]
+        assert harness.bridge.failure_report_state() == "complete"
+
+
+class TestRefusedTextsMore:
+    def test_t10_the_generic_internal_branch_carries_the_older_node_note(self, h, mock_logger):
+        h.client.hello = SimpleNamespace(bridge_version="0.18.0")
+        h.bridge._on_attach_refused(bridge_protocol.ERR_INTERNAL, "boom")
+        assert "stop at the first device they cannot build" in errors_of(mock_logger)

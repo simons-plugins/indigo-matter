@@ -358,15 +358,13 @@ def test_bridge_health_device_exists_as_custom_type():
 
 
 def test_bridge_health_states_match_what_export_bridge_actually_writes():
-    """review finding 6b (extended by issue #288's fabric slots):
-    `bridge_health.BridgeHealthReporter._write_health_state`'s
-    ``updateStatesOnServer`` call writes
-    exactly `subscriptionHealth`/`churnDetail` plus the ten
-    `fabric<N>Name`/`fabric<N>Health` slot keys, and (#379) `exportFailures`/
-    `exportFailuresDetail` — Devices.xml must declare exactly those fourteen, no more (ADR-0007: a shipped state is permanent)
-    and no fewer (a key the code writes but Devices.xml never declared would
-    not exist on the live device at all, and the write would be silently
-    discarded)."""
+    """review finding 6b (extended by issue #288's fabric slots and issue #379's export states):
+    `bridge_health.BridgeHealthReporter._write_health_state` writes `subscriptionHealth`/
+    `churnDetail` plus the ten `fabric<N>Name`/`fabric<N>Health` slot keys, and
+    `_apply_export_failures` writes `exportFailures`/`exportFailuresDetail` as its own, separate
+    call. Devices.xml must declare exactly those fourteen: no more (ADR-0007: a shipped state is
+    permanent) and no fewer (a key the code writes but Devices.xml never declared would not exist
+    on the live device at all, and the write would be silently discarded)."""
     import export_bridge
     # issue #379: `BridgeHealthReporter._apply_export_failures` writes these two as its own call.
     expected = {"subscriptionHealth", "churnDetail", "exportFailures", "exportFailuresDetail"}
@@ -522,7 +520,7 @@ def test_an_existing_bridge_health_device_gains_the_379_states_on_start(plugin_c
 
 def test_device_start_comm_warns_when_the_state_list_refresh_fails(plugin_cls, mock_logger):
     """review finding E (issue #288): since the per-fabric slot states, a
-    failed refresh can mean ten of matterBridgeHealth's twelve states are
+    failed refresh can mean twelve of matterBridgeHealth's fourteen states are
     missing and the shared write stalls — including `subscriptionHealth`
     itself — until the device restarts cleanly. That is not something a
     user should only learn from a DEBUG line they were never tailing."""
