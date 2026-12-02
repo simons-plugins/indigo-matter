@@ -8,9 +8,12 @@
  */
 
 import type { Endpoint } from "@matter/main";
+import { BridgedDeviceBasicInformationServer } from "@matter/main/behaviors/bridged-device-basic-information";
 
 import {
     applyCtBoundsUpdate,
+    hasWiredPowerSource,
+    publishWiredEndpointList,
     applyLabel,
     applyReachable,
     applyStates,
@@ -75,6 +78,20 @@ interface LiveEndpoint {
      */
     battery: boolean;
     /**
+     * Issue #380 — whether this live endpoint was built with the WIRED
+     * PowerSource (a smoke/CO alarm with no battery). Derived once at
+     * {@link EndpointRegistry.build} from role + battery; never flipped.
+     */
+    wired: boolean;
+    /**
+     * Issue #380 — set when a restored alarm's ConfigurationVersion bump FAILED
+     * (see {@link EndpointRegistry.noteWiredPowerSourceAdded}). While set the
+     * endpoint is not offered to the endpoint map as wired, so no marker is
+     * written and the next start retries the bump. Lives and dies with the
+     * live entry.
+     */
+    wiredUnmarked?: true;
+    /**
      * Issue #240 — the accessory identity this live endpoint was built with
      * (`Endpoint.id`/`UniqueID`/`SerialNumber`). Held here rather than
      * re-derived because a role-changed or migrated identity is no longer a
@@ -100,6 +117,8 @@ export interface EndpointIdentity {
     label: string;
     /** Issue #220 — surfaced so `endpoint-map.json` can record it add-only. */
     battery: boolean;
+    /** Issue #380 — surfaced so `endpoint-map.json` can record `powerSource: "wired"` add-only. */
+    wired: boolean;
     /** Issues #219/#240 — the accessory identity this endpoint is live under. */
     publishedAs: string;
 }
@@ -371,6 +390,7 @@ export class EndpointRegistry {
                 role: live.role,
                 label: live.label,
                 battery: live.battery,
+                wired: live.wired && live.wiredUnmarked !== true,
                 publishedAs: live.publishedAs,
             }))
             .sort((a, b) => a.indigoDeviceId - b.indigoDeviceId);
@@ -416,6 +436,47 @@ export class EndpointRegistry {
                 }
             }
             return restored;
+        });
+    }
+
+    /**
+     * Issue #380 — one ConfigurationVersion bump for each LIVE alarm in
+     * `publishedAs` whose wired PowerSource is new to it: an alarm an earlier
+     * bridge published without one and the boot-time restore has just rebuilt
+     * with it (same endpoint number, so no `PartsList` change says anything
+     * happened). The bridged accessory's OWN version is bumped, like
+     * {@link applyCtBoundsUpdate} — the change is to this accessory's clusters
+     * — and matter.js moves the root's with it. Best-effort, like
+     * {@link noteConfigurationChange}: a hint to controllers must not fail a
+     * start. Returns the identities that WERE bumped (the only ones the caller
+     * may record as done) and how many failed; a failed one is left unmarked,
+     * so no marker is written for it and the next start tries again.
+     */
+    async noteWiredPowerSourceAdded(
+        publishedAs: readonly string[],
+    ): Promise<{ bumped: string[]; failed: number }> {
+        return this.serialize("wired power source added", async () => {
+            const bumped: string[] = [];
+            let failed = 0;
+            for (const [indigoDeviceId, live] of this.#live) {
+                if (!live.wired || !publishedAs.includes(live.publishedAs)) {
+                    continue;
+                }
+                try {
+                    await live.endpoint.act(agent =>
+                        agent.get(BridgedDeviceBasicInformationServer).increaseConfigurationVersion(),
+                    );
+                    bumped.push(live.publishedAs);
+                } catch (error) {
+                    failed += 1;
+                    live.wiredUnmarked = true;
+                    this.#log(
+                        `Could not bump ConfigurationVersion for endpoint ${indigoDeviceId} after it gained ` +
+                            `its wired PowerSource: ${describeError(error)}`,
+                    );
+                }
+            }
+            return { bumped, failed };
         });
     }
 
@@ -1351,6 +1412,20 @@ export class EndpointRegistry {
                 throw await this.closeAfterFailedAdd(endpoint, error, "close the endpoint");
             }
         }
+        const wired = hasWiredPowerSource(spec.role, spec.battery);
+        if (wired) {
+            // #380 — the alarm's own number is only known now. Best-effort: a cosmetic attribute is
+            // not worth taking a live accessory out of PartsList (on restore, an alarm that vanishes).
+            try {
+                await publishWiredEndpointList(endpoint);
+            } catch (error) {
+                this.#log(
+                    `endpoint ${spec.indigoDeviceId} (${spec.role}): could not set the wired PowerSource's ` +
+                        `endpointList (${describeError(error)}); endpointList left empty: the source reads as ` +
+                        "powering the whole node. The endpoint stays live.",
+                );
+            }
+        }
         let unwatch: () => void;
         try {
             unwatch = watchCommands(
@@ -1368,7 +1443,8 @@ export class EndpointRegistry {
             throw await this.closeAfterFailedAdd(endpoint, error, "close the endpoint");
         }
         this.#live.set(spec.indigoDeviceId, {
-            endpoint, role: spec.role, label: spec.label, battery: spec.battery, publishedAs: spec.publishedAs, unwatch,
+            endpoint, role: spec.role, label: spec.label, battery: spec.battery, wired, publishedAs: spec.publishedAs,
+            unwatch,
         });
         this.#log(`Endpoint ${spec.indigoDeviceId} (${spec.role}) added as number ${Number(endpoint.number)}`);
         // #355: the states sent with the export must land. matter.js keeps the

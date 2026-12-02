@@ -60,6 +60,7 @@ import { ColorControl } from "@matter/main/clusters/color-control";
 import { DoorLock } from "@matter/main/clusters/door-lock";
 import { LevelControl } from "@matter/main/clusters/level-control";
 import type { OnOff } from "@matter/main/clusters/on-off";
+import { PowerSource } from "@matter/main/clusters/power-source";
 import { SmokeCoAlarm } from "@matter/main/clusters/smoke-co-alarm";
 import { Thermostat } from "@matter/main/clusters/thermostat";
 import { ColorTemperatureLightDevice } from "@matter/main/devices/color-temperature-light";
@@ -1906,6 +1907,41 @@ const LEVEL_CONTROL_INITIAL = {
 const BATTERY_INITIAL = { batPercentRemaining: null, batReplacementNeeded: false };
 
 /**
+ * The PowerSource state a mains-powered smoke/CO alarm starts from (issue #380).
+ *
+ * `PowerSourceServer.with("Wired")` already supplies `description: "Mains
+ * power"` and `wiredCurrentType: Ac`; `order: 0` comes from the cluster
+ * model's default; `status` is left at `Unspecified`, which would tell a
+ * controller this alarm's only supply is "not known".
+ *
+ * **Active and AC are ASSUMPTIONS, not readings.** The plugin sends `battery`
+ * only when the Indigo device reports a `batteryLevel`, so "no battery" means
+ * "no battery reading", not "known to be mains" (a panel zone, or a battery
+ * detector that has not reported yet, both land here). Mains is published
+ * because the absence of a battery reading is the only evidence there is, and
+ * `Active` because a source that is published at all and is the only one
+ * listed is the one in use. Nothing here is ever updated: inventing
+ * "Unavailable" on an unreachable device would be this bridge's opinion
+ * standing in for a reading. `endpointList` is set separately, once the
+ * endpoint has its number ({@link publishWiredEndpointList}).
+ */
+const WIRED_INITIAL = { status: PowerSource.PowerSourceStatus.Active };
+
+/**
+ * Point a wired PowerSource at its own endpoint (issue #380 review).
+ *
+ * `endpointList: []` means "powers the entire node" (Matter core 11.7.7.32),
+ * which for a bridge would claim the whole bridge is this one alarm's supply;
+ * a non-empty list "shall include the endpoint upon which the cluster instance
+ * resides". The number only exists after `aggregator.add()`, so this runs
+ * after it, on create and on restore alike. Wired only: the battery path is
+ * deliberately untouched here.
+ */
+export async function publishWiredEndpointList(endpoint: Endpoint): Promise<void> {
+    await endpoint.set({ [POWER_SOURCE]: { endpointList: [endpoint.number] } } as never);
+}
+
+/**
  * Why a lawful §4.2 role can still be refused.
  *
  * `unknown_role` would be a lie (the role *is* in the v1 enum) and silently
@@ -2694,12 +2730,44 @@ function definitionFor(role: RoleValue): RoleDefinition {
  * `bridged-node.js`'s optional server set carries PowerSource, which is the
  * sanctioned placement this composition relies on.
  */
-function deviceTypeFor(definition: RoleDefinition, battery: boolean): EndpointType {
+function deviceTypeFor(definition: RoleDefinition, role: RoleValue, battery: boolean): EndpointType {
     const deviceType = definition.deviceType();
-    if (!battery) {
-        return deviceType;
+    if (battery) {
+        return (deviceType as unknown as MutableEndpoint).with(PowerSourceServer.with("Battery"));
     }
-    return (deviceType as unknown as MutableEndpoint).with(PowerSourceServer.with("Battery"));
+    if (needsWiredPowerSource(role)) {
+        return (deviceType as unknown as MutableEndpoint).with(PowerSourceServer.with("Wired"));
+    }
+    return deviceType;
+}
+
+/**
+ * Issue #380 — the roles whose Matter device type REQUIRES a Power Source.
+ *
+ * Smoke CO Alarm (0x0076) lists Power Source (0x0011) as a mandatory component
+ * device type, `min 1`; matter.js 0.18 reports its absence as "PowerSource
+ * requires min 1 endpoint(s) in the composition; found 0". The requirement is a
+ * DEVICE TYPE on the composition, not a child endpoint: Power Source is a
+ * Utility device type, so the alarm endpoint listing 0x0011 itself (which adding
+ * a PowerSource cluster does, via `PowerSourceServer#initialize`) satisfies it.
+ *
+ * Decided by ROLE, never by a flag the plugin sends. An alarm with no battery is
+ * published as mains-powered because the absence of a battery reading is the
+ * only evidence there is: the plugin sends `battery` only when the Indigo
+ * device has a `batteryLevel`, so "no battery" can equally be a panel zone or a
+ * battery detector that has not reported yet. The Active status and AC current
+ * type are assumptions, not readings. The boot-time restore rebuilds an
+ * endpoint from its endpoint-map entry alone, which for an alarm exported
+ * before this fix carries no such flag. Every other role's device type has
+ * Power Source optional, so none of them gets one unasked.
+ */
+function needsWiredPowerSource(role: RoleValue): boolean {
+    return role === Role.smokeAlarm || role === Role.coAlarm;
+}
+
+/** Whether an endpoint built from this role and battery flag carries the WIRED PowerSource. */
+export function hasWiredPowerSource(role: RoleValue, battery: boolean): boolean {
+    return !battery && needsWiredPowerSource(role);
 }
 
 /**
@@ -2880,7 +2948,7 @@ export function createEndpoint(spec: EndpointSpec, identity: BridgedIdentity): E
     // roles so an unrelated role's `options` (e.g. window-covering polarity)
     // is never even handed to {@link extractCtBounds}.
     const ctBounds = isCtRole(spec.role) ? extractCtBounds(spec.options, spec.indigoDeviceId) : undefined;
-    return new Endpoint(deviceTypeFor(definition, spec.battery) as never, {
+    return new Endpoint(deviceTypeFor(definition, spec.role, spec.battery) as never, {
         id: spec.publishedAs,
         ...mergeBehaviors(
             { [BRIDGED_INFO]: bridgedInfoFor(spec, identity) },
@@ -2890,7 +2958,11 @@ export function createEndpoint(spec: EndpointSpec, identity: BridgedIdentity): E
             // `states`) — the measured trap (§0): an endpoint built without
             // this key never gets the attribute into `attributeList` at all,
             // so seeding it is not optional on a battery-flagged endpoint.
-            spec.battery ? { [POWER_SOURCE]: { ...BATTERY_INITIAL, ...battery } } : {},
+            spec.battery
+                ? { [POWER_SOURCE]: { ...BATTERY_INITIAL, ...battery } }
+                : needsWiredPowerSource(spec.role)
+                  ? { [POWER_SOURCE]: WIRED_INITIAL }
+                  : {},
             patch,
             ctBounds !== undefined ? ctBoundsOverride(ctBounds, patch, initialState) : {},
         ),

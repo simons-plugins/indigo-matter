@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, describe, it } from "node:test";
+import { after, describe, it, mock } from "node:test";
 
 import { Endpoint, type EndpointType, Environment, Logger, LogLevel, ServerNode, VendorId } from "@matter/main";
 import { BasicInformationServer } from "@matter/main/behaviors/basic-information";
@@ -27,6 +27,7 @@ import { DoorLockServer } from "@matter/main/behaviors/door-lock";
 import { LevelControlServer } from "@matter/main/behaviors/level-control";
 import { OnOffServer } from "@matter/main/behaviors/on-off";
 import { PowerSourceServer } from "@matter/main/behaviors/power-source";
+import { SmokeCoAlarmServer } from "@matter/main/behaviors/smoke-co-alarm";
 import { WindowCoveringServer } from "@matter/main/behaviors/window-covering";
 import { ColorControl } from "@matter/main/clusters/color-control";
 import { DoorLock } from "@matter/main/clusters/door-lock";
@@ -35,7 +36,9 @@ import { ColorTemperatureLightDevice } from "@matter/main/devices/color-temperat
 import { DimmableLightDevice } from "@matter/main/devices/dimmable-light";
 import { ExtendedColorLightDevice } from "@matter/main/devices/extended-color-light";
 import { OnOffLightDevice } from "@matter/main/devices/on-off-light";
+import { SmokeCoAlarmDevice } from "@matter/main/devices/smoke-co-alarm";
 import { AggregatorEndpoint } from "@matter/main/endpoints/aggregator";
+import { DeviceTypeConformanceService } from "@matter/main/node";
 
 import { COUNTDOWNS_FILE, CountdownStore } from "../src/countdowns.js";
 import { EndpointMapStore } from "../src/endpoint-map.js";
@@ -5659,6 +5662,277 @@ describe("window covering commands (§4.2, E4)", () => {
             await h.registry.setState(6, { position: 40 });
             await h.registry.setState(6, { position: 0 });
             assert.deepEqual(h.commands, []);
+        } finally {
+            await h.close();
+        }
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #380: a smoke/CO alarm needs a PowerSource even with no battery
+// ---------------------------------------------------------------------------
+
+const ALARM_ROLES = [Role.smokeAlarm, Role.coAlarm] as const;
+
+/**
+ * matter.js 0.18's own device-type verdict on one endpoint, narrowed to the
+ * Power Source requirement. The Smoke CO Alarm device type lists Power Source
+ * (0x0011) as a MANDATORY component device type with `min 1`; the wording
+ * "PowerSource requires min 1 endpoint" is a DEVICE-TYPE composition rule, met
+ * when the endpoint itself lists device type 0x0011 (Power Source is a Utility
+ * device type), which adding a PowerSource cluster does.
+ */
+function powerSourceViolations(h: Harness, endpoint: Endpoint): string[] {
+    const service = h.node.env.get(DeviceTypeConformanceService);
+    // `validate` judges afresh; `violationsOf` would only echo what the
+    // add-time pass happened to record.
+    return [...service.validate(endpoint, { refuse: false }).values()]
+        .flat()
+        .map(violation => `${violation.requirement}: ${violation.detail}`)
+        .filter(text => /PowerSource|Power Source/i.test(text));
+}
+
+describe("smoke/CO alarm without a battery carries a wired PowerSource (issue #380)", () => {
+    for (const role of ALARM_ROLES) {
+        it(`${role}: no battery -> PowerSource cluster, device type 0x0011, and no conformance violation`, async () => {
+            const h = await harness();
+            try {
+                await h.registry.reconcile([spec(1, role, { battery: false })], false);
+                const endpoint = only(h);
+                const descriptor = descriptorOf(endpoint);
+                assert.ok(descriptor.serverList.map(Number).includes(47), "PowerSource (47) missing from serverList");
+                assert.ok(
+                    descriptor.deviceTypeList.some(dt => Number(dt.deviceType) === 17),
+                    "device type 0x0011 missing from deviceTypeList",
+                );
+                assert.deepEqual(powerSourceViolations(h, endpoint), []);
+            } finally {
+                await h.close();
+            }
+        });
+
+        it(`${role}: the wired PowerSource is mains, active, and not a battery`, async () => {
+            const h = await harness();
+            try {
+                await h.registry.reconcile([spec(1, role, { battery: false })], false);
+                const endpoint = only(h);
+                const power = endpoint.stateOf("powerSource") as Record<string, unknown> & { attributeList: unknown[] };
+                assert.equal(power.status, 1, "status must be Active: this IS the supply");
+                assert.deepEqual(
+                    (power.endpointList as unknown[]).map(Number),
+                    [Number(endpoint.number)],
+                    "an empty endpointList would claim this alarm powers the ENTIRE bridge",
+                );
+                assert.equal(power.wiredCurrentType, 0, "AC");
+                assert.equal(power.order, 0);
+                assert.equal(power.description, "Mains power");
+                const attributes = power.attributeList.map(Number);
+                // Mandatory for the Wired feature: Status 0, Order 1, Description 2, WiredCurrentType 5,
+                // plus EndpointList 0x1F which every PowerSource carries.
+                for (const id of [0, 1, 2, 5, 0x1f]) {
+                    assert.ok(attributes.includes(id), `attribute ${id} missing from ${JSON.stringify(attributes)}`);
+                }
+                assert.ok(!attributes.includes(12), "a mains alarm must not advertise batPercentRemaining");
+                assert.ok(!attributes.includes(14), "a mains alarm must not advertise batChargeLevel");
+            } finally {
+                await h.close();
+            }
+        });
+    }
+
+    it("the control: matter.js DID flag an alarm of either role built with no PowerSource at all", async () => {
+        // Pins the premise. If a matter.js upgrade stops flagging this,
+        // `powerSourceViolations() == []` above would pass vacuously.
+        const h = await harness();
+        try {
+            for (const feature of ["SmokeAlarm", "CoAlarm"] as const) {
+                const bare = new Endpoint(
+                    SmokeCoAlarmDevice.with(BridgedDeviceBasicInformationServer, SmokeCoAlarmServer.with(feature)),
+                    { id: `bare-${feature}`, bridgedDeviceBasicInformation: { reachable: true } } as never,
+                );
+                await h.aggregator.add(bare);
+                assert.ok(powerSourceViolations(h, bare).length >= 1, `${feature} was not flagged`);
+            }
+        } finally {
+            await h.close();
+        }
+    });
+
+    for (const role of ALARM_ROLES) {
+        for (const battery of [false, true]) {
+            it(`${role} ${battery ? "with" : "without"} a battery: matter.js finds NO violation of any kind`, async () => {
+                const h = await harness();
+                try {
+                    await h.registry.reconcile([spec(1, role, { battery })], false);
+                    const endpoint = only(h);
+                    const all = [...h.node.env.get(DeviceTypeConformanceService).validate(endpoint, { refuse: false }).values()]
+                        .flat()
+                        .map(violation => `${violation.requirement}: ${violation.detail}`);
+                    assert.deepEqual(all, []);
+                } finally {
+                    await h.close();
+                }
+            });
+        }
+    }
+
+    it("a failing endpointList write is logged and the alarm stays live, on create AND restore (not a failed endpoint)", async () => {
+        const realSet = Endpoint.prototype.set;
+        const failing = mock.method(Endpoint.prototype, "set", function (this: Endpoint, ...args: unknown[]) {
+            const patch = args[0] as { powerSource?: { endpointList?: unknown } } | undefined;
+            if (patch?.powerSource?.endpointList !== undefined) {
+                return Promise.reject(new Error("injected endpointList failure"));
+            }
+            return (realSet as (...a: unknown[]) => Promise<unknown>).apply(this, args);
+        });
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.smokeAlarm, { battery: false })], false);
+            assert.equal(h.registry.size, 1, "the created alarm must stay live");
+            await h.registry.restore([spec(2, Role.coAlarm, { battery: false, reachable: false })]);
+            assert.equal(h.registry.size, 2, "the restored alarm must stay live");
+            assert.deepEqual(h.registry.failedEndpoints(), [], "a cosmetic attribute is not a failed endpoint");
+            const lines = h.logs.filter(line => /endpointList left empty: the source reads as powering the whole node/.test(line));
+            assert.equal(lines.length, 2, h.logs.join("\n"));
+            assert.ok(lines[0]!.includes("endpoint 1 ") && lines[1]!.includes("endpoint 2 "), "each names its device id");
+        } finally {
+            failing.mock.restore();
+            await h.close();
+        }
+    });
+
+    it("an attach (reconcile) that adds a battery to a wired alarm recreates it as a battery alarm, number kept", async () => {
+        // The reconcile twin of the upsert test below: `planReconcile`'s battery-gain rule, for alarms.
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.coAlarm, { battery: false })], false);
+            const number = Number(only(h).number);
+            const logsBefore = h.logs.length;
+            await h.registry.reconcile([spec(1, Role.coAlarm, { battery: true })], false);
+            assert.equal(Number(only(h).number), number);
+            assert.ok(h.logs.slice(logsBefore).some(line => /Recreating/.test(line)), "a battery gain must recreate");
+            const power = only(h).stateOf("powerSource") as Record<string, unknown> & { attributeList: unknown[] };
+            assert.equal(power.description, "Battery power");
+            assert.ok(!power.attributeList.map(Number).includes(5), "no wiredCurrentType once it has a battery");
+            assert.deepEqual(powerSourceViolations(h, only(h)), []);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("an alarm with a battery that later reports none stays a battery alarm: no wired source, no recreate", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.smokeAlarm, { battery: true })], false);
+            const number = Number(only(h).number);
+            const logsBefore = h.logs.length;
+            for (const apply of [
+                () => h.registry.reconcile([spec(1, Role.smokeAlarm, { battery: false })], false),
+                () => h.registry.upsert(spec(1, Role.smokeAlarm, { battery: false })),
+            ]) {
+                await apply();
+                assert.equal(Number(only(h).number), number);
+                const power = only(h).stateOf("powerSource") as Record<string, unknown> & { attributeList: unknown[] };
+                assert.equal(power.description, "Battery power");
+                assert.ok(!power.attributeList.map(Number).includes(5), "a battery loss must not add the wired source");
+                assert.deepEqual(powerSourceViolations(h, only(h)), []);
+            }
+            assert.ok(!h.logs.slice(logsBefore).some(line => /Recreating/.test(line)), "a battery LOSS never recreates");
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("a smoke alarm WITH a battery keeps its battery PowerSource, unchanged, and is conformant", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.smokeAlarm, { battery: true, states: { batteryLevel: 48 } })], false);
+            const endpoint = only(h);
+            const power = endpoint.stateOf("powerSource") as Record<string, unknown> & { attributeList: unknown[] };
+            assert.equal(power.batPercentRemaining, 96);
+            assert.equal(power.description, "Battery power");
+            assert.ok(power.attributeList.map(Number).includes(12));
+            assert.ok(!power.attributeList.map(Number).includes(5), "no wiredCurrentType alongside a battery");
+            assert.deepEqual(powerSourceViolations(h, endpoint), []);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("a mains alarm still refuses batteryLevel: wired is not a battery", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.smokeAlarm, { battery: false })], false);
+            await rejects(() => h.registry.setState(1, { batteryLevel: 50 }), ErrorCode.malformedArgs);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("the restart path builds the same wired shape (restore of an entry saved with no battery)", async () => {
+        // An alarm exported by 0.19.0 is in the endpoint map as role smokeAlarm,
+        // battery absent. The boot-time restore builds it from that entry alone,
+        // so the wired PowerSource has to come from the ROLE, not from a flag the
+        // old entry never had.
+        const h = await harness();
+        try {
+            await h.registry.restore([spec(1, Role.coAlarm, { battery: false, reachable: false })]);
+            const endpoint = only(h);
+            assert.ok(descriptorOf(endpoint).serverList.map(Number).includes(47));
+            assert.deepEqual(powerSourceViolations(h, endpoint), []);
+            // ...and the very next attach with the same spec is an ordinary update: no recreate.
+            assert.equal(h.registry.liveComposition().get(uniqueIdFor(1))?.battery, false);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("an attach over a restored mains alarm is an update, not a remove-and-re-add", async () => {
+        const h = await harness();
+        try {
+            await h.registry.restore([spec(1, Role.smokeAlarm, { battery: false, reachable: false })]);
+            const before = Number(only(h).number);
+            const logsBefore = h.logs.length;
+            await h.registry.reconcile([spec(1, Role.smokeAlarm, { battery: false })], false);
+            assert.equal(Number(only(h).number), before);
+            assert.ok(
+                !h.logs.slice(logsBefore).some(line => /Recreating/.test(line)),
+                `unexpected recreate: ${h.logs.slice(logsBefore).join(" | ")}`,
+            );
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("a wired alarm that later reports a battery is recreated as a battery alarm, keeping its number", async () => {
+        const h = await harness();
+        try {
+            const created = await h.registry.upsert(spec(1, Role.smokeAlarm, { battery: false }));
+            const upserted = await h.registry.upsert(spec(1, Role.smokeAlarm, { battery: true }));
+            assert.equal(upserted.endpointNumber, created.endpointNumber);
+            const power = only(h).stateOf("powerSource") as Record<string, unknown>;
+            assert.equal(power.description, "Battery power");
+            assert.deepEqual(powerSourceViolations(h, only(h)), []);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("every OTHER role without a battery still has no PowerSource (the fix is smoke/CO only)", async () => {
+        const h = await harness();
+        try {
+            const others = SUPPORTED_ROLES.filter(r => !(ALARM_ROLES as readonly string[]).includes(r));
+            const specs = others.map((role, index) => spec(index + 1, role, { battery: false }));
+            await h.registry.reconcile(specs, false);
+            const parts = [...h.aggregator.parts];
+            assert.equal(parts.length, others.length);
+            for (const endpoint of parts) {
+                assert.ok(
+                    !descriptorOf(endpoint).serverList.map(Number).includes(47),
+                    `${endpoint.id} gained a PowerSource it never had`,
+                );
+                assert.deepEqual(powerSourceViolations(h, endpoint), [], `${endpoint.id}`);
+            }
         } finally {
             await h.close();
         }

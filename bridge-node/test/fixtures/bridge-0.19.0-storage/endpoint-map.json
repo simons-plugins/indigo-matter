@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "endpoints": {
+    "indigo-333": {
+      "number": 2,
+      "role": "coAlarm",
+      "label": "Fixture CO Alarm",
+      "deviceId": 333
+    },
+    "indigo-444": {
+      "number": 3,
+      "role": "smokeAlarm",
+      "label": "Fixture Smoke Alarm",
+      "battery": true,
+      "deviceId": 444
+    }
+  }
+}
