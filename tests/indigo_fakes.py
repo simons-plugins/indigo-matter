@@ -302,13 +302,21 @@ class FakeDev:
         raise ValueError(f"{self.name}: {problem}")
 
     def _write_state(self, key, value, ui_value):
+        """The display-text model MEASURED on Indigo 2026.1 (issue #397).
+
+        ``uiValue=""`` removes ``key.ui``; a non-empty one sets it. A write with no uiValue
+        removes ``key.ui`` on an int/float state (the display falls back to the raw value) but
+        KEEPS it on a bool or str state, even when the value changes. ``"" on a numeric state``
+        was not measured; the fake treats it as removal.
+        """
         self.states[key] = value
-        # Real Indigo's states dict answers a "key.ui" lookup with the display
-        # value from a uiValue-bearing write (used by both fix A's evidence check
-        # and fix D's reachable/unreachable column text). A write WITHOUT a uiValue
-        # leaves the old display string alone - the pessimistic case.
-        if ui_value is not None:
-            self.states[f"{key}.ui"] = ui_value
+        ui_key = f"{key}.ui"
+        if ui_value == "":
+            self.states.pop(ui_key, None)
+        elif ui_value is not None:
+            self.states[ui_key] = ui_value
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            self.states.pop(ui_key, None)
 
     def stateListOrDisplayStateIdChanged(self):
         self.state_list_rebuilds += 1
