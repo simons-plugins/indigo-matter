@@ -697,7 +697,7 @@ export interface BridgeFacade {
      */
     onWindowClosed(listener: (reason: WindowClosedReason) => void): void;
     /** The same seam for §5 `command`, emitted when an ecosystem acts. */
-    onCommand(listener: (data: CommandEventData) => void): void;
+    onCommand(listener: (data: CommandEventData) => void | boolean): void;
     /** The same seam for §5 `drift_detected` (§4.3). */
     onDriftDetected(listener: (drift: DriftEntry[]) => void): void;
     /**

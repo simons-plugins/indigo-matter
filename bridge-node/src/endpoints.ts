@@ -595,7 +595,12 @@ const POWER_SOURCE = "powerSource";
 /** What a behaviour override needs in order to raise a §5 `command` event. */
 interface CommandSink {
     indigoDeviceId: number;
-    emit: (data: CommandEventData) => void;
+    /**
+     * `false` means the command reached nobody (no protocol server, or no
+     * client attached); anything else means it was handed on. Only the
+     * `failWithoutSink` roles read it (#423).
+     */
+    emit: (data: CommandEventData) => void | boolean;
     log: (message: string) => void;
     /** #203 — where this endpoint's timed-on countdown marker lives; see {@link CountdownHooks}. */
     countdown?: CountdownHooks;
@@ -659,7 +664,9 @@ const COMMAND_SINKS = new Map<string, CommandSink>();
  * decision in {@link watchCommands}.
  *
  * **`failWithoutSink` is the deliberate exception, and it is for `doorLock`
- * only.** A missing sink means the plugin is gone (Indigo reloading it, the
+ * only.** A missing sink, or a sink whose `emit` answers `false` (no protocol
+ * server yet, or no client attached — #423: a restored endpoint keeps its sink
+ * across a plugin disconnect), means the plugin is gone (Indigo reloading it, the
  * socket down mid-invocation) so the command reaches nothing at all. For a lamp
  * that is a warn-and-return: the ecosystem shows the light on, the next attach
  * pushes the truth back, and nobody was misled about anything that matters. For
@@ -688,14 +695,25 @@ function emitCommand(
         }
         return;
     }
+    let delivered = true;
     try {
-        sink.emit({ indigoDeviceId: sink.indigoDeviceId, command, args });
+        delivered = sink.emit({ indigoDeviceId: sink.indigoDeviceId, command, args }) !== false;
     } catch (error) {
+        delivered = false;
         try {
             sink.log(`Dropped ${command} for endpoint ${sink.indigoDeviceId}: ${describeErrorWithStack(error)}`);
         } catch {
             // The logger itself failed; there is nowhere left to report.
         }
+    }
+    // #423: a sink exists for every restored endpoint and survives the plugin's
+    // socket closing, so "no sink" alone is not "the plugin is gone". The
+    // answer that matters is whether the event actually went anywhere.
+    if (!delivered && failWithoutSink) {
+        throw new StatusResponseError(
+            `${command} cannot be delivered: the Indigo plugin is not connected to this bridge`,
+            Status.Failure,
+        );
     }
 }
 
@@ -3399,7 +3417,7 @@ export function isEcosystemChange(context: unknown): boolean {
 export function watchCommands(
     endpoint: Endpoint,
     spec: { indigoDeviceId: number; role: RoleValue; publishedAs: string },
-    emit: (data: CommandEventData) => void,
+    emit: (data: CommandEventData) => void | boolean,
     log: (message: string) => void = () => {},
     countdown?: CountdownHooks,
 ): () => void {

@@ -256,7 +256,7 @@ const COMMISSIONABLE_CHECK_MS = 60_000;
 export class BridgeNode implements BridgeFacade {
     #server?: ServerNode;
     #registry?: EndpointRegistry;
-    #command?: (data: CommandEventData) => void;
+    #command?: (data: CommandEventData) => void | boolean;
     #driftListener?: (drift: DriftEntry[]) => void;
     #fabricsListener?: (fabrics: FabricInfo[], change: string) => void;
     #commissionedListener?: () => void;
@@ -485,7 +485,15 @@ export class BridgeNode implements BridgeFacade {
             // and firmware alongside a child's should not be shown two answers.
             bridgeIdentity: this.bridgedIdentity,
             log: message => this.log(message),
-            emit: data => this.#command?.(data),
+            // #423: with no listener registered the command reaches nobody. Say so (`false`) rather than
+            // `undefined`, which `emitCommand` reads as "handed on" and answers a lock invoke with success.
+            emit: data => {
+                if (this.#command === undefined) {
+                    this.log(`Dropping command event for device ${data.indigoDeviceId} (${data.command}): no protocol server is listening yet`);
+                    return false;
+                }
+                return this.#command(data);
+            },
             // #203 — markers live in their own `countdowns.json`, deliberately NOT in the
             // endpoint map (the identity witness), and a failed recovery goes out through `warnings`.
             countdowns: this.#countdowns,
@@ -1865,7 +1873,7 @@ export class BridgeNode implements BridgeFacade {
     }
 
     /** §5: the sink for `command`. One listener, last registration wins. */
-    onCommand(listener: (data: CommandEventData) => void): void {
+    onCommand(listener: (data: CommandEventData) => void | boolean): void {
         this.#command = listener;
     }
 

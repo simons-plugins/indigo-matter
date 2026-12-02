@@ -1368,6 +1368,16 @@ command for a device no longer exported gets no action and a warning (PRD §7
 race row — the node responds to the ecosystem with failure when the endpoint
 is already gone).
 
+**A `command` with no client attached (issues #422, #423; node behaviour only, no frame changes).** An
+event has nowhere to go while no plugin client is attached (the start-up window, a plugin reload). The
+node logs `Dropping command event … no client is attached` for every such command, including those
+that arrive before the protocol server is listening, and the endpoint's reading is not changed. For
+`doorLock` it also **fails the controller's `LockDoor`/`UnlockDoor`** (a Matter `Failure` status, so
+the controller reports the lock as not responding); every other role is dropped and the controller is
+told success, and the next `attach` pushes the truth back. There is still no frame by which the node
+learns that an attached plugin failed to act on a command, so a lock command that reached the plugin is
+answered as success whatever the plugin then does; `lockState` moves only on the plugin's `set_state`.
+
 **`args.reason` (issue #203, additive — `protocolVersion` stays 2).** A `command` the NODE raises
 itself rather than relaying an ecosystem may carry `args.reason`. The only value today is
 `"countdown_lost_on_restart"`, on `{"command": "onOff", "args": {"value": false, "reason":

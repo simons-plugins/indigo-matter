@@ -144,8 +144,8 @@ export interface EndpointRegistryOptions {
     warn?: (key: string, message: string | undefined) => void;
     /** The aggregator every bridged child is added to. */
     aggregator: Endpoint;
-    /** Sink for §5 `command` events. */
-    emit: (data: CommandEventData) => void;
+    /** Sink for §5 `command` events. `false` = delivered to nobody (#423); see `endpoints.ts` `emitCommand`. */
+    emit: (data: CommandEventData) => void | boolean;
     log?: (message: string) => void;
     /**
      * The identity fields every child's Bridged Device Basic Information carries
