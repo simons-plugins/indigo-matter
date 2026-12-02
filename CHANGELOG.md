@@ -3,6 +3,37 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.41.0 — The plugin now installs bridge node 0.19.0, and two failure log lines are corrected
+
+**To get bridge node 0.19.0, run the "Install/update the Matter bridge" menu item once** (Plugins > Matter).
+Updating the plugin does not update the bridge node by itself. Until you do, the plugin keeps working with
+the node you have, and the behaviours below stay as they were.
+
+- This plugin release installs bridge node 0.19.0 (it installed 0.18.0). That turns on what 2026.40.0 added
+  and what had been waiting for it: one exported device that cannot be built, updated or removed no longer
+  stops the rest (the node carries on, stays attached, and reports the device), the log names the failed
+  device once, a failed create is retried (when the device changes, and about every 5 minutes), and a stuck
+  removal of every device is noticed. It also includes the fix for #404.
+- A failed single export used to log a general "upsert_endpoint ... failed" line that said the device "is
+  not exported until the next reconnect/attach", which was wrong: the plugin retried it about 5 minutes
+  later with no reconnect, and the "export problem" line naming the device followed. Both lines are still
+  logged (the general line is the only report if the status read after it fails), but the general line now
+  says what really happens next. For a create on a 0.19.0 node: if the node reports it as failed the plugin
+  names it in a following line and retries (when the device changes, at most once a minute, and about every
+  5 minutes otherwise). For a rename or other change to a device that is already exported: the accessory
+  stays as it was and the change is applied at the next reconnect. Where nothing retries (an older node, or
+  a refusal the node does not record) it still says "next reconnect/attach". A failed removal now says the
+  accessory may still be in your ecosystems and is removed at the next reconnect or when the plugin
+  next starts.
+- The "export problem ... could not be removed" warning now also says when the removal is tried again. While
+  other devices are still exported that is at the next reconnect or when the plugin next starts. (The
+  5-minute retry is only for an un-export of every device, not for one failed removal.) It is said once with that warning, not at every poll.
+
+Tried on real hardware (one test server): a clean attach of 64 accessories, one injected create failure and
+one injected removal failure, with bridge node 0.19.0. Not run on hardware: retrying when a device's state
+changes, and this release's two log-line changes (the reworded single-operation failure line and the removal
+note). Those are covered by the automated tests only.
+
 ## 2026.40.2 — A node's real power or energy reading is no longer reset to 0 when the device restarts
 
 - A Matter node device that has a real power or energy meter of its own (an ordinary reading on endpoint 0,
