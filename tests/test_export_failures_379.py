@@ -1502,6 +1502,18 @@ class TestSingleOperationFailureLine:
         assert "every %d seconds" % export_bridge.EXPORT_RETRY_INTERVAL in said
         assert "every %d minutes" % (export_bridge.EXPORT_BACKGROUND_RETRY_INTERVAL // 60) in said
 
+    def test_a_timeout_on_an_older_node_keeps_the_plain_tail_with_no_retry_promise(self, h, mock_logger):
+        self._node(h, "0.18.0")
+        self._fail_upsert(h, TimeoutError("no answer"))
+        said = warnings_of(mock_logger)
+        assert "The device is not exported until the next reconnect/attach." in said
+        assert "retries" not in said
+
+    def test_a_prerelease_of_0_19_0_is_treated_as_0_19_0(self, h, mock_logger):
+        self._node(h, "0.19.0-rc.1")
+        self._fail_upsert(h, self._internal())
+        assert "retries the create" in warnings_of(mock_logger)
+
     def test_a_create_with_no_answer_says_the_same(self, h, mock_logger):
         self._node(h, "0.19.0")
         self._fail_upsert(h, TimeoutError("no answer"))
@@ -1551,12 +1563,18 @@ class TestSingleOperationFailureLine:
     def test_a_failure_still_warns_when_the_status_poll_never_succeeds(self, h, mock_logger):
         self._node(h, "0.19.0")
         self._fail_upsert(h, self._internal("injected"))
-        assert "upsert_endpoint dev 102 failed" in warnings_of(mock_logger)
+        h.client.fail["get_status"] = TimeoutError()
+        for _ in range(3):
+            h.bridge.health_tick()
+        assert "get_status" in h.client.names()                 # the poll really ran, and failed
+        said = warnings_of(mock_logger)
+        assert "upsert_endpoint dev 102 failed" in said and "export problem" not in said
 
     def test_the_per_device_line_and_the_generic_line_are_both_true_lines(self, h, mock_logger):
         self._node(h, "0.19.0")
         self._fail_upsert(h, self._internal())
-        h.bridge._apply_export_failures(status([failure()]))
+        h.client.status = status([failure()])
+        h.bridge.health_tick()                                  # the real path: the status poll
         said = warnings_of(mock_logger)
         assert said.count("export problem") == 1 and "failed —" in said
 
@@ -1586,7 +1604,7 @@ def _failed(exc):
 
 class TestFailedRemovalSaysWhenItIsTriedAgain:
     """A removal that fails while other devices stay exported is not retried by the 5-minute poll
-    (that runs only while nothing is exported). It waits for the next reconnect or plugin start,
+    (that is only for an un-export of every device). It waits for the next reconnect or plugin start,
     and the one warning that names it must say so."""
 
     def test_the_removal_warning_says_it_waits_for_a_reconnect_while_others_are_exported(
@@ -1628,12 +1646,13 @@ class TestFailedRemovalSaysWhenItIsTriedAgain:
         assert said.count("export problem") == 2
         assert "next reconnect or when the plugin next starts" not in said
 
-    def test_an_empty_store_without_a_debt_does_not_promise_a_five_minute_retry(self, h, mock_logger):
-        """Nothing retries a removal without a debt, so "about every 5 minutes" would be false."""
+    def test_an_empty_store_without_a_debt_adds_no_retry_note(self, h, mock_logger):
+        """No client runs with nothing exported and nothing retries a removal without a debt: the
+        warning says nothing about a retry rather than something untrue."""
         for device_id in list(h.bridge._store.ids()):
             h.bridge._store.remove(device_id)
         assert len(h.bridge._store) == 0
         h.bridge._apply_export_failures(status([failure(stage="remove", live=True)]))
         said = warnings_of(mock_logger)
-        assert "tried again at the next reconnect or when the plugin next starts" in said
-        assert "minutes" not in said
+        assert "could not be removed" in said
+        assert "tried again" not in said and "minutes" not in said

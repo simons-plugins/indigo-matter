@@ -2444,9 +2444,7 @@ class ExportBridge:
         except Exception:  # pylint: disable=broad-except
             return ""       # a note must not lose the warning (or the batch) it belongs to
         if empty:
-            # Not reachable through a debt, and nothing retries a removal without one: the
-            # un-export's 5-minute wording would be false here.
-            return ". It is not removed yet; it is tried again at the next reconnect or when the plugin next starts."
+            return ""       # no client runs with nothing exported, so nothing would retry it: say nothing
         return (". It is not removed yet; other devices are still exported, so it is tried again at "
                 "the next reconnect or when the plugin next starts.")
 

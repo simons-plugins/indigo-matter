@@ -26,12 +26,13 @@ the node you have, and the behaviours below stay as they were.
   accessory may still be in your ecosystems and is removed at the next reconnect or when the plugin
   next starts.
 - The "export problem ... could not be removed" warning now also says when the removal is tried again. While
-  other devices are still exported that is at the next reconnect or when the plugin next starts (the
-  5-minute retry only runs while nothing is exported). It is said once with that warning, not at every poll.
+  other devices are still exported that is at the next reconnect or when the plugin next starts. (The
+  5-minute retry is only for an un-export of every device, not for one failed removal.) It is said once with that warning, not at every poll.
 
-How much of this has been tried on real hardware: the failure handling was exercised on one test server with
-one injected create failure and one injected removal failure. Retrying when a device's state changes was
-not exercised on hardware; it is covered by the automated tests only.
+Tried on real hardware (one test server): a clean attach of 64 accessories, one injected create failure and
+one injected removal failure, with bridge node 0.19.0. Not run on hardware: retrying when a device's state
+changes, and this release's two log-line changes (the reworded single-operation failure line and the removal
+note). Those are covered by the automated tests only.
 
 ## 2026.40.2 — A node's real power or energy reading is no longer reset to 0 when the device restarts
 
