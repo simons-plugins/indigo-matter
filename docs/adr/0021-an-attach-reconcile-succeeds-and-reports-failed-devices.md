@@ -3,8 +3,8 @@ parent: Decisions
 nav_order: 21
 title: "ADR-0021: An attach reconcile succeeds and reports the devices that failed"
 
-status: "proposed"
-date: 2026-12-01
+status: "accepted"
+date: 2026-12-02
 decision-makers: solo (Simon)
 consulted: none
 informed: none
@@ -94,12 +94,90 @@ failed, and needs no protocol version bump that would halt export on every insta
   `export-failed:<publishedAs>`, text starting `export failed for device`, withdrawn on recovery.
 * `ConfigurationVersion` is bumped once if any add or close succeeded, whatever else failed.
 
+**Plugin-side handling (plugin 2026.40.0, issue #379 part 2).** The plugin reads the list after every
+attach and status poll and acts on it, only when the key was SENT (an absent key is "unknown", never "none
+failed"; a value that is not a list at all is unknown too):
+
+* **Warn once per identity.** One WARNING per failed `publishedAs`, naming the Indigo device (its Indigo
+  name, else the node's label, else "unnamed device", and its id), what failed at that `stage`, whether the
+  accessory is still in the ecosystems (`live`) and the node's `reason`. Latched on `(stage, live)`: a
+  standing failure is said once, a change is said again. The latch survives a reconnect (a bouncing socket
+  must not repeat it), is cleared when the node stops sending the list, and starts empty each plugin run.
+  Entries that could not be read are counted and said once per count. When an identity leaves the list: a
+  `remove` entry logs that the accessory has now been removed from the ecosystems; any other logs "exported
+  again" only if the device now has an endpoint in `endpoints`; otherwise it was un-exported and the latch
+  is dropped silently.
+* **Node warnings.** The node's own prefixed `warnings` are hidden only when the plugin fully handled the
+  list and no entry was unreadable; if the handler fails (one latched warning, health becomes unknown) or
+  entries could not be read, the node's text is kept because it is then the only report.
+* **Retry rule.** A device whose entry is `create` or `recreate` and which has no endpoint cannot take
+  `set_state` (a `rekey` entry is never retried: the node refuses a plain upsert for it and records
+  nothing). A state change for it sends a full `upsert_endpoint` instead, at most once per device per 60
+  seconds and one in flight, and reads `get_status` back (the upsert answers only an endpoint number). A
+  change dropped by that limit is not lost: the status poll sends exactly one retry, built from the current
+  state, once the 60 seconds have passed. A device that never changes is also retried from the poll every 5
+  minutes (gentler, because nothing asked for it and a permanent failure would otherwise cost a create
+  attempt per minute for ever). A retry failure is a WARNING once per device and error code unless it is the
+  node's own recorded `internal` failure (debug). After any successful `upsert_endpoint` or
+  `remove_endpoint` the local snapshot is updated at once. A device whose failure is `live: true` and has
+  an endpoint keeps receiving `set_state`.
+* **Debt rule.** The outstanding un-export debt (`replace_all`) is not discharged while the status lists a
+  `remove` entry (that accessory is still published) or cannot be confirmed (unreadable entries, a list
+  that is not a list, or an unknown stage, which could be a removal). The plugin warns, keeps the debt and,
+  in the attach-handler path, keeps the client and agent running. The rule lives in one method used by the
+  reconnect handshake, a mid-session attach and the retry below; its warning is said when the debt first
+  sticks or the (stuck count, unconfirmable, retry mode) triple changes (the mode is whether the poll retries
+  it, which depends on whether anything is exported), and discharging says so once. While connected
+  AND nothing is exported, the status poll re-sends the empty `replace_all` attach every 5 minutes (one in
+  flight, skipped while a reattach or the mid-session un-export runs, not treated as a reconnect, a failed
+  retry warned once per streak). It is deliberately not done while devices are exported: it would need a
+  spec list built and sent while upserts, removals and migrates continue, and a stale or incomplete list
+  sent with `replace_all` removes accessories the allow-list holds. With devices exported the debt is tried
+  again at the next reconnect (which builds and sends in one step) or when the plugin starts, and the
+  warning says exactly that. With an empty store the retry's store check and its frame write have no await
+  between them (traced to the websocket `send`), so an export written earlier makes it skip, and one
+  written later puts its `upsert_endpoint` frame after the attach, which the node applies in receipt order
+  (`ws-server.ts` chains frames). The mid-session un-export path
+  names the stuck accessories, keeps the debt, and closes as before; the debt is tried again at the next
+  attach.
+* **A failed Indigo lookup is not a deletion.** Building the spec list treats only "no such device"
+  (`KeyError`/`None` from an injected lookup) as a confirmed deletion that queues the allow-list entry and
+  its accessory for permanent removal. Any other lookup failure is re-read once (a transient IPC hiccup
+  usually clears); if it fails again the device is left out of that build, warned once per streak, and the
+  build reports itself incomplete (`endpoint_specs_checked`). **The node's reconcile withdraws every live
+  accessory missing from an attach's list**, with or without `replace_all` (the mass-removal guard only
+  fires when nothing would survive), so a list that goes into a full re-sync without that device
+  withdraws its accessory until the next attach, and it has no `failedEndpoints` entry, so nothing retries
+  it. The user-initiated migrate `reattach` therefore refuses to send an incomplete list ("saved, but the
+  bridge node was not told"). The reconnect handshake does not: it builds its list with the same function
+  and still sends it, and still sends `replace_all` when a debt is owed or every entry was skipped (an
+  empty list). A blanket handshake guard was considered and rejected, because a lookup that keeps failing
+  for one id would keep the whole bridge unattached and be reported as "node unreachable". The one-retry
+  re-read is the partial step taken; the remaining exposure (one failed lookup in an ordinary attach
+  withdraws that one accessory until the next attach, with or without a debt, and an all-failed list
+  empties the node) is recorded here and is not fixed by this decision. When every entry fails the lookup the
+  "none can be bridged" warning says so.
+* **Callers that report success.** A migrate counts only `rekey`, `create`, `recreate` and `remove` entries
+  for its device or new identity as "not applied"; an `update` or `state` entry means the re-key stayed
+  applied and gives a separate warning; a list that was sent but not fully readable (or an unknown stage)
+  answers "saved, but whether the bridge node applied it is unknown". An older node keeps the old
+  behaviour.
+* **Two health states, final under ADR-0007.** `matterBridgeHealth` gains `exportFailures` (Integer: the
+  accessories the node could not build, update, re-key or remove, plus failure reports the plugin could not
+  read; `-1` with uiValue "unknown", rather than 0, when the node did not send a readable list or health is
+  unknown) and `exportFailuresDetail` (failed accessory labels, bounded, empty when none or unknown). The
+  export dialog marks an exported device's row from the same in-memory snapshot, which is dropped whenever
+  the client goes away or health is marked unknown.
+* **Refused-attach texts** say a node is older than 0.19.0 only when its hello version proves it (a
+  `0.19.0` pre-release is not older), point at the Install/update menu only when the pinned version carries
+  the fix, and mention partial application only for refusals that can be a mid-reconcile stop (`internal`).
+
 ### Consequences
 
 * Good, because the plugin stays attached and the other devices keep receiving state.
 * Good, because the failure is named, structured and attributed to the right identity, and old plugins
   still see a warning.
-* Bad, because an old plugin (plugin 2026.39.11 until the plugin-side handling ships) sees every attach
+* Bad, because an old plugin (plugin 2026.39.11 and earlier) sees every attach
   as a success: under `replace_all` a `remove`-stage failure leaves the endpoint published while the
   plugin clears its un-export debt (and stops the node, so the memory-only warning is never read), and a
   `rekey`-stage failure leaves the identity driven by the old device while the plugin confirms the
@@ -110,14 +188,15 @@ failed, and needs no protocol version bump that would halt export on every insta
 * Bad, because a reconcile in which every operation fails and nothing ends up published (for example two
   unrelated create failures on an empty bridge) is a whole-attach error even if the causes are unrelated.
 * Bad, because the node change reaches nobody until bridge-node 0.19.0 is published and the plugin pin
-  moves, and the plugin does not act on the field until a follow-up change.
+  moves; plugin 2026.40.0 reads the field but sees it only from a 0.19.0 node.
 
 ### Confirmation
 
 `bridge-node/test/registry.test.ts` ("an attach reconcile attempts every device ..." and "failures are
 per accessory identity ..."), `bridge-node/test/protocol.test.ts`, `bridge-node/test/fixtures.test.ts`,
 `bridge-node/test/restore.test.ts`, `bridge-node/test/persistence.test.ts`,
-`tests/test_bridge_protocol_frames.py`, and the golden frames `attach_with_failed_endpoint` and
+`tests/test_bridge_protocol_frames.py`, `tests/test_export_failures_379.py` (the plugin-side handling),
+and the golden frames `attach_with_failed_endpoint` and
 `get_status_failed_endpoints`.
 
 ## More Information

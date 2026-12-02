@@ -317,7 +317,7 @@ bridge-node 0.19.0).** Once mutation starts, each operation is attempted on its 
 fails is recorded in the result's `failedEndpoints` (§4.3) and the reconcile carries on and
 resolves, so the plugin attaches, keeps pushing state for the devices that did work, and can warn
 about the ones that did not. A client MUST read `failedEndpoints` after a successful attach (the
-plugin does from part 2 of #379; plugin 2026.39.11 does not read it yet and behaves as an "old
+plugin does from 2026.40.0; plugin 2026.39.11 and earlier do not and behave as an "old
 plugin" in §4.3). An `attach` with a non-empty list is a partial success. Removals and rekeys are
 isolated like creates and updates: a failed close leaves its endpoint published and the batch
 goes on.
@@ -1089,8 +1089,8 @@ and is still never repaired. Each entry is a `DriftEntry`:
   (`FAILED_ENDPOINT_WARNING_PREFIX` in `protocol.ts`, `bridge_protocol.py`); the Python suite pins it
   against `protocol.ts`, and the two sides agree on the warning text through the shared golden frames.
 
-  **Caveats for an OLD plugin against a 0.19.0 node** (plugin 2026.39.11 is one until part 2 of #379
-  ships). An old plugin sees every attach as a success and cannot tell what a success hides. Two
+  **Caveats for an OLD plugin against a 0.19.0 node** (plugin 2026.39.11 and earlier; 2026.40.0
+  reads the list and handles both cases below). An old plugin sees every attach as a success and cannot tell what a success hides. Two
   failure shapes matter: under `intent: "replace_all"` a `remove`-stage failure leaves the endpoint
   published while the plugin clears its un-export debt as if it had gone (and the plugin stops the
   node right after such an attach, so the memory-only `warnings` entry is never read); and a

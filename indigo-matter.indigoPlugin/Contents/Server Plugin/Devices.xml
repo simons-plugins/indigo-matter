@@ -1398,7 +1398,8 @@
          States are deliberately minimal (ADR-0007: a shipped state is
          permanent) — `subscriptionHealth` is what a trigger binds to;
          `churnDetail` is read-along context, naming the peer(s), never
-         meant to be bound to on its own.
+         meant to be bound to on its own. Since issue #379 `exportFailures` is a
+         second trigger target (see its states below).
 
          Issue #288 added the ten `fabric<N>Name`/`fabric<N>Health` states
          below: `subscriptionHealth` alone cannot say WHICH paired ecosystem
@@ -1494,6 +1495,32 @@
                 <TriggerLabel>Fabric Slot 5 Health</TriggerLabel>
                 <TriggerLabelPrefix>Fabric slot 5 health is</TriggerLabelPrefix>
                 <ControlPageLabel>Fabric 5 Health</ControlPageLabel>
+            </State>
+            <!-- Issue #379: bridge-node 0.19.0+ reports each accessory it could not build,
+                 update, re-key or remove in `failedEndpoints`; bridge_health.
+                 _apply_export_failures writes these two. `exportFailures` is the second
+                 trigger target of this device (after subscriptionHealth): the number of
+                 such accessories, PLUS any failure reports the plugin could not read (so it
+                 is never flattering). It is -1 with uiValue "unknown", rather than 0, while
+                 the node did not send a readable list (an older node, a value that is not
+                 a list) or health itself is unknown: 0 would read as an all-clear a trigger
+                 could act on, and -1 fails both "equals 0" and "is greater than 0".
+                 `exportFailuresDetail` is read-along context: the failed accessories'
+                 labels, comma-separated and bounded (longer lists end "… and N more"; an
+                 unreadable-report count is appended after them), empty when there are none
+                 AND while the count is unknown. Shipped states are permanent (ADR-0007),
+                 so these two ids are final. Existing health devices gain them through
+                 plugin.deviceStartComm's stateListOrDisplayStateIdChanged() refresh. -->
+            <State id="exportFailures">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Export Failures</TriggerLabel>
+                <TriggerLabelPrefix>Export failures is</TriggerLabelPrefix>
+                <ControlPageLabel>Export Failures</ControlPageLabel>
+            </State>
+            <State id="exportFailuresDetail">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Export Failures Detail</TriggerLabel>
+                <ControlPageLabel>Export Failures Detail</ControlPageLabel>
             </State>
         </States>
         <UiDisplayStateId>subscriptionHealth</UiDisplayStateId>

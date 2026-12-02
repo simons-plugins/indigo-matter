@@ -2733,3 +2733,106 @@ def test_polarity_applies_to_a_plain_onstate_sensor(plug, devices):
     handler = export_handlers.handler_for("contactSensor")
     assert handler.states_for(dev, {}) == {"contact": False}
     assert handler.states_for(dev, {"stateInvert": True}) == {"contact": True}
+
+
+# ---------------------------------------------------------------------------
+# Issue #379 part 2 — the menus must not claim success over a failed export
+# ---------------------------------------------------------------------------
+class TestExportFailuresInMenus:
+    @staticmethod
+    def _failure(device_id, **kw):
+        import bridge_protocol
+        return bridge_protocol.FailedEndpoint(
+            indigo_device_id=device_id, label="Garage Plug", role="onOffPlugInUnit",
+            published_as=kw.pop("published_as", "indigo-101"), stage=kw.pop("stage", "rekey"),
+            live=True, code="internal", reason="command watcher could not be re-wired")
+
+    def test_a_migrate_the_node_could_not_apply_is_not_confirmed(self, plug, devices, mock_logger):
+        devices.add(RelayDevice(106, "Garage Plug"))
+        plug.exports.upsert(ExportEntry(101, "onOffPlugInUnit"))
+        _bridge_with(plug, attached=True)
+        plug.export_bridge.reattach = Mock(return_value=True)
+        plug.export_bridge.failures_for = Mock(return_value=[self._failure(106)])
+
+        result = plug.menuMigrateExport(
+            {"migrateConfirm": True, "migrateSource": "101", "migrateDevice": "106"})
+
+        assert result[0] is False
+        assert "could not apply it" in str(result[2]["migrateDevice"])
+        plug.export_bridge.failures_for.assert_called_once_with(device_id=106,
+                                                                 published_as="indigo-101")
+        assert "MIGRATED accessory" not in _said(plug.logger.warning.call_args_list)
+        assert "could NOT apply" in _said(plug.logger.error.call_args_list)
+
+    def _migrate(self, plug, devices, failures, state="complete"):
+        devices.add(RelayDevice(106, "Garage Plug"))
+        plug.exports.upsert(ExportEntry(101, "onOffPlugInUnit"))
+        _bridge_with(plug, attached=True)
+        plug.export_bridge.reattach = Mock(return_value=True)
+        plug.export_bridge.failures_for = Mock(return_value=failures)
+        plug.export_bridge.failure_report_state = Mock(return_value=state)
+        return plug.menuMigrateExport(
+            {"migrateConfirm": True, "migrateSource": "101", "migrateDevice": "106"})
+
+    def test_an_update_or_state_entry_means_the_rekey_stayed_applied(self, plug, devices):
+        """A4a: confirmed, with a separate warning that the name/state did not follow."""
+        result = self._migrate(plug, devices, [self._failure(106, stage="update")])
+        assert result[0] is True
+        said = _said(plug.logger.warning.call_args_list)
+        assert "MIGRATED accessory" in said and "name or state could not be updated" in said
+
+    @pytest.mark.parametrize("stage", ["rekey", "create", "recreate", "remove"])
+    def test_these_stages_mean_not_applied(self, plug, devices, stage):
+        result = self._migrate(plug, devices, [self._failure(106, stage=stage)])
+        assert result[0] is False and "could not apply it" in str(result[2]["migrateDevice"])
+
+    def test_a_list_that_could_not_be_fully_read_is_not_a_success(self, plug, devices):
+        """A4b: "not known" must not read as success."""
+        result = self._migrate(plug, devices, [], state="incomplete")
+        assert result[0] is False
+        assert "whether the bridge node applied it is unknown" in str(result[2]["migrateDevice"])
+        assert "MIGRATED accessory" not in _said(plug.logger.warning.call_args_list)
+
+    def test_an_unknown_stage_on_the_new_identity_is_not_a_success(self, plug, devices):
+        import bridge_protocol
+        entry = bridge_protocol.FailedEndpoint(
+            indigo_device_id=106, label="Garage Plug", role="onOffPlugInUnit",
+            published_as="indigo-101", stage="teleport", live=True, code="internal",
+            reason="?", stage_known=False)
+        result = self._migrate(plug, devices, [entry])
+        assert result[0] is False and "unknown" in str(result[2]["migrateDevice"])
+
+    def test_an_older_node_keeps_the_old_behaviour(self, plug, devices):
+        assert self._migrate(plug, devices, [], state="unsent")[0] is True
+
+    def test_a_failed_id_that_is_not_exported_gets_no_marker(self, plug):
+        """No row to mark: a remove-stage failure of an un-exported device is for the log and
+        the health device, not the picker."""
+        plug.exports.upsert(ExportEntry(101, "onOffPlugInUnit"))
+        plug.export_bridge = Mock(export_failed_device_ids=Mock(return_value=frozenset({102})))
+        labels = _labels(plug.getExportCandidates(valuesDict=_values()))
+        assert labels["102"] == "Hall Dimmer" and labels["101"] == "● Study Plug"
+
+    def test_a_migrate_with_no_failure_is_still_confirmed(self, plug, devices):
+        devices.add(RelayDevice(106, "Garage Plug"))
+        plug.exports.upsert(ExportEntry(101, "onOffPlugInUnit"))
+        _bridge_with(plug, attached=True)
+        plug.export_bridge.reattach = Mock(return_value=True)
+        plug.export_bridge.failures_for = Mock(return_value=[])
+        ok, _values_out = plug.menuMigrateExport(
+            {"migrateConfirm": True, "migrateSource": "101", "migrateDevice": "106"})
+        assert ok is True
+
+    def test_the_picker_marks_an_exported_device_whose_export_failed(self, plug):
+        plug.exports.upsert(ExportEntry(101, "onOffPlugInUnit"))
+        plug.exports.upsert(ExportEntry(102, "dimmableLight"))
+        plug.export_bridge = Mock(export_failed_device_ids=Mock(return_value=frozenset({101})))
+        labels = _labels(plug.getExportCandidates(valuesDict=_values()))
+        assert labels["101"] == "● Study Plug — export problem, see log"
+        assert labels["102"] == "● Hall Dimmer"
+
+    def test_a_bridge_that_cannot_answer_costs_no_marker_and_no_picker(self, plug):
+        plug.exports.upsert(ExportEntry(101, "onOffPlugInUnit"))
+        plug.export_bridge = Mock(export_failed_device_ids=Mock(side_effect=RuntimeError("boom")))
+        labels = _labels(plug.getExportCandidates(valuesDict=_values()))
+        assert labels["101"] == "● Study Plug"

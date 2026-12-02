@@ -3392,6 +3392,11 @@ class TestNodeWarningsAreActuallyPolled:
         assert "get_status" not in h.client.names()
 
 
+def _health_writes(dev) -> list:
+    """The churn/slot writes only — #379's `exportFailures` pair is its own change-only write."""
+    return [w for w in dev.writes if not any(kv["key"].startswith("exportFailures") for kv in w)]
+
+
 class TestSubscriptionHealthDevice:
     """§4.3 issue #286 — `matterBridgeHealth`'s states, driven by the node's
     `subscriptionChurn` verdict.
@@ -3498,7 +3503,7 @@ class TestSubscriptionHealthDevice:
             h.bridge.health_tick()
         assert len(h.health_devices) == 1, "the device is resolved once, not recreated per tick"
         dev = h.health_devices[0]
-        assert len(dev.writes) == 1, "a standing verdict must not be rewritten every ~15s tick"
+        assert len(_health_writes(dev)) == 1, "a standing verdict must not be rewritten every ~15s tick"
         assert dev.states["subscriptionHealth"] == "churning"
 
     def test_a_halted_node_reads_unknown(self, bridge_mod, mock_logger, devices):
@@ -3991,7 +3996,7 @@ class TestFabricSlots:
         for _ in range(5):
             h.bridge.health_tick()
         dev = h.health_devices[0]
-        assert len(dev.writes) == 1, "a standing slot plan must not be rewritten every ~15s tick"
+        assert len(_health_writes(dev)) == 1, "a standing slot plan must not be rewritten every ~15s tick"
 
     def test_standing_unchecked_verdict_across_five_ticks_writes_once(
             self, bridge_mod, mock_logger, devices):

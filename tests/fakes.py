@@ -540,6 +540,23 @@ def minimal_device(class_name, dev_id=1, name="Device", plugin_id=OTHER_PLUGIN_I
     return dev
 
 
+def _health_state_ids() -> frozenset:
+    """The ``matterBridgeHealth`` state ids Devices.xml declares (cached)."""
+    global _HEALTH_STATE_IDS  # pylint: disable=global-statement
+    if _HEALTH_STATE_IDS is None:
+        import xml.etree.ElementTree as ET
+        from pathlib import Path
+        path = (Path(__file__).resolve().parent.parent / "indigo-matter.indigoPlugin" / "Contents"
+                / "Server Plugin" / "Devices.xml")
+        device = next(d for d in ET.parse(path).getroot().findall("Device")
+                      if d.get("id") == "matterBridgeHealth")
+        _HEALTH_STATE_IDS = frozenset(el.get("id") for el in device.iter("State"))
+    return _HEALTH_STATE_IDS
+
+
+_HEALTH_STATE_IDS = None
+
+
 class FakeHealthDevice:
     """A stand-in for the `matterBridgeHealth` device (issue #286).
 
@@ -561,12 +578,19 @@ class FakeHealthDevice:
         #: Raise instead of writing — issue #286 review finding 3's
         #: write-failure latch has no other way to be exercised.
         self.fail_writes = False
+        #: Keys written that Devices.xml does not declare — real Indigo drops them.
+        self.discarded: list = []
 
     def updateStatesOnServer(self, kvlist):
         if self.fail_writes:
             raise RuntimeError("updateStatesOnServer failed (fail_writes)")
         self.writes.append(list(kvlist))
         for kv in kvlist:
+            # Real Indigo silently DISCARDS a write to a state the device's list does not have
+            # (the #288 review's finding E). Declared = Devices.xml's matterBridgeHealth states.
+            if kv["key"] not in _health_state_ids():
+                self.discarded.append(kv["key"])
+                continue
             self.states[kv["key"]] = kv["value"]
 
 
