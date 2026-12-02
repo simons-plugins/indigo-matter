@@ -88,6 +88,7 @@ class CO2Handler(_SensorHandler):
 
     cluster_id = 0x040D
     cluster_name = "CarbonDioxideConcentrationMeasurement"
+    flags_null_as_unknown = True
     device_type_id = "matterCO2Sensor"
     decimal_places = 1
     unit = " ppm"
@@ -101,6 +102,7 @@ class PM25Handler(_SensorHandler):
 
     cluster_id = 0x042A
     cluster_name = "PM25ConcentrationMeasurement"
+    flags_null_as_unknown = True
     device_type_id = "matterPM25Sensor"
     decimal_places = 1
     unit = " µg/m³"
@@ -120,6 +122,7 @@ class TVOCHandler(_SensorHandler):
 
     cluster_id = 0x042E
     cluster_name = "TotalVolatileOrganicCompoundsConcentrationMeasurement"
+    flags_null_as_unknown = True
     device_type_id = "matterTVOCSensor"
     decimal_places = 1  # unit device-dependent (ppb or µg/m³) — no suffix until 0x0008 is read
 

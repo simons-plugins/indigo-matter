@@ -82,7 +82,9 @@ CASES = [
 
 
 def _all_states(devices, ds_, node_id):
-    return {i: dict(devices[i].states) for i in ds_._all_dev_ids_for_endpoint(node_id, 1)}  # pylint: disable=protected-access
+    """Every state VALUE of the node's devices; display texts (``.ui``) are #397's concern."""
+    return {i: {k: v for k, v in devices[i].states.items() if not k.endswith(".ui")}
+            for i in ds_._all_dev_ids_for_endpoint(node_id, 1)}  # pylint: disable=protected-access
 
 
 @pytest.mark.parametrize("name,node,path", CASES, ids=[c[0] for c in CASES])
@@ -333,3 +335,307 @@ def test_a_handler_that_accepts_null_receives_it_at_both_sites(
 
 def test_default_for_handlers_is_to_skip_nulls():
     assert ClusterHandler.accepts_null is False
+
+
+# =====================================================================================
+# #397 / ADR-0022: a null measurement or lock reading keeps its value and shows "unknown"
+# =====================================================================================
+
+ILLUMINANCE = _node(120, {"1/1024/0": 20000}, 262)
+PRESSURE = _node(121, {"1/1027/0": 1013}, 773)
+FLOW = _node(122, {"1/1028/0": 25}, 774)
+CO2 = _node(123, {"1/1037/0": 412.0}, 44)
+PM25 = _node(124, {"1/1066/0": 8.0}, 44)
+TVOC = _node(125, {"1/1070/0": 120.0}, 44)
+ENERGY_PLUG = _node(126, {"1/6/0": True, "1/144/8": 1200, "1/145/1": {"energy": 3_600_000}}, 266)
+AIR_QUALITY = _node(127, {"1/91/0": 2}, 44)
+LEVEL_ONLY = _node(128, {"1/8/0": 100, "1/6/0": True}, 257)
+
+# (name, node, null path, state keys that must show "unknown")
+FLAGGED = [
+    ("temperature", TEMP, "1/1026/0", ("sensorValue",)),
+    ("humidity", HUMIDITY, "1/1029/0", ("sensorValue",)),
+    ("illuminance", ILLUMINANCE, "1/1024/0", ("sensorValue",)),
+    ("pressure", PRESSURE, "1/1027/0", ("sensorValue",)),
+    ("flow", FLOW, "1/1028/0", ("sensorValue",)),
+    ("co2", CO2, "1/1037/0", ("sensorValue",)),
+    ("pm25", PM25, "1/1066/0", ("sensorValue",)),
+    ("tvoc", TVOC, "1/1070/0", ("sensorValue",)),
+    ("lock", LOCK, "1/257/0", ("onOffState", "lockState")),
+    ("thermostat-temp", THERMOSTAT, "1/513/0", ("temperatureInput1",)),
+    ("power", ENERGY_PLUG, "1/144/8", ("curEnergyLevel",)),
+    ("energy", ENERGY_PLUG, "1/145/1", ("accumEnergyTotal",)),
+]
+
+
+def _dev_of(ds_, node_id):
+    import indigo
+    return indigo.devices[ds_.lookup(node_id, 1)]
+
+
+def _ui(dev):
+    return {k: v for k, v in dev.states.items() if k.endswith(".ui")}
+
+
+def _values(dev):
+    return {k: v for k, v in dev.states.items() if not k.endswith(".ui")}
+
+
+class _Strict(Exception):
+    pass
+
+
+@pytest.mark.parametrize("name,node,path,keys", FLAGGED, ids=[c[0] for c in FLAGGED])
+def test_a_null_on_a_flagged_attribute_keeps_the_value_and_shows_unknown_live(
+        ds, indigo_env, name, node, path, keys):
+    ds.create_from_raw(node, name)
+    dev = _dev_of(ds, node["node_id"])
+    before = _values(dev)
+    ds.handle_event(_wire(node["node_id"], path, None))
+    assert _values(dev) == before, "the stored value is untouched"
+    for key in keys:
+        assert dev.states[f"{key}.ui"] == "unknown", key
+
+
+@pytest.mark.parametrize("name,node,path,keys", FLAGGED, ids=[c[0] for c in FLAGGED])
+def test_a_null_on_a_flagged_attribute_shows_unknown_via_the_prime_path(
+        ds, indigo_env, name, node, path, keys):
+    ds.create_from_raw(node, name)
+    dev = _dev_of(ds, node["node_id"])
+    before = _values(dev)
+    ds.reconcile_all([{**node, "attributes": {**node["attributes"], path: None}}])
+    assert _values(dev) == before
+    for key in keys:
+        assert dev.states[f"{key}.ui"] == "unknown", key
+
+
+def test_a_lock_that_returns_to_the_same_value_stops_showing_unknown(ds, indigo_env):
+    ds.create_from_raw(LOCK, "Door")
+    dev = _dev_of(ds, 108)
+    ds.handle_event(_wire(108, "1/257/0", None))
+    assert dev.states["onOffState.ui"] == "unknown"
+    ds.handle_event(_wire(108, "1/257/0", 1))  # locked again: the SAME value
+    assert dev.states["onOffState"] is True and dev.states["lockState"] == "locked"
+    assert "onOffState.ui" not in dev.states
+    assert "lockState.ui" not in dev.states
+
+
+def test_the_same_lock_recovery_through_the_keep_error_path(ds, indigo_env):
+    """clear_error=False goes key by key; the "" must reach it and be written once."""
+    ds.create_from_raw(LOCK, "Door")
+    dev = _dev_of(ds, 108)
+    ds.handle_event(_wire(108, "1/257/0", None))
+    kv = [{"key": "onOffState", "value": True}, {"key": "lockState", "value": "locked"}]
+    ds.apply_states(dev.id, kv, clear_error=False)
+    assert "onOffState.ui" not in dev.states and "lockState.ui" not in dev.states
+    calls = len(dev.single_key_calls)
+    ds.apply_states(dev.id, kv, clear_error=False)  # #402 still works: nothing changes, no write
+    assert len(dev.single_key_calls) == calls
+
+
+def test_a_lock_that_changes_value_after_unknown_does_not_keep_unknown(ds, indigo_env):
+    ds.create_from_raw(LOCK, "Door")
+    dev = _dev_of(ds, 108)
+    ds.handle_event(_wire(108, "1/257/0", None))
+    ds.handle_event(_wire(108, "1/257/0", 2))  # unlocked
+    assert dev.states["onOffState"] is False and dev.states["lockState"] == "unlocked"
+    assert "onOffState.ui" not in dev.states and "lockState.ui" not in dev.states
+
+
+def test_a_sensor_recovers_from_unknown_with_its_own_display(ds, indigo_env):
+    ds.create_from_raw(TEMP, "Temp")
+    dev = _dev_of(ds, 103)
+    ds.handle_event(_wire(103, "1/1026/0", None))
+    ds.handle_event(_wire(103, "1/1026/0", 2150))  # the SAME reading as before
+    assert dev.states["sensorValue.ui"] == "21.5 °C"
+
+
+class _TouchFatal:
+    """A device whose every state write raises: proves nothing was written."""
+
+    @staticmethod
+    def arm(dev):
+        def boom(*_a, **_k):
+            raise _Strict("a write happened")
+        dev.updateStatesOnServer = boom
+        dev.updateStateOnServer = boom
+
+
+def test_a_restart_whose_snapshot_is_still_null_writes_nothing(ds, indigo_env):
+    ds.create_from_raw(LOCK, "Door")
+    dev = _dev_of(ds, 108)
+    nulled = {**LOCK, "attributes": {**LOCK["attributes"], "1/257/0": None}}
+    ds.reconcile_all([nulled])
+    assert dev.states["onOffState.ui"] == "unknown"
+    restarted = type(ds)(ds.registry, ds.logger)          # a new plugin run: no in-memory memory
+    _TouchFatal.arm(dev)
+    restarted.reconcile_all([nulled])                      # would raise if it wrote
+    restarted.handle_event(_wire(108, "1/257/0", None))
+    assert dev.states["onOffState.ui"] == "unknown"
+
+
+def test_the_flag_write_keeps_the_error_and_fires_no_trigger(ds, indigo_env):
+    ds.create_from_raw(TEMP, "Temp")
+    dev = _dev_of(ds, 103)
+    dev.errorState = "unreachable"
+    dev.single_key_calls.clear()
+    ds.handle_event(_wire(103, "1/1026/0", None))
+    assert dev.errorState == "unreachable"
+    assert dev.single_key_calls, "the flag was written"
+    for call in dev.single_key_calls:
+        assert call["clearErrorState"] is False
+        assert call["triggerEvents"] is False
+        assert call["uiValue"] == "unknown"
+
+
+class _TwoAttr(_Stub):
+    """Attribute 0 reports a real value for onOffState; attribute 1 (null) maps to it too."""
+    unknown_on_null = {1: ("onOffState",)}
+
+    def on_attribute_update(self, indigo_dev, attribute_id, value):
+        return {"onOffState": value} if attribute_id == 0 and value is not None else {}
+
+
+def test_a_real_value_in_the_same_snapshot_wins_over_a_null_for_the_same_key(indigo_env, mock_logger):
+    stub_ds = _stub_ds(indigo_env, mock_logger, _TwoAttr(False, accepts_null=False))
+    stub_ds.create_from_raw(RELAY, "Plug")
+    dev = indigo_env[1][stub_ds.lookup(101, 1)]
+    snapshot = {**RELAY, "attributes": {**RELAY["attributes"],
+                                        f"1/{STUB_CLUSTER}/0": False, f"1/{STUB_CLUSTER}/1": None}}
+    stub_ds.reconcile_all([snapshot])
+    assert dev.states["onOffState"] is False
+    assert "onOffState.ui" not in dev.states
+    # and the null alone, with no real value alongside, does flag it
+    stub_ds._null_warned.clear()
+    attrs = {k: v for k, v in RELAY["attributes"].items() if k != "1/6/0"}
+    lone = {**RELAY, "attributes": {**attrs, f"1/{STUB_CLUSTER}/1": None}}
+    stub_ds.reconcile_all([lone])
+    assert dev.states["onOffState.ui"] == "unknown"
+
+
+OUT_OF_SCOPE = [
+    ("occupancy", OCCUPANCY, "1/1030/0"),
+    ("contact", CONTACT, "1/69/0"),
+    ("onoff", RELAY, "1/6/0"),
+    ("level", DIMMER, "1/8/0"),
+    ("air-quality-enum", AIR_QUALITY, "1/91/0"),
+    ("thermo-heat-setpoint", THERMOSTAT, "1/513/18"),
+    ("thermo-mode", THERMOSTAT, "1/513/28"),
+]
+
+
+@pytest.mark.parametrize("name,node,path", OUT_OF_SCOPE, ids=[c[0] for c in OUT_OF_SCOPE])
+def test_an_out_of_scope_null_is_not_flagged(ds, indigo_env, mock_logger, name, node, path):
+    ds.create_from_raw(node, name)
+    dev = _dev_of(ds, node["node_id"])
+    ds.handle_event(_wire(node["node_id"], path, None))
+    ds.reconcile_all([{**node, "attributes": {**node["attributes"], path: None}}])
+    assert not [k for k, v in _ui(dev).items() if v == "unknown"]
+    assert any("keeps its last value" in m for m in _null_infos(mock_logger))
+
+
+def test_a_battery_null_and_a_setting_null_are_not_flagged(ds, indigo_env):
+    node = _node(109, {"1/1026/0": 2000, "1/47/12": 200, "1/47/31": []}, 770)
+    ds.create_from_raw(node, "Battery temp")
+    dev = _dev_of(ds, 109)
+    ds.handle_event(_wire(109, "1/47/12", None))
+    assert not [v for v in _ui(dev).values() if v == "unknown"]
+
+
+def test_a_handler_with_no_table_entry_is_never_flagged(indigo_env, mock_logger):
+    stub = _Stub(False, accepts_null=False)
+    stub_ds = _stub_ds(indigo_env, mock_logger, stub)
+    stub_ds.create_from_raw(_stub_node(None), "Plug")
+    dev = indigo_env[1][stub_ds.lookup(101, 1)]
+    assert not [v for v in _ui(dev).values() if v == "unknown"]
+
+
+def test_accepts_null_handlers_still_get_the_null_and_are_never_flagged(indigo_env, mock_logger):
+    stub = _Stub(False, accepts_null=True)
+    stub.unknown_on_null = {0: ("onOffState",)}
+    stub_ds = _stub_ds(indigo_env, mock_logger, stub)
+    stub_ds.create_from_raw(_stub_node(None), "Plug")
+    dev = indigo_env[1][stub_ds.lookup(101, 1)]
+    assert stub.calls == [None]
+    assert "onOffState.ui" not in dev.states
+
+
+def test_a_failure_while_flagging_cannot_stop_the_drop_or_the_info(ds, indigo_env, mock_logger):
+    ds.create_from_raw(TEMP, "Temp")
+    dev = _dev_of(ds, 103)
+    handler = ds.registry.handler_for_cluster(0x0402)
+
+    def broken(*_a, **_k):
+        raise RuntimeError("lookup failed")
+    handler.null_state_keys = broken
+    ds.handle_event(_wire(103, "1/1026/0", None))
+    assert _values(dev)["sensorValue"] == 21.5
+    assert len(_null_infos(mock_logger)) == 1 and not mock_logger.warning.called
+    del handler.null_state_keys
+
+    mock_logger.info.reset_mock()
+    ds._null_warned.clear()
+    _TouchFatal.arm(dev)  # now the WRITE raises
+    ds.handle_event(_wire(103, "1/1026/0", None))   # no exception; the refusal is logged by the write seam
+    assert len(_null_infos(mock_logger)) == 1
+    assert _values(dev)["sensorValue"] == 21.5
+
+
+def test_the_info_names_the_flagged_states_and_unflagged_text_is_unchanged(ds, indigo_env, mock_logger):
+    ds.create_from_raw(TEMP, "Temp")
+    ds.create_from_raw(OCCUPANCY, "Motion")
+    ds.handle_event(_wire(103, "1/1026/0", None))
+    ds.handle_event(_wire(105, "1/1030/0", None))
+    flagged, plain = _null_infos(mock_logger)
+    assert flagged.endswith(
+        'reported no value (null) for cluster 1026 attribute 0; its state(s) sensorValue now show '
+        '"unknown" (the stored value is kept for triggers and conditions) until a real reading arrives.')
+    assert plain.endswith(
+        "reported no value (null) for cluster 1030 attribute 0. The state it maps to keeps its last "
+        "value (or its creation default if none was ever received) until a real one arrives.")
+
+
+def test_the_seam_adds_an_empty_ui_only_while_flagged(ds, indigo_env):
+    ds.create_from_raw(LOCK, "Door")
+    dev = _dev_of(ds, 108)
+    kv = [{"key": "onOffState", "value": True}]
+    assert ds._with_unknown_cleared(dev, kv) == kv            # not flagged: untouched
+    dev.states["onOffState.ui"] = "unknown"
+    assert ds._with_unknown_cleared(dev, kv) == [{"key": "onOffState", "value": True, "uiValue": ""}]
+    own = [{"key": "onOffState", "value": True, "uiValue": "on"}]
+    assert ds._with_unknown_cleared(dev, own) == own          # an explicit display is never replaced
+
+
+def test_a_setting_states_unknown_is_not_altered_by_the_seam(ds, indigo_env):
+    ds.create_from_raw(LOCK, "Door")
+    dev = _dev_of(ds, 108)
+    key = sorted(ds._setting_keys(dev))[0]
+    dev.states[f"{key}.ui"] = "unknown"
+    kv = [{"key": key, "value": dev.states.get(key, 0)}]
+    assert ds._with_unknown_cleared(dev, kv) == kv
+
+
+def test_toggle_on_a_lock_showing_unknown_sends_lock_door(ds, indigo_env):
+    import indigo
+    from matter_handlers.door_lock import DoorLockHandler
+    from matter_handlers.base import TOGGLE_FALLBACK_WARNED
+    ds.create_from_raw(LOCK, "Door")
+    dev = _dev_of(ds, 108)
+    dev.pluginProps = {"nodeId": "108", "endpointId": "1"}
+    handler = DoorLockHandler()
+    action = SimpleNamespace(deviceAction=indigo.kDeviceAction.Toggle)
+    assert dev.states["onOffState"] is True
+    assert handler.handle_indigo_action(dev, action).command == "UnlockDoor"  # honest locked
+    TOGGLE_FALLBACK_WARNED.clear()
+    ds.handle_event(_wire(108, "1/257/0", None))                               # now "unknown"
+    assert handler.handle_indigo_action(dev, action).command == "LockDoor"
+    TOGGLE_FALLBACK_WARNED.clear()
+
+
+def test_the_node_device_energy_prime_treats_unknown_as_a_meter_present(ds, indigo_env):
+    """plugin._prime_absent_node_energy_state reads any .ui but ''/'<no meter>' as evidence of a
+    meter; "unknown" on a metered relay is exactly that, so the guard leaves it alone."""
+    ds.create_from_raw(ENERGY_PLUG, "Plug")
+    dev = _dev_of(ds, 126)
+    ds.handle_event(_wire(126, "1/144/8", None))
+    assert dev.states["curEnergyLevel.ui"] not in ("", "<no meter>")

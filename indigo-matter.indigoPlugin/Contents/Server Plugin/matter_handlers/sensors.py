@@ -43,6 +43,14 @@ class _SensorHandler(ClusterHandler):
     #: through unchanged so the on/off display is untouched.
     decimal_places: Optional[int] = None
     unit: str = ""
+    #: A numeric measurement whose null reading shows "unknown" (#397); False for the
+    #: on/off and enum sensors, whose nulls keep today's silent drop.
+    flags_null_as_unknown: bool = False
+
+    def null_state_keys(self, indigo_dev: Any, attribute_id: int) -> tuple:
+        if self.flags_null_as_unknown and attribute_id == self.measured_attr:
+            return (self.state_key,) if self.state_key in getattr(indigo_dev, "states", {}) else ()
+        return super().null_state_keys(indigo_dev, attribute_id)
 
     def format_kv(self, states: dict) -> list:
         out: list = []
@@ -84,6 +92,7 @@ class _SensorHandler(ClusterHandler):
 class TemperatureHandler(_SensorHandler):
     cluster_id = 0x0402
     cluster_name = "TemperatureMeasurement"
+    flags_null_as_unknown = True
     device_type_id = "matterTemperatureSensor"
     decimal_places = 1
     unit = " °C"
@@ -95,6 +104,7 @@ class TemperatureHandler(_SensorHandler):
 class HumidityHandler(_SensorHandler):
     cluster_id = 0x0405
     cluster_name = "RelativeHumidityMeasurement"
+    flags_null_as_unknown = True
     device_type_id = "matterHumiditySensor"
     decimal_places = 1
     unit = "%"
@@ -154,6 +164,7 @@ class ContactHandler(_SensorHandler):
 class IlluminanceHandler(_SensorHandler):
     cluster_id = 0x0400
     cluster_name = "IlluminanceMeasurement"
+    flags_null_as_unknown = True
     device_type_id = "matterIlluminanceSensor"
     decimal_places = 0
     unit = " lux"
@@ -168,6 +179,7 @@ class IlluminanceHandler(_SensorHandler):
 class PressureHandler(_SensorHandler):
     cluster_id = 0x0403
     cluster_name = "PressureMeasurement"
+    flags_null_as_unknown = True
     device_type_id = "matterPressureSensor"
     decimal_places = 0
     unit = " hPa"
@@ -183,6 +195,7 @@ class PressureHandler(_SensorHandler):
 class FlowHandler(_SensorHandler):
     cluster_id = 0x0404
     cluster_name = "FlowMeasurement"
+    flags_null_as_unknown = True
     device_type_id = "matterFlowSensor"
     decimal_places = 1
     unit = " m³/h"

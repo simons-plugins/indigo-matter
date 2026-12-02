@@ -59,6 +59,8 @@ class ThermostatHandler(ClusterHandler):
     cluster_id = CLUSTER_THERMOSTAT
     cluster_name = "Thermostat"
     device_type_id = "matterThermostat"
+    # A null LocalTemperature shows "unknown" (#397, ADR-0022).
+    unknown_on_null = {ATTR_LOCAL_TEMPERATURE: ("temperatureInput1",)}
 
     def create_indigo_devices(self, node: Any, endpoint: Any) -> list[IndigoDeviceSpec]:
         name = node.suggested_name or node.product_name or f"Matter {node.node_id}"

@@ -78,6 +78,8 @@ class DoorLockHandler(ClusterHandler):
 
     CMD_LOCK = "LockDoor"
     CMD_UNLOCK = "UnlockDoor"
+    # A null LockState shows "unknown" on both lock states (#397, ADR-0022).
+    unknown_on_null = {ATTR_LOCK_STATE: ("onOffState", "lockState")}
 
     def __init__(self) -> None:
         # Indigo device id -> last known RequirePinForRemoteOperation. In memory only.

@@ -138,6 +138,7 @@ class ElectricalPowerHandler(ClusterHandler):
 
     # ActivePower: signed32, nullable, milliwatts
     ATTR_ACTIVE_POWER = 0x0008
+    unknown_on_null = {ATTR_ACTIVE_POWER: ("curEnergyLevel",)}  # #397, ADR-0022
 
     def is_primary_for(self, node: Any, endpoint: Any) -> bool:
         return False
@@ -176,6 +177,7 @@ class ElectricalEnergyHandler(ClusterHandler):
 
     # CumulativeEnergyImported: EnergyMeasurementStruct, nullable
     ATTR_CUMULATIVE_IMPORTED = 0x0001
+    unknown_on_null = {ATTR_CUMULATIVE_IMPORTED: ("accumEnergyTotal",)}  # #397, ADR-0022
 
     def is_primary_for(self, node: Any, endpoint: Any) -> bool:
         return False

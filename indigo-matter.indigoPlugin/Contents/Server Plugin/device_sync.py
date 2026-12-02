@@ -2941,7 +2941,8 @@ class DeviceSync:
         return renamed
 
     def _drop_null(self, handler: Any, dev: Any, node_id: Any, endpoint: Any,
-                   cluster: Any, attribute: Any, value: Any) -> bool:
+                   cluster: Any, attribute: Any, value: Any,
+                   defer_flags: Optional[list] = None) -> bool:
         """True when a null attribute value must not reach *handler* (#374).
 
         A null means "no value known": matter-server 1.5.0+ sends one when an
@@ -2953,29 +2954,52 @@ class DeviceSync:
         handler is the opt-out for a cluster where null carries meaning, and
         ``accepts_null_attributes`` for single attributes of a cluster.
 
+        For a measurement or lock attribute the handler lists in ``unknown_on_null``
+        (#397, ADR-0022) the stored value is kept but its display text becomes "unknown"
+        (:meth:`_flag_null_unknown`). With ``defer_flags`` (the snapshot prime, which must
+        not write mid-loop) the ``(device, keys)`` pair is appended there instead.
+
         Visibility: the first null per (device, cluster, attribute) per plugin
         run is one INFO naming the device, so a state that has stopped following
         the device is findable; repeats (every reconnect re-prime, a sensor that
         sends null each interval) stay at debug. Same per-run discipline as
         ``_battery_exclusion_warned``. The INFO fires for any handled cluster —
         whether the handler maps this attribute to a state is not cheaply
-        knowable here. Never raises: the drop is decided before any logging.
+        knowable here. Never raises: the drop is decided before any logging or flagging.
         """
         if (value is not None or handler.accepts_null
                 or attribute in handler.accepts_null_attributes):
             return False
+        try:
+            keys = tuple(handler.null_state_keys(dev, attribute))
+        except Exception as exc:  # pylint: disable=broad-except
+            # a display nicety must not sink the drop; the state simply is not flagged
+            self.logger.debug("null-state lookup failed: %s", exc)
+            keys = ()
+        if keys:
+            if defer_flags is not None:
+                defer_flags.append((dev, keys))
+            else:
+                self._flag_null_unknown(dev, keys)
         try:
             dev_id = int(dev.id)
             key = (dev_id, int(cluster), int(attribute))
             first = key not in self._null_warned
             self._null_warned.add(key)
             if first:
+                if keys:
+                    consequence = (
+                        "; its state(s) %s now show \"unknown\" (the stored value is kept for "
+                        "triggers and conditions) until a real reading arrives." % ", ".join(keys))
+                else:
+                    consequence = (
+                        ". The state it maps to keeps its last value (or its creation default if "
+                        "none was ever received) until a real one arrives.")
                 self.logger.info(
                     "node %s endpoint %s (device %s \"%s\"): reported no value (null) for "
-                    "cluster %s attribute %s. The state it maps to keeps its last value "
-                    "(or its creation default if none was ever received) until a real one arrives.",
+                    "cluster %s attribute %s%s",
                     node_id_to_str(node_id), endpoint, dev_id, getattr(dev, "name", "?"),
-                    cluster, attribute,
+                    cluster, attribute, consequence,
                 )
                 return True
         except Exception as exc:  # pylint: disable=broad-except
@@ -2986,6 +3010,27 @@ class DeviceSync:
             node_id, endpoint, cluster, attribute,
         )
         return True
+
+    def _flag_null_unknown(self, dev: Any, keys: tuple) -> None:
+        """Show "unknown" as the display text of *keys*, keeping their stored values (#397).
+
+        One display-only write per call: no triggers, never clears an "unreachable" error, not
+        a reading (``count_as_read=False``). Repeating it is free: ``_write_changes_nothing``
+        skips a key whose value and ``.ui`` already match, so a restart whose snapshot is still
+        null writes nothing. Never raises: it must not be able to stop the drop.
+        """
+        try:
+            fresh = indigo.devices[dev.id]
+            current = getattr(fresh, "states", {})
+            kv = [{"key": key, "value": current[key], "uiValue": "unknown"}
+                  for key in keys if key in current]
+            if kv:
+                self.apply_states(fresh.id, kv, clear_error=False, count_as_read=False)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: a missing/failed display flag leaves the state showing its last value,
+            # exactly as before #397. The drop and the INFO are unaffected.
+            self.logger.debug("could not flag %s unknown on device %s: %s",
+                              keys, getattr(dev, "id", "?"), exc)
 
     def _prime_states(self, node: NodeInfo, dev_id: int, endpoint_id: int,
                       own_type_id: str,
@@ -3060,6 +3105,7 @@ class DeviceSync:
             # standalone meter at its pre-link reading with no diagnostic).
             own_forward_target = self._forward_links.get((int(node.node_id), int(endpoint_id)))
         kv: list = []
+        null_flags: list = []
         for (ep, cluster, attribute), value in node.attributes.items():
             handler = self.registry.handler_for_cluster(cluster)
             if handler is None:
@@ -3100,7 +3146,8 @@ class DeviceSync:
                     # standalone device_type_id but share this device — they must still prime.
                     if handler_type_id in ep_sibling_types:
                         continue
-            if self._drop_null(handler, dev, node.node_id, ep, cluster, attribute, value):
+            if self._drop_null(handler, dev, node.node_id, ep, cluster, attribute, value,
+                               defer_flags=null_flags):
                 continue
             try:
                 update = handler.on_attribute_update(dev, attribute, value)
@@ -3111,6 +3158,11 @@ class DeviceSync:
                 self.logger.warning("prime %s attr %s/%s failed: %s", dev_id, cluster, attribute, exc)
         if kv:
             self.apply_states(dev_id, kv, clear_error=clear_error, skip_read=skip_read)
+        # #397: nulls are flagged AFTER the batch, and a key the batch just wrote with a real
+        # value is left alone (a real value in the same snapshot wins over a null).
+        written = {item["key"] for item in kv}
+        for flagged_dev, keys in null_flags:
+            self._flag_null_unknown(flagged_dev, tuple(k for k in keys if k not in written))
 
     # ------------------------------------------------------------------
     # Writable-setting limits cache (issues #85, #186)
@@ -4371,6 +4423,7 @@ class DeviceSync:
         if count_as_read:
             kvlist = self._drop_unstorable_settings(dev, kvlist)
             kvlist = self._with_setting_display(dev, kvlist)
+        kvlist = self._with_unknown_cleared(dev, kvlist)
         if not kvlist:
             return set()
         failed: set = set()
@@ -4656,6 +4709,36 @@ class DeviceSync:
             else:
                 out.append({**kv, "uiValue": self._setting_display(dev, setting, kv["value"])})
         return out
+
+    def _with_unknown_cleared(self, dev: Any, kvlist: list) -> list:
+        """Clear a null reading's "unknown" display text when a real write arrives (#397).
+
+        Measured on Indigo 2026.1: a write with no ``uiValue`` removes a numeric state's
+        ``.ui`` by itself but leaves a bool or string state's showing, even when the value
+        changes. So an entry with no ``uiValue`` for a non-numeric state whose held ``.ui``
+        is "unknown" gets ``uiValue=""``. ONLY while flagged: an unconditional "" would make
+        every write differ from the held state and defeat the #402 skip. Numeric states are
+        left alone (they clear themselves; "" on a numeric state is unmeasured). A writable
+        setting is never touched here: ADR-0020 owns its "unknown" and its display. The
+        server-held ``.ui`` is the only source of truth, so this survives a restart.
+        """
+        try:
+            held = dev.states
+            settings = self._setting_keys(dev)
+            out = []
+            for kv in kvlist:
+                key = kv.get("key")
+                value = kv.get("value")
+                if ("uiValue" not in kv and key not in settings
+                        and held.get(f"{key}.ui") == "unknown"
+                        and not (isinstance(value, (int, float)) and not isinstance(value, bool))):
+                    kv = {**kv, "uiValue": ""}
+                out.append(kv)
+            return out
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: failing to clear leaves the old display text, never loses the write.
+            self.logger.debug("could not check for an 'unknown' display text: %s", exc)
+            return kvlist
 
     def _setting_display(self, dev: Any, setting: Any, value: Any) -> str:
         if not setting.is_choice:

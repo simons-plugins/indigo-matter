@@ -127,6 +127,16 @@ def shown_on_state(indigo_dev: Any, outcome: str = _MATTER_TOGGLE_OUTCOME,
     if not isinstance(shown_on, bool):
         _warn_unusable_state(indigo_dev, f"onState is {shown_on!r}", outcome, repeat_message)
         return None
+    try:
+        displayed = indigo_dev.states.get("onOffState.ui")
+    except Exception:  # pylint: disable=broad-except
+        # Absorbing: no display text to read means no reason to distrust the bool.
+        displayed = None
+    if displayed == "unknown":
+        # #397, ADR-0022: the plugin is saying this state is no longer being reported, so the
+        # stored bool may be stale. Same treatment as a state that is not a bool.
+        _warn_unusable_state(indigo_dev, 'onOffState is shown as "unknown"', outcome, repeat_message)
+        return None
     TOGGLE_FALLBACK_WARNED.discard(_device_key(indigo_dev)[0])
     return shown_on
 
@@ -206,6 +216,23 @@ class ClusterHandler(ABC):
     #: true of some attributes only (OnOff: a null StartUpOnOff is "restore the
     #: previous state", a null OnOff is still "no value known").
     accepts_null_attributes: frozenset = frozenset()
+    #: Per attribute id, the state keys that should SHOW "unknown" while that attribute reports
+    #: null (#397, ADR-0022): the stored value is kept, only its display text changes. The
+    #: table is both the scope and the map; an attribute not listed here is dropped silently
+    #: as before. Writable-setting states are never listed (ADR-0020 owns their display).
+    unknown_on_null: dict = {}
+
+    def null_state_keys(self, indigo_dev: Any, attribute_id: int) -> tuple:
+        """The states of *indigo_dev* to flag "unknown" for a null *attribute_id*.
+
+        The table entry filtered to keys the device actually carries (a relay has no
+        ``curEnergyLevel`` unless it has a meter).
+        """
+        wanted = self.unknown_on_null.get(attribute_id, ())
+        if not wanted:
+            return ()
+        held = getattr(indigo_dev, "states", {})
+        return tuple(key for key in wanted if key in held)
     #: Display-capability props every device this handler creates must carry.
     #: Indigo applies Supports*/subtype capabilities via creation props, not
     #: Devices.xml statics, for API-created devices (the colour lesson;
