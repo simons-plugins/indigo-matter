@@ -3,6 +3,21 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.40.1 — A measurement or lock that reports no value shows "unknown"
+
+- When a device reports a temperature, humidity, light level, pressure, flow, CO2, PM2.5, TVOC, power or
+  energy reading as "no value" (null), or a lock's state as null, the device list now shows **unknown**
+  instead of the last reading as if it were current. A thermostat's room temperature does the same.
+  The stored value is kept, so triggers and conditions still see the last value, and nothing fires when
+  "unknown" appears or goes away. A real reading replaces it, even one equal to the last value; a lock
+  that comes back to the same locked or unlocked state stops showing "unknown" too. A restart that finds
+  the device still reporting null writes nothing, so the device's "last communication" time stays put, and
+  an "unreachable" flag is never cleared by this. One log line per device and attribute names the states
+  that now show "unknown". Motion, contact, on/off, level, valve, battery and settings are unchanged.
+- A Toggle on a lock that shows "unknown" sends LockDoor (the safe direction) instead of unlocking from a
+  possibly stale "locked". Your lock's icon still follows the stored value while the text says "unknown".
+  See `docs/adr/0022-a-null-measurement-or-lock-reading-keeps-its-value-and-shows-unknown.md`. (issue #397)
+
 ## 2026.39.11 — Bridge node 0.19.0 source: one bad device no longer stops an attach (not live yet)
 
 - Up to bridge node 0.18.0, if one exported device failed while the node was applying the list of devices
