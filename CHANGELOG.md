@@ -20,9 +20,13 @@ messages for a refused connection and the version check on a refusal change (see
   change that arrived inside that minute is retried once from the status poll with the current state, and a
   device that never changes is retried every 5 minutes.
 - Emptying the export list (un-exporting every device) is no longer treated as finished if the node could
-  not remove some accessories, or if the plugin cannot tell: it logs how many are still in your ecosystems,
-  keeps the outstanding work recorded, and tries again about every 5 minutes while the bridge node stays
-  connected and at every reconnect.
+  not remove some accessories, or if the plugin cannot tell: it logs how many are still in your ecosystems
+  (once, not at every retry) and keeps the outstanding work recorded. While nothing is exported it tries
+  again about every 5 minutes while the bridge node stays connected, and at every reconnect; while devices
+  are exported it is tried again at the next reconnect or when the plugin next starts.
+- A device that Indigo failed to answer for (an Indigo lookup error, as opposed to the device not existing)
+  is no longer treated as deleted. Before, the bridge could drop its export-list entry and remove its
+  accessory permanently after such a hiccup; now it is left out of that update only, with a warning.
 - Migrating an accessory to another Indigo device now checks the node actually applied it; if not, the
   dialog says it was saved but not applied (or that it cannot tell), instead of confirming.
 - New states on the "Matter Bridge Health" device, usable in triggers: `exportFailures` (how many exported

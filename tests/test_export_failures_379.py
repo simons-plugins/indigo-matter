@@ -644,57 +644,296 @@ class TestDebtUnconfirmable:
 
 
 class TestStuckUnExportRetry:
-    """A2: a stuck un-export is re-sent from the poll while attached."""
+    """A2/R1/R4: a stuck un-export is re-sent from the poll only while NOTHING is exported."""
 
-    def _stuck(self, bridge_mod, mock_logger, devices):
-        h = Harness(bridge_mod, mock_logger, devices, [ExportEntry(101, "onOffLight")])
+    STUCK = None
+
+    def _stuck(self, bridge_mod, mock_logger, devices, entries=()):
+        h = Harness(bridge_mod, mock_logger, devices, list(entries))
         h.start()
         h.bridge._now = Clock()
         h.client.attached = True
         h.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] = 2
-        h.bridge._on_attached(status([failure(101, stage="remove", live=True)], endpoints=[101]),
-                              carried_replace_all=True)
+        h.client.status = status([failure(101, stage="remove", live=True)])
+        h.bridge._on_attached(h.client.status, carried_replace_all=True)
         assert h.prefs[bridge_mod.PREF_PENDING_REPLACE_ALL] == 2
         return h
 
-    def test_the_poll_re_sends_a_replace_all_attach_with_the_normal_specs(
+    def _tick(self, h, bridge_mod, n=1):
+        for _ in range(n):
+            h.bridge._now.advance(bridge_mod.UN_EXPORT_RETRY_INTERVAL + 1)
+            h.bridge.health_tick()
+
+    def test_the_poll_re_sends_an_empty_replace_all_attach_and_discharges(
             self, bridge_mod, mock_logger, devices):
         h = self._stuck(bridge_mod, mock_logger, devices)
-        h.client.status = status([], endpoints=[101])           # the node can remove it now
-        h.bridge.health_tick()
+        h.client.status = status([], endpoints=[])               # the node can remove it now
+        self._tick(h, bridge_mod)
         _name, endpoints, replace_all = h.client.only("attach")
-        assert replace_all is True
-        assert [spec.indigo_device_id for spec in endpoints] == [101], "the store is not empty"
+        assert endpoints == [] and replace_all is True
         assert h.client.attach_timeouts[-1] >= bridge_mod.attach_timeout_for(2)
-        assert bridge_mod.PREF_PENDING_REPLACE_ALL not in h.prefs, "routed through _on_attached"
-        assert h.client.closed is False, "the store is non-empty, so the client stays"
+        assert bridge_mod.PREF_PENDING_REPLACE_ALL not in h.prefs
+        assert "outstanding un-export completed" in infos_of(mock_logger)
+        assert h.client.closed is True, "nothing exported: the client goes once the debt is paid"
 
-    def test_it_is_rate_limited_and_stops_once_discharged(self, bridge_mod, mock_logger, devices):
+    def test_many_stuck_retries_say_it_once_and_never_reset_the_reconnect_latches(
+            self, bridge_mod, mock_logger, devices):
+        """R1: a periodic retry is not a reconnect."""
         h = self._stuck(bridge_mod, mock_logger, devices)
-        h.client.status = status([failure(101, stage="remove", live=True)], endpoints=[101])
-        h.bridge.health_tick()
-        h.bridge.health_tick()
-        assert h.client.names().count("attach") == 1, "still stuck, but not again inside the interval"
-        h.bridge._now.advance(bridge_mod.UN_EXPORT_RETRY_INTERVAL + 1)
-        h.client.status = status([], endpoints=[101])
-        h.bridge.health_tick()
-        assert h.client.names().count("attach") == 2
-        h.bridge._now.advance(10 * bridge_mod.UN_EXPORT_RETRY_INTERVAL)
-        h.bridge.health_tick()
-        assert h.client.names().count("attach") == 2, "discharged: no more retries"
+        h.bridge.expect_restart()                       # an Install/update restart window
+        h.bridge._restart_expected_until = h.bridge._now() + 10 ** 6    # outlives the test's clock
+        h.bridge._halted_reported = True
+        h.bridge._refusal_reported = "internal"
+        attached_before = infos_of(mock_logger).count("bridge node attached")
+        self._tick(h, bridge_mod, 6)
+        assert h.client.names().count("attach") == 6
+        assert warnings_of(mock_logger).count("NOT finished") == 1
+        assert infos_of(mock_logger).count("bridge node attached") == attached_before
+        assert h.bridge._restart_expected() is True
+        assert h.bridge._halted_reported is True
+        assert h.bridge._refusal_reported == "internal"
 
-    def test_no_debt_no_retry(self, bridge_mod, mock_logger, devices):
-        h = Harness(bridge_mod, mock_logger, devices, [ExportEntry(101, "onOffLight")])
-        h.start()
-        h.client.status = status([], endpoints=[101])
-        h.bridge.health_tick()
+    def test_the_warning_is_said_again_when_the_stuck_pair_changes_and_completion_re_arms_it(
+            self, bridge_mod, mock_logger, devices):
+        h = self._stuck(bridge_mod, mock_logger, devices)
+        h.client.status = status([failure(101, stage="remove", live=True),
+                                  failure(102, stage="remove", live=True)])
+        self._tick(h, bridge_mod)
+        assert warnings_of(mock_logger).count("NOT finished") == 2
+        h.client.status = status([])
+        self._tick(h, bridge_mod)
+        assert infos_of(mock_logger).count("outstanding un-export completed") == 1
+        assert h.bridge._debt_stuck_said is None
+
+    def test_a_failed_retry_warns_once_per_streak(self, bridge_mod, mock_logger, devices):
+        h = self._stuck(bridge_mod, mock_logger, devices)
+        h.client.fail["attach"] = ConnectionError("down")
+        self._tick(h, bridge_mod, 4)
+        assert warnings_of(mock_logger).count("retry of the unfinished un-export failed") == 1
+
+    def test_with_devices_exported_nothing_is_retried_and_the_text_says_so(
+            self, bridge_mod, mock_logger, devices):
+        """R4 (narrowed): a non-empty store would need a spec list built and sent while other
+        traffic continues; that stays a reconnect/restart job, and the warning says exactly that."""
+        h = self._stuck(bridge_mod, mock_logger, devices, [ExportEntry(101, "onOffLight")])
+        self._tick(h, bridge_mod, 3)
+        assert "attach" not in h.client.names()
+        said = warnings_of(mock_logger)
+        assert "next reconnect or when the plugin next starts" in said and "about every" not in said
+
+    def test_the_empty_store_text_promises_the_retry(self, bridge_mod, mock_logger, devices):
+        h = self._stuck(bridge_mod, mock_logger, devices)
+        assert "about every 5 minutes" in warnings_of(mock_logger)
+        assert h is not None
+
+    def test_it_skips_while_a_reattach_or_the_mid_session_un_export_is_in_flight(
+            self, bridge_mod, mock_logger, devices):
+        h = self._stuck(bridge_mod, mock_logger, devices)
+        h.bridge._reattaching = True
+        self._tick(h, bridge_mod)
+        h.bridge._reattaching = False
+        h.bridge._un_exporting = True
+        self._tick(h, bridge_mod)
         assert "attach" not in h.client.names()
 
-    def test_the_warning_says_what_really_happens(self, bridge_mod, mock_logger, devices):
+    def test_an_export_written_before_the_frame_goes_makes_the_retry_skip(
+            self, bridge_mod, mock_logger, devices):
+        import asyncio
         h = self._stuck(bridge_mod, mock_logger, devices)
-        said = warnings_of(mock_logger)
-        assert "about every 5 minutes" in said and "at every reconnect" in said
-        assert "next time you export a device" not in said
+        captured = []
+        h.bridge._fire = lambda coro, what, lost="": captured.append(coro) or True
+        h.bridge._now.advance(bridge_mod.UN_EXPORT_RETRY_INTERVAL + 1)
+        h.bridge._retry_stuck_un_export(h.client)
+        assert len(captured) == 1
+        h.store.upsert(ExportEntry(101, "onOffLight"))          # D exported while it was queued
+        asyncio.run(captured[0])
+        assert "attach" not in h.client.names(), "an empty replace_all would have removed D"
+        assert h.bridge._debt_retry_inflight is False
+
+    def test_an_export_written_while_the_retry_is_in_flight_ends_up_on_the_node(
+            self, bridge_mod, mock_logger, devices):
+        """The retry's frame goes first; D's upsert frame follows it, and frames apply in order."""
+        h = self._stuck(bridge_mod, mock_logger, devices)
+        h.client.status = status([])
+        orig = h.client.attach
+
+        async def attach_then_export(endpoints=None, *, replace_all=False, timeout=None):
+            result = await orig(endpoints, replace_all=replace_all, timeout=timeout)
+            h.store.upsert(ExportEntry(101, "onOffLight"))
+            h.bridge.upsert(101)
+            return result
+
+        h.client.attach = attach_then_export
+        self._tick(h, bridge_mod)
+        names = h.client.names()
+        assert names.index("attach") < names.index("upsert_endpoint")
+        assert h.client.closed is False, "an export exists now: the client must stay"
+
+
+class TestSpecBuildsOffTheLoop:
+    """R2/R3."""
+
+    def _failed(self, h):
+        h.bridge._now = Clock()
+        h.client.status = status([failure()], endpoints=[101])
+        h.bridge._apply_export_failures(h.client.status)
+        return h.bridge._now
+
+    def test_an_unbuildable_device_is_attempted_once_per_interval_not_every_poll(self, bridge_mod, h):
+        clock = self._failed(h)
+        builds = []
+
+        def counting(entry, failed_lookups=None):
+            builds.append(entry.indigo_device_id)
+            return None
+
+        h.bridge._spec_for = counting
+        clock.advance(bridge_mod.EXPORT_BACKGROUND_RETRY_INTERVAL + 1)
+        for _ in range(10):
+            h.bridge.health_tick()
+        assert builds.count(102) == 1
+        clock.advance(bridge_mod.EXPORT_BACKGROUND_RETRY_INTERVAL + 1)
+        for _ in range(10):
+            h.bridge.health_tick()
+        assert builds.count(102) == 2
+
+    def test_the_poll_path_builds_its_spec_in_an_executor_not_on_the_loop(self, bridge_mod, h):
+        import threading
+        clock = self._failed(h)
+        built_on, sent_on = [], []
+        real = h.bridge._spec_for
+
+        def spec(entry, failed_lookups=None):
+            built_on.append(threading.get_ident())
+            return real(entry, failed_lookups)
+
+        h.bridge._spec_for = spec
+        orig = h.client.upsert_endpoint
+
+        async def upsert(spec_, timeout=None):
+            sent_on.append(threading.get_ident())      # the loop's thread
+            return await orig(spec_, timeout)
+
+        h.client.upsert_endpoint = upsert
+        clock.advance(bridge_mod.EXPORT_BACKGROUND_RETRY_INTERVAL + 1)
+        h.bridge.health_tick()
+        assert built_on and sent_on
+        assert built_on[0] != sent_on[0], "the blocking Indigo read must not run on the loop thread"
+
+    def test_the_dirty_follow_up_is_built_off_the_loop_too(self, h):
+        import threading
+        clock = self._failed(h)
+        clock.advance(0)
+        built_on, sent_on = [], []
+        real = h.bridge._spec_for
+
+        def spec(entry, failed_lookups=None):
+            built_on.append(threading.get_ident())
+            return real(entry, failed_lookups)
+
+        h.bridge._spec_for = spec
+        orig = h.client.upsert_endpoint
+        seen = []
+
+        async def upsert(spec_, timeout=None):
+            sent_on.append(threading.get_ident())
+            if not seen:
+                seen.append(1)
+                h.devices[102].brightness = 91
+                h.bridge.device_updated(_dim(0), _dim(91))      # in flight -> dirty
+            return await orig(spec_, timeout)
+
+        h.client.upsert_endpoint = upsert
+        h.devices[102].brightness = 90
+        h.bridge.device_updated(_dim(0), _dim(90))
+        assert len(sent_on) == 2
+        assert built_on[1] != sent_on[1], "the follow-up spec is not built on the loop"
+
+    def test_device_names_are_resolved_without_the_failure_lock(self, h, monkeypatch):
+        held = []
+
+        def getter(device_id):
+            held.append(h.bridge._failure_lock._is_owned())
+            return None
+
+        monkeypatch.setattr(h.bridge, "_device_getter", getter)
+        h.bridge._apply_export_failures(status([failure()]))
+        assert held and not any(held), "Indigo IPC must not happen under the lock"
+
+
+class TestLookupFailureIsNotDeletion:
+    """R4a: only "no such device" may queue a permanent removal."""
+
+    def test_a_failed_lookup_is_not_a_deletion_and_marks_the_list_incomplete(self, h, mock_logger):
+        def lookup(device_id):
+            if device_id == 102:
+                raise RuntimeError("IPC connection lost")
+            return h.devices[device_id]
+
+        h.bridge._device_lookup = lookup
+        specs = h.bridge.endpoint_specs()
+        assert [spec.indigo_device_id for spec in specs] == [101]
+        assert h.bridge._confirmed_deleted == set()
+        assert h.bridge.last_specs_incomplete is True
+        h.bridge.endpoint_specs()
+        assert warnings_of(mock_logger).count("NOT the device having been deleted") == 1
+        h.bridge._on_attached(status([], endpoints=[101]))
+        assert h.store.get(102) is not None, "the allow-list entry must survive a hiccup"
+        assert "remove_endpoint" not in h.client.names()
+
+    def test_a_key_error_is_a_confirmed_deletion_as_before(self, h):
+        def lookup(device_id):
+            if device_id == 102:
+                raise KeyError(device_id)
+            return h.devices[device_id]
+
+        h.bridge._device_lookup = lookup
+        h.bridge.endpoint_specs()
+        assert h.bridge._confirmed_deleted == {102}
+        assert h.bridge.last_specs_incomplete is False
+        h.bridge._on_attached(status([], endpoints=[101]))
+        assert h.store.get(102) is None
+        assert ("remove_endpoint", 102) in h.client.calls
+
+    def test_a_recovered_lookup_re_arms_the_latch_and_completes_the_list(self, h, mock_logger):
+        failing = [True]
+
+        def lookup(device_id):
+            if device_id == 102 and failing[0]:
+                raise RuntimeError("IPC connection lost")
+            return h.devices[device_id]
+
+        h.bridge._device_lookup = lookup
+        h.bridge.endpoint_specs()
+        failing[0] = False
+        specs = h.bridge.endpoint_specs()
+        assert sorted(spec.indigo_device_id for spec in specs) == [101, 102]
+        assert h.bridge.last_specs_incomplete is False
+        failing[0] = True
+        h.bridge.endpoint_specs()
+        assert warnings_of(mock_logger).count("NOT the device having been deleted") == 2
+
+    def test_the_real_strict_lookup_tells_absent_from_failed(self, bridge_mod):
+        import sys
+
+        class Absent:
+            def __getitem__(self, key):
+                raise KeyError(key)
+
+        class Broken:
+            def __getitem__(self, key):
+                raise RuntimeError("IPC")
+
+        indigo_mod = sys.modules["indigo"]
+        original = getattr(indigo_mod, "devices", None)
+        try:
+            indigo_mod.devices = Absent()
+            assert bridge_mod._indigo_device_strict(5) is None
+            indigo_mod.devices = Broken()
+            with pytest.raises(bridge_mod.DeviceLookupFailed):
+                bridge_mod._indigo_device_strict(5)
+        finally:
+            indigo_mod.devices = original
 
 
 class TestSnapshotLifetime:

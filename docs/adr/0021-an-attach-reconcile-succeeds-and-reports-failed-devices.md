@@ -124,10 +124,27 @@ failed"; a value that is not a list at all is unknown too):
 * **Debt rule.** The outstanding un-export debt (`replace_all`) is not discharged while the status lists a
   `remove` entry (that accessory is still published) or cannot be confirmed (unreadable entries, a list
   that is not a list, or an unknown stage, which could be a removal). The plugin warns, keeps the debt and,
-  in the attach-handler path, keeps the client and agent running. While connected the status poll re-sends
-  the attach carrying `replace_all` (with the normal spec list) every 5 minutes, one in flight, through the
-  same handler; every reconnect carries it too. The mid-session un-export path names the stuck accessories,
-  keeps the debt, and closes as before; the debt is tried again at the next attach.
+  in the attach-handler path, keeps the client and agent running. The rule lives in one method used by the
+  reconnect handshake, a mid-session attach and the retry below; its warning is said when the debt first
+  sticks or the (stuck count, unconfirmable) pair changes, and discharging says so once. While connected
+  AND nothing is exported, the status poll re-sends the empty `replace_all` attach every 5 minutes (one in
+  flight, skipped while a reattach or the mid-session un-export runs, not treated as a reconnect, a failed
+  retry warned once per streak). It is deliberately not done while devices are exported: it would need a
+  spec list built and sent while upserts, removals and migrates continue, and a stale or incomplete list
+  sent with `replace_all` removes accessories the allow-list holds. With devices exported the debt is tried
+  again at the next reconnect (which builds and sends in one step) or when the plugin starts, and the
+  warning says exactly that. With an empty store the retry's store check and its frame write have no await
+  between them, so an export written earlier makes it skip, and one written later puts its
+  `upsert_endpoint` frame after the attach, which the node applies in order. The mid-session un-export path
+  names the stuck accessories, keeps the debt, and closes as before; the debt is tried again at the next
+  attach.
+* **A failed Indigo lookup is not a deletion.** Building the spec list treats only "no such device"
+  (`KeyError`/`None` from an injected lookup) as a confirmed deletion that queues the allow-list entry and
+  its accessory for permanent removal. Any other lookup failure leaves that device out of that build only,
+  is warned once per streak, and marks the build incomplete (`last_specs_incomplete`). The reconnect
+  handshake still builds its list with the same function and still sends `replace_all` when a debt is owed
+  or every entry was skipped; it is not told that a list is incomplete, so a lookup failure that leaves every entry out still sends
+  `replace_all` with an empty list. That exposure is recorded here and is not fixed by this decision.
 * **Callers that report success.** A migrate counts only `rekey`, `create`, `recreate` and `remove` entries
   for its device or new identity as "not applied"; an `update` or `state` entry means the re-key stayed
   applied and gives a separate warning; a list that was sent but not fully readable (or an unknown stage)

@@ -278,6 +278,16 @@ class ExportBridge:
         self._plugin_version = plugin_version
         self._plugin_id = plugin_id
         self._device_getter = device_getter or (lambda dev_id: _indigo_device(dev_id, logger))
+        #: The lookup `_spec_for` uses: unlike ``_device_getter`` (``None`` for "absent" AND for "Indigo
+        #: failed to answer", which every other caller can live with) it RAISES for the second, so a
+        #: failed lookup is never mistaken for a deletion. An injected getter answers both questions
+        #: itself: ``None``/``KeyError`` means gone, any other exception means the lookup failed.
+        self._device_lookup = device_getter or (lambda dev_id: _indigo_device_strict(dev_id))
+        #: Device ids whose last lookup FAILED (not "absent"), so the warning is once per streak.
+        self._lookup_failed_said: set[int] = set()
+        #: True when the last :meth:`endpoint_specs` build left a device out because Indigo could
+        #: not be read — the list is then not the allow-list's whole truth.
+        self.last_specs_incomplete = False
         #: The `matterBridgeHealth` device band (issue #286/#288, refactor B2)
         #: — split into its own collaborator; see `bridge_health.py`. Holds a
         #: back-reference to `self` rather than copying state, because three
@@ -399,8 +409,15 @@ class ExportBridge:
         #: An un-export the node could not finish is outstanding on a LIVE client (#379); see
         #: :meth:`_retry_stuck_un_export`.
         self._debt_stuck = False
+        #: ``(stuck count, unconfirmable)`` the "NOT finished" warning last said, so it is said
+        #: when the debt first sticks or that pair changes, not at every retry.
+        self._debt_stuck_said: Optional[tuple] = None
         self._debt_retry_last: Optional[float] = None
         self._debt_retry_inflight = False
+        #: True while a retry's failure has been warned (once per streak).
+        self._debt_retry_warned = False
+        #: True while :meth:`reattach` has an attach in flight.
+        self._reattaching = False
         #: The allow-list size as of the last :meth:`exports_changed`. The
         #: un-export path needs it: by the time it runs the store is already
         #: empty, and its attach deadline has to cover REMOVING that many
@@ -1100,13 +1117,19 @@ class ExportBridge:
         in an executor for that reason — the loop it would otherwise occupy is
         shared with the inbound matter-server client, and a slow Indigo server
         would stall live Matter device updates behind an export reconcile.
+
+        **A device Indigo failed to answer for is left out of this list but is NOT treated as
+        deleted** (#379 review): :attr:`last_specs_incomplete` says the list is not the whole
+        allow-list, and nothing is queued for permanent removal.
         """
         entries = self._store.all()
         specs = []
+        failed_lookups: list = []
         for entry in entries:
-            spec = self._spec_for(entry)
+            spec = self._spec_for(entry, failed_lookups)
             if spec is not None:
                 specs.append(spec)
+        self.last_specs_incomplete = bool(failed_lookups)
         self._warn_if_wholly_unbridgeable(len(entries), specs)
         return specs
 
@@ -1187,6 +1210,7 @@ class ExportBridge:
         specs = self.endpoint_specs()
         timeout = attach_timeout_for(len(specs))
         outer_timeout = timeout + REATTACH_RESULT_HEADROOM
+        self._reattaching = True
         try:
             status = self._runtime.submit(
                 client.attach(specs, timeout=timeout)).result(timeout=outer_timeout)
@@ -1218,6 +1242,8 @@ class ExportBridge:
                 "bridge status before assuming either way.", exc)
             self._logger.exception(exc)
             return False
+        finally:
+            self._reattaching = False
         self._on_attached(status, carried_replace_all=False)
         return True
 
@@ -1266,10 +1292,31 @@ class ExportBridge:
         """
         return len(self._store.all())
 
-    def _spec_for(self, entry) -> Optional[EndpointSpec]:
-        """One §4.1 ``EndpointSpec``, or ``None`` with a warning."""
+    def _spec_for(self, entry, failed_lookups: Optional[list] = None) -> Optional[EndpointSpec]:
+        """One §4.1 ``EndpointSpec``, or ``None`` with a warning.
+
+        ``failed_lookups``, when given, collects the id of a device Indigo could not be READ for
+        (anything but "no such device"), so the caller can tell its list is incomplete.
+        """
         device_id = entry.indigo_device_id
-        dev = self._device_getter(device_id)
+        try:
+            dev = self._device_lookup(device_id)
+        except KeyError:
+            dev = None                       # the one unambiguous "gone"
+        except Exception as exc:  # pylint: disable=broad-except
+            # The lookup ITSELF failed: the device may well exist. Never queued for permanent
+            # removal; left out of this build only, and said once per streak.
+            if failed_lookups is not None:
+                failed_lookups.append(device_id)
+            if device_id not in self._lookup_failed_said:
+                self._lookup_failed_said.add(device_id)
+                self._logger.warning(
+                    "Matter bridge: could not read Indigo device %s (%s: %s) — it is left out of this "
+                    "update only. This is NOT the device having been deleted; its accessory is "
+                    "kept.", device_id, type(exc).__name__, exc)
+            return None
+        else:
+            self._lookup_failed_said.discard(device_id)
         if dev is None:
             # Issue #274: this is the ONE unambiguous case — the Indigo
             # device itself does not exist any more. Every OTHER reason this
@@ -2106,36 +2153,56 @@ class ExportBridge:
         self._health._apply_session_hygiene(  # pylint: disable=protected-access
             getattr(status, "session_hygiene", None))
         if carried_replace_all and self._pending_replace_all():
-            owed = self._pending_replace_all()
-            stuck, unconfirmable = self._removal_verdict(status)
-            if stuck or unconfirmable:
-                # #379: the node answered the attach, but an accessory could not be closed (or the
-                # plugin cannot confirm that none failed). The debt is NOT paid, so it stays in
-                # prefs; the client and agent stay up, because stopping them would strand any
-                # accessory still published. The poll re-sends the attach every
-                # UN_EXPORT_RETRY_INTERVAL while connected (`_retry_stuck_un_export`), and every
-                # reconnect carries it again.
-                self._debt_stuck = True
+            self._settle_un_export(status)
+
+    def _settle_un_export(self, status) -> None:
+        """The ONE place the un-export debt rule lives (#379): an attach that CARRIED
+        ``replace_all`` was answered with ``status``; pay the debt or keep it.
+
+        Used by :meth:`_on_attached` (a handshake or a mid-session attach) and by
+        :meth:`_retry_stuck_un_export` (a periodic re-send, which is NOT a reconnect and so must
+        not run :meth:`_on_attached`'s latch resets). Callers have already run
+        :meth:`_apply_export_failures` and :meth:`_report_node_warnings` on ``status``.
+
+        A ``remove`` entry, or anything the plugin cannot confirm (unreadable entries, a list that
+        is not a list, an unknown stage), keeps the debt: the client and agent stay up, and the
+        warning is latched on ``(stuck, unconfirmable)`` so a standing fault is said when it
+        starts or changes, not at every retry. Discharging says so once and re-arms the latch.
+        """
+        owed = self._pending_replace_all()
+        stuck, unconfirmable = self._removal_verdict(status)
+        if stuck or unconfirmable:
+            self._debt_stuck = True
+            pair = (stuck, unconfirmable)
+            if pair != self._debt_stuck_said:
+                self._debt_stuck_said = pair
                 self._logger.warning(
-                    "Matter bridge: the un-export is NOT finished — %s. It is recorded; the plugin "
-                    "tries again about every %d minutes while the bridge node stays connected, and "
-                    "at every reconnect.", self._un_export_stuck_text(stuck, unconfirmable),
-                    int(UN_EXPORT_RETRY_INTERVAL // 60))
-                return
-            self._debt_stuck = False
-            self._clear_pending_replace_all()
-            self._logger.info(
-                "Matter bridge: the outstanding un-export completed — %d accessory record(s) "
-                "removed from the bridge node; paired ecosystems will drop them.", owed)
-            if len(self._store) == 0:
-                # XG5 again: nothing is exported, so nothing needs a socket —
-                # and, since E7, nothing needs an agent either. Only when the
-                # list is still empty: a debt discharged by an attach that also
-                # carried real endpoints is an export we must keep serving, not
-                # one to hang up on.
-                self._stop_soon("closing the bridge client after the outstanding un-export")
-                self._fire(self._stop_agent_off_loop(),
-                           "stopping the bridge agent after the outstanding un-export")
+                    "Matter bridge: the un-export is NOT finished — %s. It is recorded; %s",
+                    self._un_export_stuck_text(stuck, unconfirmable), self._un_export_retry_text())
+            return
+        self._debt_stuck = False
+        self._debt_stuck_said = None
+        self._clear_pending_replace_all()
+        self._logger.info(
+            "Matter bridge: the outstanding un-export completed — %d accessory record(s) "
+            "removed from the bridge node; paired ecosystems will drop them.", owed)
+        if len(self._store) == 0:
+            # XG5 again: nothing is exported, so nothing needs a socket —
+            # and, since E7, nothing needs an agent either. Only when the
+            # list is still empty: a debt discharged by an attach that also
+            # carried real endpoints is an export we must keep serving, not
+            # one to hang up on.
+            self._stop_soon("closing the bridge client after the outstanding un-export")
+            self._fire(self._stop_agent_off_loop(),
+                       "stopping the bridge agent after the outstanding un-export")
+
+    def _un_export_retry_text(self) -> str:
+        """What will really happen to a stuck un-export (it depends on whether anything is exported)."""
+        if len(self._store) == 0:
+            return ("the plugin tries again about every %d minutes while the bridge node stays "
+                    "connected, and at every reconnect." % int(UN_EXPORT_RETRY_INTERVAL // 60))
+        return ("devices are exported again, so it is tried again at the next reconnect or when the "
+                "plugin next starts.")
 
     def _check_bridge_version(self) -> None:
         """Say once per connection streak if the running bridge node is behind (or ahead of) this release's pin.
@@ -2284,12 +2351,16 @@ class ExportBridge:
         return ("the plugin could not confirm that every accessory was removed (some of the bridge "
                 "node's failure reports could not be read)")
 
-    def _failure_text(self, entry) -> str:
-        """One failure as a sentence: which device, what failed, where the accessory is now."""
+    def _failure_text(self, entry, lookup: bool = True) -> str:
+        """One failure as a sentence: which device, what failed, where the accessory is now.
+
+        ``lookup=False`` skips the Indigo device-name read (label only): the caller holds
+        :attr:`_failure_lock` and Indigo IPC must not happen under it.
+        """
         device_id = getattr(entry, "indigo_device_id", "?")
         name = ""
         try:
-            device = self._device_getter(device_id)
+            device = self._device_getter(device_id) if lookup else None
             name = str(getattr(device, "name", "") or "")
         except Exception:  # pylint: disable=broad-except
             name = ""
@@ -2372,6 +2443,12 @@ class ExportBridge:
         present = frozenset(getattr(item, "indigo_device_id", None)
                             for item in list(getattr(status, "endpoints", None) or ()))
         failing_ids = {entry.indigo_device_id for entry in current.values()}
+        # Device names are Indigo IPC: resolved BEFORE the lock is taken, and only for the entries
+        # about to be said (new, or changed stage/live).
+        with self._failure_lock:
+            said_now = dict(self._failure_said)
+        texts = {key: self._failure_text(entry) for key, entry in current.items()
+                 if said_now.get(key) is None or said_now[key][:2] != (entry.stage, entry.live)}
         with self._failure_lock:
             self._export_failures = current
             self._endpoint_device_ids = present
@@ -2381,7 +2458,8 @@ class ExportBridge:
                 sig = (entry.stage, entry.live)
                 said = self._failure_said.get(key)
                 if said is None or said[:2] != sig:
-                    self._logger.warning("Matter bridge: export problem — %s", self._failure_text(entry))
+                    self._logger.warning("Matter bridge: export problem — %s",
+                                         texts.get(key) or self._failure_text(entry, lookup=False))
                 self._failure_said[key] = (entry.stage, entry.live, entry.indigo_device_id,
                                            getattr(entry, "label", ""))
             for key in [k for k in self._failure_said if k not in current]:
@@ -2452,57 +2530,95 @@ class ExportBridge:
                 key: entry for key, entry in self._export_failures.items()
                 if getattr(entry, "indigo_device_id", None) != device_id}
 
-    def _retry_failed_export(self, client, device_id: int) -> None:
+    def _spec_for_device(self, device_id: int) -> Optional[EndpointSpec]:
+        """The device's CURRENT spec from the store entry, or ``None``. Blocking Indigo IPC."""
+        entry = self._store.get(device_id)
+        return self._spec_for(entry) if entry is not None else None
+
+    def _retry_failed_export(self, client, device_id: int, *, background: bool = False) -> None:
         """Re-send one failed device's full spec instead of a state push (#379).
 
-        At most one per device per :data:`EXPORT_RETRY_INTERVAL` and one in flight. **No change
-        is lost while a retry is rate-limited or in flight:** the change is only skipped, the
-        spec a retry sends is built from the device's state AT THAT MOMENT, and a change that
-        arrives after the spec was built but before the retry lands marks the device dirty so a
-        second upsert (built fresh) follows the success. So the final state reaches the node
-        once the endpoint exists. The result is read back with ``get_status`` (the upsert answers
-        only an endpoint number). A failure is a warning once per (device, error code) streak
-        unless it is the node's own recorded ``internal`` failure, which was already said.
+        Two entry points. A device change (Indigo's thread, ``background=False``): at most one
+        per device per :data:`EXPORT_RETRY_INTERVAL` and one in flight; the spec is built here,
+        on that thread. The status poll (loop thread, ``background=True``, already gated by
+        :meth:`_retry_due_failures`): the spec is built in an EXECUTOR, never on the loop, and the
+        poll's own clock is stamped even when no spec can be built, so an unbuildable device is
+        attempted once per interval and not at every poll.
+
+        **No change is lost while a retry is rate-limited or in flight:** the change is only
+        skipped, the spec a retry sends is built from the device's state AT THAT MOMENT, and a
+        change that arrives after the spec was built but before the retry lands marks the device
+        dirty so a second upsert (built fresh, in an executor) follows the success. The result is
+        read back with ``get_status`` (the upsert answers only an endpoint number). A failure is a
+        warning once per (device, error code) streak unless it is the node's own recorded
+        ``internal`` failure, which was already said.
         """
         now = self._now()
         with self._failure_lock:
             last = self._retry_last.get(device_id)
             if device_id in self._retry_inflight or (
-                    last is not None and now - last < EXPORT_RETRY_INTERVAL):
-                self._retry_dirty.add(device_id)
+                    not background and last is not None and now - last < EXPORT_RETRY_INTERVAL):
+                if not background:
+                    self._retry_dirty.add(device_id)
                 return
             self._retry_inflight.add(device_id)
-        entry = self._store.get(device_id)
-        spec = self._spec_for(entry) if entry is not None else None
-        if spec is None:
+            if background:
+                self._retry_last[device_id] = now
+
+        def _release() -> None:
             with self._failure_lock:
                 self._retry_inflight.discard(device_id)
+
+        if background:
+            async def _build_then_retry() -> None:
+                try:
+                    spec = await asyncio.get_running_loop().run_in_executor(
+                        None, self._spec_for_device, device_id)
+                except Exception as exc:  # pylint: disable=broad-except
+                    self._logger.debug("Matter bridge: could not build the retry spec for device "
+                                       "%s (%s)", device_id, exc)
+                    spec = None
+                if spec is None:
+                    _release()
+                    return
+                await self._retry_with_spec(client, device_id, spec)
+
+            if not self._fire(_build_then_retry(), f"retry of the export of dev {device_id}"):
+                _release()
+            return
+        spec = self._spec_for_device(device_id)
+        if spec is None:
+            _release()
             return
         with self._failure_lock:
             self._retry_last[device_id] = now
+        if not self._fire(self._retry_with_spec(client, device_id, spec),
+                          f"retry of the export of dev {device_id}"):
+            _release()
+
+    async def _retry_with_spec(self, client, device_id: int, spec) -> None:
+        """Send one retry upsert, read the status back, and follow a dirty device with a fresh one."""
+        with self._failure_lock:
             self._retry_dirty.discard(device_id)    # this spec already holds every change so far
-
-        async def _retry() -> None:
-            try:
-                await client.upsert_endpoint(spec)
-            except Exception as exc:  # pylint: disable=broad-except
-                self._pushed.pop(device_id, None)
-                self._note_retry_failure(device_id, exc)
-            else:
-                self._note_upserted(device_id, spec)
-                with self._failure_lock:
-                    self._retry_warned = {k for k in self._retry_warned if k[0] != device_id}
-                await self._refresh_export_failures(client)
-                with self._failure_lock:
-                    dirty = device_id in self._retry_dirty
-                    self._retry_dirty.discard(device_id)
-                if dirty:
-                    self.upsert(device_id)
-            finally:
-                with self._failure_lock:
-                    self._retry_inflight.discard(device_id)
-
-        if not self._fire(_retry(), f"retry of the export of dev {device_id}"):
+        try:
+            await client.upsert_endpoint(spec)
+            self._note_upserted(device_id, spec)
+            with self._failure_lock:
+                self._retry_warned = {k for k in self._retry_warned if k[0] != device_id}
+            await self._refresh_export_failures(client)
+            with self._failure_lock:
+                dirty = device_id in self._retry_dirty
+                self._retry_dirty.discard(device_id)
+            if dirty:
+                fresh = await asyncio.get_running_loop().run_in_executor(
+                    None, self._spec_for_device, device_id)
+                if fresh is not None:
+                    await client.upsert_endpoint(fresh)
+                    self._note_upserted(device_id, fresh)
+        except Exception as exc:  # pylint: disable=broad-except
+            self._pushed.pop(device_id, None)
+            self._note_retry_failure(device_id, exc)
+        finally:
             with self._failure_lock:
                 self._retry_inflight.discard(device_id)
 
@@ -2517,9 +2633,9 @@ class ExportBridge:
         * nothing changed at all: every :data:`EXPORT_BACKGROUND_RETRY_INTERVAL` (5 minutes),
           because the node's failure may have been transient.
 
-        Runs on the loop thread; the spec build is one blocking ``indigo.devices[id]`` read per
-        due device, which is rare. The retry itself (rate limit, in-flight gate, dirty handling)
-        is :meth:`_retry_failed_export`.
+        Runs on the loop thread but never touches Indigo there: the spec is built in an executor
+        (:meth:`_retry_failed_export`, ``background=True``), which also stamps this device's clock
+        so one that cannot be built is attempted once per interval, not at every poll.
         """
         now = self._now()
         with self._failure_lock:
@@ -2536,7 +2652,7 @@ class ExportBridge:
                         device_id in self._retry_dirty and waited >= EXPORT_RETRY_INTERVAL):
                     due.append(device_id)
         for device_id in due:
-            self._retry_failed_export(client, device_id)
+            self._retry_failed_export(client, device_id, background=True)
 
     def _note_retry_failure(self, device_id: int, exc: Exception) -> None:
         """Say why a retry failed — unless it is the node's recorded ``internal`` failure."""
@@ -2563,20 +2679,34 @@ class ExportBridge:
         self._apply_export_failures(status)
 
     def _retry_stuck_un_export(self, client) -> None:
-        """Re-send the attach that carries the outstanding un-export, while attached (#379).
+        """Re-send the empty ``replace_all`` attach for an un-export the node could not finish (#379).
 
-        An un-export the node could not finish (a ``remove`` failure, or reports the plugin
-        could not read) leaves its debt in prefs, but on a healthy socket nothing else would
-        ever attach again (``start()`` returns early, :meth:`reattach` carries no
-        ``replace_all``). Called from the status poll; at most one per
-        :data:`UN_EXPORT_RETRY_INTERVAL`, one in flight. It sends the NORMAL spec list (the
-        store may be non-empty) with the ``replace_all`` intent, sized for the whole debt, and
-        routes the answer through :meth:`_on_attached` so the debt rule lives in one place.
+        **Deliberately narrow: only while nothing is exported.** An un-export the node could not
+        finish (a ``remove`` failure, or reports the plugin could not read) leaves its debt in
+        prefs, but on a healthy socket nothing else would ever attach again. With an EMPTY store
+        the retry has nothing to build and nothing wanted to lose: it sends ``[]`` with the
+        ``replace_all`` intent, which is exactly the truth. With devices exported the retry would
+        need a spec list built off-thread and sent while upserts, removals and migrates continue,
+        and a list that is stale or incomplete (an Indigo lookup hiccup, a device un-exported
+        meanwhile) sent with ``replace_all`` removes accessories the store holds; so that case is
+        NOT retried here — the debt stays and the next reconnect (which builds and sends in one
+        step) or plugin start retries it, and the warning says so.
+
+        Safety with an empty store: the store is re-read immediately before the frame is written
+        (no await in between, so no other coroutine runs first), so any export written earlier
+        makes this skip; one written later puts its ``upsert_endpoint`` frame AFTER this attach,
+        and frames are applied in receipt order (§1), so the node ends up holding it. Skipped
+        while a :meth:`reattach` or the mid-session un-export is in flight. At most one per
+        :data:`UN_EXPORT_RETRY_INTERVAL`, one in flight, and it does NOT go through
+        :meth:`_on_attached`: a periodic retry is not a reconnect and must not reset its latches.
         """
-        if not self._debt_stuck:
+        if not self._debt_stuck or self.client is not client:
             return
         if not self._pending_replace_all():
             self._debt_stuck = False
+            self._debt_stuck_said = None
+            return
+        if len(self._store) or self._un_exporting or self._reattaching:
             return
         now = self._now()
         if self._debt_retry_inflight or (
@@ -2588,15 +2718,20 @@ class ExportBridge:
 
         async def _retry() -> None:
             try:
-                specs = await asyncio.get_running_loop().run_in_executor(None, self.endpoint_specs)
+                if len(self._store) or self.client is not client or self._reattaching:
+                    return                      # an export appeared: not ours to remove
                 status = await client.attach(
-                    specs, replace_all=True,
-                    timeout=attach_timeout_for(max(self._pending_replace_all(), len(specs))))
-                self._on_attached(status, carried_replace_all=True)
+                    [], replace_all=True, timeout=attach_timeout_for(self._pending_replace_all()))
+                self._apply_export_failures(status)
+                self._report_node_warnings(status)
+                self._settle_un_export(status)
+                self._debt_retry_warned = False
             except Exception as exc:  # pylint: disable=broad-except
-                self._logger.warning(
-                    "Matter bridge: the retry of the unfinished un-export failed (%s); trying "
-                    "again in about %d minutes.", exc, int(UN_EXPORT_RETRY_INTERVAL // 60))
+                if not self._debt_retry_warned:
+                    self._debt_retry_warned = True
+                    self._logger.warning(
+                        "Matter bridge: the retry of the unfinished un-export failed (%s); it is "
+                        "tried again in about %d minutes.", exc, int(UN_EXPORT_RETRY_INTERVAL // 60))
             finally:
                 self._debt_retry_inflight = False
 
@@ -3133,6 +3268,24 @@ def reachable_of(dev: Any) -> bool:
 def _command_executor():
     """The default command worker — see :meth:`ExportBridge._command_worker`."""
     return ThreadPoolExecutor(max_workers=1, thread_name_prefix="matter-export-cmd")
+
+
+class DeviceLookupFailed(Exception):
+    """Indigo could not answer a device lookup (as opposed to "no such device")."""
+
+
+def _indigo_device_strict(device_id: int) -> Any:
+    """``indigo.devices[device_id]``; ``None`` only when it is genuinely absent; RAISES
+    :class:`DeviceLookupFailed` when Indigo failed to answer. The strict twin of
+    :func:`_indigo_device`, used by the one caller that turns "absent" into a deletion."""
+    import indigo  # pylint: disable=import-outside-toplevel
+
+    try:
+        return indigo.devices[int(device_id)]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    except Exception as exc:  # pylint: disable=broad-except
+        raise DeviceLookupFailed(str(exc)) from exc
 
 
 def _indigo_device(device_id: int, logger: Any = None) -> Any:
