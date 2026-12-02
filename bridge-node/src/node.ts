@@ -718,13 +718,18 @@ export class BridgeNode implements BridgeFacade {
         if (upgraded.length === 0) {
             return;
         }
-        const bumped = await this.registry.noteWiredPowerSourceAdded(upgraded);
+        const { bumped, failed } = await this.registry.noteWiredPowerSourceAdded(upgraded);
         this.log(
-            `${bumped} smoke/CO alarm(s) restored with the wired PowerSource an earlier bridge did not publish ` +
-                "(same endpoint number); ConfigurationVersion bumped once so controllers re-read them (issue #380)",
+            `${bumped.length} of ${bumped.length + failed} smoke/CO alarm(s) restored with the wired ` +
+                "PowerSource an earlier bridge did not publish (same endpoint number) had their " +
+                "ConfigurationVersion bumped so controllers re-read them (issue #380)" +
+                (failed > 0
+                    ? `. ${failed} could not be bumped: a controller may keep that alarm's old cluster list ` +
+                      "until it next re-reads the accessory; the bump is retried at the next start"
+                    : ""),
         );
-        // Persist the marker now: the next drift check would, but that is only after the first attach.
-        this.checkDrift();
+        // Only the bumped ones: an alarm whose bump failed stays unmarked, so the next start retries.
+        this.#endpointMap.markWired(bumped);
     }
 
     /**

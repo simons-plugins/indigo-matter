@@ -801,8 +801,9 @@ ecosystem acts. Both are enumerated here in full; there is no other source.
   entry for an alarm that needs the wired source but lacks the marker is an
   alarm an older bridge published without it: the restore rebuilds it with the
   source under the same endpoint number and bumps that accessory's own
-  ConfigurationVersion once (matter.js moves the root's with it), then the marker
-  is recorded so no later start bumps. `batteryLevel` is still refused on the
+  ConfigurationVersion once (matter.js moves the root's with it), and only if
+  that bump succeeded records the marker so no later start bumps; a failed bump
+  is logged, leaves the alarm up and unmarked, and is retried at the next start. `batteryLevel` is still refused on the
   wired shape, and `battery: true` later still recreates the endpoint as a
   battery alarm.
 - **The leak family and `contactSensor` share one Matter cluster and disagree

@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, describe, it } from "node:test";
+import { after, describe, it, mock } from "node:test";
 
 import { Endpoint, type EndpointType, Environment, Logger, LogLevel, ServerNode, VendorId } from "@matter/main";
 import { BasicInformationServer } from "@matter/main/behaviors/basic-information";
@@ -5775,6 +5775,31 @@ describe("smoke/CO alarm without a battery carries a wired PowerSource (issue #3
             });
         }
     }
+
+    it("a failing endpointList write is logged and the alarm stays live, on create AND restore (not a failed endpoint)", async () => {
+        const realSet = Endpoint.prototype.set;
+        const failing = mock.method(Endpoint.prototype, "set", function (this: Endpoint, ...args: unknown[]) {
+            const patch = args[0] as { powerSource?: { endpointList?: unknown } } | undefined;
+            if (patch?.powerSource?.endpointList !== undefined) {
+                return Promise.reject(new Error("injected endpointList failure"));
+            }
+            return (realSet as (...a: unknown[]) => Promise<unknown>).apply(this, args);
+        });
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.smokeAlarm, { battery: false })], false);
+            assert.equal(h.registry.size, 1, "the created alarm must stay live");
+            await h.registry.restore([spec(2, Role.coAlarm, { battery: false, reachable: false })]);
+            assert.equal(h.registry.size, 2, "the restored alarm must stay live");
+            assert.deepEqual(h.registry.failedEndpoints(), [], "a cosmetic attribute is not a failed endpoint");
+            const lines = h.logs.filter(line => /endpointList left empty: the source reads as powering the whole node/.test(line));
+            assert.equal(lines.length, 2, h.logs.join("\n"));
+            assert.ok(lines[0]!.includes("endpoint 1 ") && lines[1]!.includes("endpoint 2 "), "each names its device id");
+        } finally {
+            failing.mock.restore();
+            await h.close();
+        }
+    });
 
     it("an attach (reconcile) that adds a battery to a wired alarm recreates it as a battery alarm, number kept", async () => {
         // The reconcile twin of the upsert test below: `planReconcile`'s battery-gain rule, for alarms.

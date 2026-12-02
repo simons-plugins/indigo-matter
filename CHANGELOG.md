@@ -16,7 +16,8 @@ plugin release installs 0.19.1 and you run the "Install/update the Matter bridge
   level (a panel zone, or a battery detector that has not reported yet), so the mains supply, its AC type and
   "in use" status are assumptions, not readings. The bridge does not remove and re-add an alarm that was
   already exported (it keeps its endpoint number); it signals a configuration change once, so controllers
-  re-read it, and records that in its endpoint map so later starts do not signal again. The alarm's Power
+  re-read it, and records that in its endpoint map so later starts do not signal again (if the signal
+  fails it is logged and tried again at the next start). The alarm's Power
   Source now lists the alarm's own endpoint rather than "the whole bridge". Alarms with a battery are
   unchanged, as is every other device type. An alarm that later reports a battery is rebuilt with a battery
   Power Source, the same as any device that gains one.

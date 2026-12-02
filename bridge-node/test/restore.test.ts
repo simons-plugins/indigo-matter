@@ -32,6 +32,7 @@ import { after, describe, it, mock } from "node:test";
 import { type Endpoint, Environment, Environmental, Logger, Seconds, ServerNode, Time, UninitializedDependencyError } from "@matter/main";
 import { AdministratorCommissioning } from "@matter/main/clusters/administrator-commissioning";
 import { DeviceCommissioner, FabricManager, FailsafeContext } from "@matter/main/protocol";
+import { BridgedDeviceBasicInformationServer } from "@matter/main/behaviors/bridged-device-basic-information";
 import { OnOffServer } from "@matter/main/behaviors/on-off";
 import { DeviceTypeConformanceService } from "@matter/main/node";
 
@@ -1584,6 +1585,43 @@ describe("issue #380: an alarm published by 0.19.0 gains its wired PowerSource o
                 [Number(mains.number)],
                 "endpointList is set on every restore, not only the upgrading one",
             );
+        } finally {
+            await second.close();
+        }
+    });
+
+    it("a FAILED bump keeps the alarm up and working, writes NO marker, says so, and the next start retries", async () => {
+        const storagePath = copyFixture();
+        const bump = mock.method(BridgedDeviceBasicInformationServer.prototype, "increaseConfigurationVersion", () => {
+            throw new Error("injected bump failure");
+        });
+        const first = await boot(storagePath);
+        try {
+            const mains = childOf(first.bridge.server, MAINS);
+            assert.ok(mains !== undefined, "a failed bump must not take the alarm out of PartsList");
+            assert.ok((mains.stateOf("descriptor") as { serverList: unknown[] }).serverList.map(Number).includes(47));
+            assert.equal(version(mains), 1, "nothing was bumped");
+            assert.equal(readMap(storagePath).endpoints[uniqueIdFor(MAINS)]!.powerSource, undefined, "NO marker");
+            const lines = first.logged.join("\n");
+            assert.match(lines, /Could not bump ConfigurationVersion for endpoint 333/);
+            assert.match(lines, /0 of 1 smoke\/CO alarm\(s\).*1 could not be bumped.*old cluster list.*retried at the next start/s);
+            // A later drift check (any attach) must not smuggle the marker in either.
+            const { status } = await attach(first.client, "f380", [
+                { indigoDeviceId: MAINS, role: "coAlarm", label: "Fixture CO Alarm", reachable: true, states: { co: false }, options: {}, battery: false },
+            ]);
+            assert.equal(status.error_code, undefined, JSON.stringify(status));
+            assert.equal(readMap(storagePath).endpoints[uniqueIdFor(MAINS)]!.powerSource, undefined, "still NO marker after an attach");
+        } finally {
+            await first.close();
+            bump.mock.restore();
+        }
+
+        const second = await boot(storagePath);
+        try {
+            const mains = childOf(second.bridge.server, MAINS)!;
+            assert.equal(version(mains), 2, "the retry bumps");
+            assert.equal(readMap(storagePath).endpoints[uniqueIdFor(MAINS)]!.powerSource, "wired", "and now records it");
+            assert.match(second.logged.join("\n"), /1 of 1 smoke\/CO alarm\(s\)/);
         } finally {
             await second.close();
         }

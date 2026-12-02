@@ -860,6 +860,27 @@ export class EndpointMapStore {
     }
 
     /**
+     * Issue #380 — record the add-only wired-PowerSource marker for exactly
+     * these identities (the alarms whose ConfigurationVersion bump succeeded).
+     * Unknown or already-marked identities are skipped. Returns how many were
+     * newly marked; writes only when that is more than zero.
+     */
+    markWired(uniqueIds: readonly string[]): number {
+        let marked = 0;
+        for (const uniqueId of uniqueIds) {
+            const record = this.#endpoints.get(uniqueId);
+            if (record !== undefined && record.powerSource !== "wired") {
+                record.powerSource = "wired";
+                marked += 1;
+            }
+        }
+        if (marked > 0) {
+            this.persist(`recorded the wired PowerSource marker for ${marked} smoke/CO alarm(s)`);
+        }
+        return marked;
+    }
+
+    /**
      * True when the map is non-empty and EVERY entry in it is
      * {@link EndpointRecord.orphaned} — issue #222's distinction for
      * `node.ts`'s `restoreEndpoints()`: a map in this state is the *correct*
