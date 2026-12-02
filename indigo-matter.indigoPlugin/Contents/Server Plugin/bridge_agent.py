@@ -63,7 +63,7 @@ BRIDGE_PACKAGE = "indigo-matter-bridge"
 #: and matter.js patch releases have changed what Apple Home renders with no code
 #: change on the bridge side. **This is the one line a release bumps**, in step
 #: with ``bridge-node/package.json``'s ``version``.
-DEFAULT_INSTALL_SPEC = f"{BRIDGE_PACKAGE}@0.18.0"
+DEFAULT_INSTALL_SPEC = f"{BRIDGE_PACKAGE}@0.19.0"
 
 def bridge_version_drift(bridge_version: Any, install_spec: Any = DEFAULT_INSTALL_SPEC) -> Optional[tuple]:
     """Compare the running bridge node (the ``hello``'s ``bridgeVersion``) with this release's pin.

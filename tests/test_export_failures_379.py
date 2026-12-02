@@ -520,8 +520,10 @@ class TestRefusedAttachTexts:
                 f"device 7: {bridge_protocol.STATE_NOT_APPLIED_PHRASE} and it may show stale state")
 
     def test_an_older_node_is_named_without_a_useless_menu_pointer_while_the_pin_is_older(
-            self, h, mock_logger):
-        """The pin is 0.18.0: the install menu would reinstall the same version."""
+            self, h, mock_logger, monkeypatch):
+        """While the pin is older than 0.19.0 the install menu would reinstall the same version."""
+        import bridge_agent
+        monkeypatch.setattr(bridge_agent, "DEFAULT_INSTALL_SPEC", "indigo-matter-bridge@0.18.0")
         self._with_node(h, "0.18.0")
         h.bridge._on_attach_refused(*self.PART_WAY)
         said = errors_of(mock_logger)
@@ -529,9 +531,8 @@ class TestRefusedAttachTexts:
         assert "not available yet" in said
         assert "Install/update the Matter bridge" not in said
 
-    def test_the_menu_is_offered_once_the_pin_reaches_the_fix(self, h, mock_logger, monkeypatch):
-        import bridge_agent
-        monkeypatch.setattr(bridge_agent, "DEFAULT_INSTALL_SPEC", "indigo-matter-bridge@0.19.0")
+    def test_the_menu_is_offered_once_the_pin_reaches_the_fix(self, h, mock_logger):
+        """Runs against the real pin: it must be 0.19.0 or later, or this release ships no fix."""
         self._with_node(h, "0.18.0")
         h.bridge._on_attach_refused(*self.PART_WAY)
         said = errors_of(mock_logger)
@@ -1466,3 +1467,130 @@ class TestRound4:
         assert "NOT told and no reconnect is coming on its own" in said
         assert "stays driven by the old device" in said and "Reload the plugin" in said
         assert "catches up at the next reconnect" not in said
+
+
+class TestSingleOperationFailureLine:
+    """A hardware fault-injection run (2026-12-02) showed a failed single export or removal logging
+    two warnings: the generic ``_log_future`` line and the per-device ``export problem`` line.
+
+    On this path the per-device line comes from the status poll reading ``failedEndpoints`` (nothing
+    on the single-operation path reads the status itself), so the generic line is redundant only
+    when the node records the failure, which a 0.19.0+ node does for an ``internal`` error on a
+    create, update or remove. Everything else keeps its warning, and the text must be true."""
+
+    INTERNAL = bridge_protocol.ERR_INTERNAL
+
+    def _node(self, h, version):
+        h.client.hello = None if version is None else SimpleNamespace(bridge_version=version)
+
+    def _fail_upsert(self, h, exc):
+        h.client.fail["upsert_endpoint"] = exc
+        h.bridge.upsert(102)
+
+    def test_a_recorded_create_failure_is_not_also_warned_generically(self, h, mock_logger):
+        from test_export_bridge import debugs_of
+        self._node(h, "0.19.0")
+        self._fail_upsert(h, bridge_protocol.BridgeProtocolError(self.INTERNAL, "injected fault"))
+        assert "upsert_endpoint dev 102 failed" not in warnings_of(mock_logger)
+        assert "upsert_endpoint dev 102 failed" in debugs_of(mock_logger)
+
+    def test_the_per_device_line_still_names_it_when_the_poll_reads_the_list(self, h, mock_logger):
+        self._node(h, "0.19.0")
+        self._fail_upsert(h, bridge_protocol.BridgeProtocolError(self.INTERNAL, "injected fault"))
+        h.bridge._apply_export_failures(status([failure()]))
+        said = warnings_of(mock_logger)
+        assert said.count("export problem") == 1 and "failed —" not in said
+
+    @pytest.mark.parametrize("version", ["0.18.0", "0.17.5", None, "garbage"])
+    def test_a_node_that_does_not_record_failures_keeps_the_warning(self, h, mock_logger, version):
+        """Older or unknown node: nothing will ever name this failure, so the line is all there is."""
+        self._node(h, version)
+        self._fail_upsert(h, bridge_protocol.BridgeProtocolError(self.INTERNAL, "boom"))
+        said = warnings_of(mock_logger)
+        assert "upsert_endpoint dev 102 failed" in said
+        assert "not exported until the next reconnect/attach" in said     # true: no retry without a record
+        assert "retries" not in said
+
+    def test_a_failure_the_node_does_not_record_keeps_a_true_warning(self, h, mock_logger):
+        """`role_change` is refused before anything is recorded: nobody retries it."""
+        self._node(h, "0.19.0")
+        self._fail_upsert(h, bridge_protocol.BridgeProtocolError(bridge_protocol.ERR_ROLE_CHANGE, "no"))
+        said = warnings_of(mock_logger)
+        assert "upsert_endpoint dev 102 failed" in said
+        assert "not exported until the next reconnect/attach" in said and "retries" not in said
+
+    def test_a_timeout_on_a_current_node_says_the_plugin_retries_with_the_real_intervals(
+            self, h, mock_logger):
+        """The node may have recorded the failure after the plugin gave up waiting; if so the
+        create IS retried, at the constants' intervals, with no reconnect."""
+        import export_bridge
+        self._node(h, "0.19.0")
+        self._fail_upsert(h, TimeoutError("no answer"))
+        said = warnings_of(mock_logger)
+        assert "upsert_endpoint dev 102 failed" in said
+        assert "If the bridge node reports it as failed" in said and "retries" in said
+        assert "every %d seconds" % export_bridge.EXPORT_RETRY_INTERVAL in said
+        assert "every %d minutes" % (export_bridge.EXPORT_BACKGROUND_RETRY_INTERVAL // 60) in said
+
+    def test_a_recorded_removal_failure_is_not_also_warned_generically(self, h, mock_logger):
+        from test_export_bridge import debugs_of
+        self._node(h, "0.19.0")
+        h.client.fail["remove_endpoint"] = bridge_protocol.BridgeProtocolError(
+            self.INTERNAL, "endpoint 102 failed to close")
+        h.bridge.remove(102)
+        assert "remove_endpoint dev 102 failed" not in warnings_of(mock_logger)
+        assert "remove_endpoint dev 102 failed" in debugs_of(mock_logger)
+
+    @pytest.mark.parametrize("version", ["0.18.0", None])
+    def test_a_removal_failure_nobody_records_keeps_the_warning(self, h, mock_logger, version):
+        self._node(h, version)
+        h.client.fail["remove_endpoint"] = bridge_protocol.BridgeProtocolError(self.INTERNAL, "x")
+        h.bridge.remove(102)
+        assert "remove_endpoint dev 102 failed" in warnings_of(mock_logger)
+
+    def test_other_failed_operations_are_still_warned(self, h, mock_logger):
+        """Only upsert/remove are covered by the node's record; a failed set_state is not."""
+        self._node(h, "0.19.0")
+        h.bridge._log_future(_failed(bridge_protocol.BridgeProtocolError(self.INTERNAL, "x")),
+                             "set_state dev 102")
+        assert "set_state dev 102 failed" in warnings_of(mock_logger)
+
+
+def _failed(exc):
+    from concurrent.futures import Future
+    fut = Future()
+    fut.set_exception(exc)
+    return fut
+
+
+class TestFailedRemovalSaysWhenItIsTriedAgain:
+    """A removal that fails while other devices stay exported is not retried by the 5-minute poll
+    (that runs only while nothing is exported). It waits for the next reconnect or plugin start,
+    and the one warning that names it must say so."""
+
+    def test_the_removal_warning_says_it_waits_for_a_reconnect_while_others_are_exported(
+            self, h, mock_logger):
+        h.bridge._apply_export_failures(status([failure(stage="remove", live=True)], endpoints=[101]))
+        said = warnings_of(mock_logger)
+        assert "could not be removed" in said
+        assert "tried again at the next reconnect or when the plugin next starts" in said
+        assert "minutes" not in said.split("export problem", 1)[1]
+
+    def test_it_is_said_once_with_the_warning_not_at_every_poll(self, h, mock_logger):
+        for _ in range(4):
+            h.bridge._apply_export_failures(
+                status([failure(stage="remove", live=True)], endpoints=[101]))
+        said = warnings_of(mock_logger)
+        assert said.count("export problem") == 1
+        assert said.count("next reconnect or when the plugin next starts") == 1
+
+    def test_other_stages_do_not_claim_a_retry_time(self, h, mock_logger):
+        h.bridge._apply_export_failures(status([failure(stage="update", live=True)], endpoints=[101]))
+        assert "next reconnect or when the plugin next starts" not in warnings_of(mock_logger)
+
+    def test_an_owed_un_export_is_left_to_its_own_warning(self, h, mock_logger):
+        """While the un-export debt is owed `_say_un_export_stuck` follows with the mode text:
+        saying it twice would be noise."""
+        h.bridge._record_pending_replace_all(1)
+        h.bridge._apply_export_failures(status([failure(stage="remove", live=True)], endpoints=[101]))
+        assert "next reconnect or when the plugin next starts" not in warnings_of(mock_logger)

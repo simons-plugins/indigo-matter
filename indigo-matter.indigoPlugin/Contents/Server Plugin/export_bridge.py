@@ -2428,6 +2428,20 @@ class ExportBridge:
         return (f'"{name}" (Indigo device {device_id}) {what}. {where} '
                 f'The bridge node says: {getattr(entry, "reason", "") or "no reason given"}')
 
+    def _removal_retry_note(self, entry) -> str:
+        """For a ``remove`` entry: when that removal is tried again (said once, with its warning).
+
+        A removal that fails while other devices stay exported is NOT retried by the 5-minute poll
+        (that runs only while nothing is exported), so the text reuses the un-export mode wording.
+        Nothing is added while an un-export debt is owed: :meth:`_say_un_export_stuck` follows and
+        says it. Indigo IPC (prefs): called outside :attr:`_failure_lock`."""
+        if getattr(entry, "stage", "") != bridge_protocol.STAGE_REMOVE or self._pending_replace_all():
+            return ""
+        if len(self._store) == 0:
+            return f". It is not removed yet; {self._un_export_retry_text()}"
+        return (". It is not removed yet; other devices are still exported, so it is tried again at "
+                "the next reconnect or when the plugin next starts.")
+
     def _apply_export_failures(self, status) -> bool:
         """Act on a status report's ``failedEndpoints`` (§4.3, issue #379). Never raises.
 
@@ -2502,7 +2516,8 @@ class ExportBridge:
         # about to be said (new, or changed stage/live).
         with self._failure_lock:
             said_now = dict(self._failure_said)
-        texts = {key: self._failure_text(entry) for key, entry in current.items()
+        texts = {key: self._failure_text(entry) + self._removal_retry_note(entry)
+                 for key, entry in current.items()
                  if said_now.get(key) is None or said_now[key][:2] != (entry.stage, entry.live)}
         with self._failure_lock:
             self._export_failures = current
@@ -3310,13 +3325,20 @@ class ExportBridge:
                     "Matter bridge: %s failed — %s. The accessory may be live in your ecosystems "
                     "showing stale state; the state is re-sent at the next change or reconnect/attach.",
                     what, exc)
+            elif self._node_names_this_failure(exc):
+                # A 0.19.0+ node recorded this `internal` failure in `failedEndpoints`, and the
+                # status poll names it ("export problem — ...") and retries a create: a second
+                # warning here would say the same thing, and its old "until the next reconnect"
+                # was false for it.
+                self._logger.debug("Matter bridge: %s failed — %s (named by the export problem "
+                                   "report)", what, exc)
             else:
                 # Names the consequence, not just the failure: an `upsert_endpoint`
                 # that never lands leaves the device un-exported, and "failed" alone
                 # does not say whether that heals itself or needs a human.
                 self._logger.warning(
                     "Matter bridge: %s failed — %s. The device is not exported until the next "
-                    "reconnect/attach.", what, exc)
+                    "reconnect/attach%s", what, exc, self._create_retry_note(exc))
         elif what.startswith("identity change"):
             # Worse than the above, and worth its own sentence: `replace()`
             # removes BEFORE it adds, so a failure anywhere in that coroutine
@@ -3326,8 +3348,46 @@ class ExportBridge:
                 "Matter bridge: %s failed — %s. The OLD accessory may already have been removed "
                 "from your ecosystems with no replacement added; it returns at the next "
                 "reconnect/attach.", what, exc)
+        elif what.startswith("remove_endpoint") and self._node_names_this_failure(exc):
+            # As for `upsert_endpoint` above: the "could not be removed" report names it, with
+            # when it is tried again.
+            self._logger.debug("Matter bridge: %s failed — %s (named by the export problem "
+                               "report)", what, exc)
         else:
             self._logger.warning("Matter bridge: %s failed — %s", what, exc)
+
+    def _node_reports_failures(self) -> bool:
+        """True only when the running node's hello version PROVES it is 0.19.0 or later (it records
+        failed operations in ``failedEndpoints``). Unknown is False: nothing is then assumed to be
+        named elsewhere."""
+        try:
+            raw = getattr(getattr(self.client, "hello", None), "bridge_version", None)
+            if not isinstance(raw, str):
+                return False
+            numeric = raw.strip().split("+", 1)[0].split("-", 1)[0]
+            return compare_versions(
+                numeric, bridge_protocol.FAILED_ENDPOINTS_MIN_NODE_VERSION) in ("current", "newer")
+        except Exception:  # pylint: disable=broad-except
+            return False
+
+    def _node_names_this_failure(self, exc: BaseException) -> bool:
+        """Will the per-device ``export problem`` report name this failure of a single upsert or
+        removal? Yes when the node answered ``internal`` (every such failure it records: create,
+        update, state and remove stages) and it is 0.19.0 or later. Not for any other code (refused
+        before anything is recorded), a timeout or a socket error, or an older node."""
+        return (isinstance(exc, bridge_protocol.BridgeProtocolError)
+                and exc.code == bridge_protocol.ERR_INTERNAL
+                and self._node_reports_failures())
+
+    def _create_retry_note(self, exc: BaseException) -> str:
+        """The rest of the sentence after "until the next reconnect/attach" for an upsert that
+        failed in a way the node may still have recorded (no answer, a socket error): then the
+        plugin DOES retry it before any reconnect. Anything else is retried only at a reconnect."""
+        if isinstance(exc, bridge_protocol.BridgeProtocolError) or not self._node_reports_failures():
+            return "."
+        return (". If the bridge node reports it as failed, the plugin retries the create when the "
+                "device changes (at most every %d seconds) and every %d minutes otherwise." % (
+                    int(EXPORT_RETRY_INTERVAL), int(EXPORT_BACKGROUND_RETRY_INTERVAL // 60)))
 
 
 def reachable_of(dev: Any) -> bool:
