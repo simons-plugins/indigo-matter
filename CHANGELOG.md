@@ -6,8 +6,9 @@ current version is `Info.plist`'s `PluginVersion`.
 ## 2026.42.0 — Bridge node 0.19.1: lock commands that cannot be delivered now fail, and a smoke or CO alarm with no battery gets a Power Source
 
 **To get these fixes, update the plugin and then run "Install/update the Matter bridge" (Plugins > Matter).**
-Updating the plugin alone changes nothing: the fixes are in bridge node 0.19.1, which this release now
-installs in place of 0.19.0. The plugin code itself is unchanged apart from that version.
+Updating the plugin alone fixes nothing: the fixes are in bridge node 0.19.1, which this release now
+installs in place of 0.19.0. Until you run the menu item, the plugin logs a warning that the running bridge
+node is older than this release expects. The plugin code itself is unchanged apart from that version.
 
 - A lock or unlock sent from a controller while the plugin was not connected to the bridge is now answered
   as failed, and the lock's state does not change (#423). Before, the controller was told success and the
