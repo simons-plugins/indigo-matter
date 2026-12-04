@@ -218,7 +218,10 @@ class BridgeAgentMenuMixin:
         # "checked {project_dir}", which it had not looked at. A missing package
         # is also the case where the error log is empty *for the right reason*:
         # launchd never got far enough to write one.
-        problem = agent.preflight()
+        # probe=False: this is reached from the asyncio loop (ws_json_client's repeated-failure
+        # report), where a `node --version` subprocess must not run. A known too-old node is
+        # still reported, from the check the agent's last ensure_installed() remembered.
+        problem = agent.preflight(probe=False)
         if problem:
             return f"The bridge node cannot start: {problem}"
         tail = agent.tail_error_log()

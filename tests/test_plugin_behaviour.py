@@ -2194,6 +2194,7 @@ def test_on_server_unreachable_suppresses_and_rearms_within_window(plug):
 
 def test_on_server_unreachable_surfaces_crash_outside_window(plug):
     plug.server_process = SimpleNamespace(tail_error_log=Mock(return_value="stack trace"),
+                                          preflight=Mock(return_value=None),
                                           describe_fatal_cause=Mock(return_value=None),
                                           project_dir="/x")
     plug.matter = SimpleNamespace(rearm_failure_diagnostic=Mock())
@@ -2210,8 +2211,9 @@ def test_on_server_unreachable_no_server_process_is_noop(plug):
     plug.logger.error.assert_not_called()
 
 
-def _unreachable_rig(plug, tail, dropped_after):
+def _unreachable_rig(plug, tail, dropped_after, preflight=None):
     plug.server_process = SimpleNamespace(tail_error_log=Mock(return_value=tail),
+                                          preflight=Mock(return_value=preflight),
                                           describe_fatal_cause=Mock(return_value=None),
                                           project_dir="/x")
     plug.matter = SimpleNamespace(rearm_failure_diagnostic=Mock(), dropped_after=dropped_after)
@@ -2251,6 +2253,31 @@ def test_a_refused_server_with_an_empty_log_keeps_the_not_installed_hint(plug):
     assert "may not be installed" in _errors(plug)
 
 
+_TOO_OLD = "the resolved node (/opt/homebrew/bin/node) is v20.11.1, below the 22.13 that matter-server needs."
+
+
+@pytest.mark.parametrize("tail", ["stale crash from last week", ""])
+def test_a_known_preflight_problem_is_reported_instead_of_crashing_or_not_installed(plug, tail):
+    """#270 review: matter-server's own diagnostic must not contradict the refusal. With a
+    stale error log it said "appears to be crashing" over old lines; with none, "may not
+    be installed ... Install/update" — both wrong when preflight already knows why."""
+    _unreachable_rig(plug, tail, dropped_after=None, preflight=_TOO_OLD)
+    plug._on_server_unreachable(3)
+    said = _errors(plug)
+    assert "matter-server cannot start" in said and "v20.11.1" in said and "22.13" in said, said
+    assert "appears to be crashing" not in said and "may not be installed" not in said, said
+    assert "stale crash" not in said, said
+    plug.server_process.preflight.assert_called_once_with(probe=False)   # never a subprocess on the loop
+
+
+def test_a_server_that_connected_and_dropped_is_not_told_it_cannot_start(plug):
+    """It demonstrably started, so the 'cannot start' reason would be false."""
+    _unreachable_rig(plug, "TypeError: boom", dropped_after=0.5, preflight=_TOO_OLD)
+    plug._on_server_unreachable(3)
+    said = _errors(plug)
+    assert "keeps dropping the connection" in said and "cannot start" not in said, said
+
+
 # ---------------------------------------------------------------------------
 # Storage-lock diagnosis (no self-heal — see plugin.py's _on_server_unreachable
 # docstring for why a mid-run heal was considered and deliberately not shipped;
@@ -2260,6 +2287,7 @@ def test_a_refused_server_with_an_empty_log_keeps_the_not_installed_hint(plug):
 def _fake_server_process(*, tail, fatal_cause):
     return SimpleNamespace(
         tail_error_log=Mock(return_value=tail),
+        preflight=Mock(return_value=None),
         describe_fatal_cause=Mock(return_value=fatal_cause),
         project_dir="/x",
     )

@@ -139,18 +139,53 @@ class _RaisingRunner(FakeRunner):
         return super().__call__(cmd, **kwargs)
 
 
-@pytest.mark.parametrize("runner", [
-    pytest.param(HangingNodeRunner(), id="timeout"),
-    pytest.param(UnrunnableNodeRunner(), id="oserror"),
-    pytest.param(ExitOneNodeRunner(), id="nonzero-exit"),
-    pytest.param(NodeVersionRunner("banana"), id="unparseable"),
-    pytest.param(NodeVersionRunner("v25.0.0-nightly20260101"), id="prerelease-unparseable"),
-    pytest.param(NodeVersionRunner(""), id="empty-output"),
-    pytest.param(_RaisingRunner(subprocess.SubprocessError("boom")), id="subprocess-error"),
-])
-def test_an_inconclusive_probe_does_not_block(tmp_path, mock_logger, runner):
+_UNREADABLE = [
+    pytest.param(HangingNodeRunner(), "did not respond within", id="timeout"),
+    pytest.param(UnrunnableNodeRunner(), "Exec format error", id="oserror"),
+    pytest.param(ExitOneNodeRunner(), "exited 1", id="nonzero-exit"),
+    pytest.param(NodeVersionRunner(""), "reported no version", id="empty-output"),
+    pytest.param(_RaisingRunner(subprocess.SubprocessError("boom")), "SubprocessError", id="subprocess-error"),
+]
+_UNPARSEABLE = [
+    pytest.param(NodeVersionRunner("banana"), "banana", id="unparseable"),
+    pytest.param(NodeVersionRunner("v25.0.0-nightly20260101"), "v25.0.0-nightly20260101", id="prerelease"),
+]
+
+
+@pytest.mark.parametrize("runner, _detail", _UNREADABLE + _UNPARSEABLE)
+def test_an_inconclusive_probe_does_not_block(tmp_path, mock_logger, runner, _detail):
     sp = _sp(tmp_path, mock_logger, runner)
     assert sp.preflight() is None
+
+
+@pytest.mark.parametrize("runner, detail", _UNREADABLE)
+def test_an_unreadable_node_is_warned_about_with_path_and_reason_but_still_starts(
+        tmp_path, mock_logger, runner, detail):
+    """#270 review: "could not tell" must not be silent. Never blocks, but the user is told
+    which node, why we could not read it, and that the start is going ahead anyway."""
+    sp = _sp(tmp_path, mock_logger, runner)
+    mock_logger.reset_mock()
+    assert sp.ensure_installed() is not None
+    warned = _said(mock_logger, "warning")
+    assert sp.node_path in warned and detail in warned, warned
+    assert "anyway" in warned
+    assert not mock_logger.error.called
+
+
+@pytest.mark.parametrize("runner, raw", _UNPARSEABLE)
+def test_an_unparseable_version_is_logged_at_info_with_the_raw_text(tmp_path, mock_logger, runner, raw):
+    sp = _sp(tmp_path, mock_logger, runner)
+    mock_logger.reset_mock()
+    assert sp.ensure_installed() is not None
+    assert raw in _said(mock_logger, "info") and sp.node_path in _said(mock_logger, "info")
+    assert not mock_logger.warning.called and not mock_logger.error.called
+
+
+def test_preflight_itself_stays_silent_when_it_cannot_tell(tmp_path, mock_logger):
+    sp = _sp(tmp_path, mock_logger, UnrunnableNodeRunner())
+    mock_logger.reset_mock()
+    assert sp.preflight() is None
+    assert not (mock_logger.warning.called or mock_logger.info.called or mock_logger.error.called)
 
 
 @pytest.mark.parametrize("runner", [
@@ -289,14 +324,341 @@ def test_a_node_that_is_not_there_at_all_still_gets_the_old_warning_not_the_new_
 # Pin behaviour is unchanged
 # ---------------------------------------------------------------------------
 
-def test_a_pin_that_will_not_run_is_still_rejected(tmp_path, mock_logger, monkeypatch):
-    monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+class _PathRunner(FakeRunner):
+    """`node --version` answered per node-path prefix: a version string, "oserror" or "timeout"."""
+
+    def __init__(self, answers: dict, default: str = "v22.18.0"):
+        super().__init__()
+        self.answers = answers
+        self.default = default
+
+    def __call__(self, cmd, **kwargs):
+        if len(cmd) >= 2 and cmd[0].endswith("node") and cmd[1] == "--version":
+            self.calls.append(cmd)
+            answer = next((a for prefix, a in self.answers.items() if cmd[0].startswith(prefix)),
+                          self.default)
+            if answer == "oserror":
+                raise OSError(8, "Exec format error")
+            if answer == "timeout":
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
+            return subprocess.CompletedProcess(cmd, 0, stdout=answer + "\n", stderr="")
+        return super().__call__(cmd, **kwargs)
+
+
+def _pinned_home(tmp_path):
     home = tmp_path / "home"
     pinned = home / "pinned" / "bin"
     pinned.mkdir(parents=True)
     (pinned / "npx").write_text("#!/bin/sh\n")
+    (pinned / "node").write_text("#!/bin/sh\n")
+    return home, pinned
+
+
+def test_a_pin_that_will_not_run_is_still_rejected_in_favour_of_a_healthy_fallback(
+        tmp_path, mock_logger, monkeypatch):
+    monkeypatch.setattr("server_process.os.path.exists",
+                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+    home, pinned = _pinned_home(tmp_path)
+    sp = ServerProcess(dict(PREFS, nodeBinDir=str(pinned)), mock_logger, home=str(home),
+                       runner=_PathRunner({str(pinned): "oserror"}))      # Homebrew stays healthy
+    assert sp.npx_path == "/opt/homebrew/bin/npx"
+    assert "could not be run" in _said(mock_logger, "warning")
+    assert not mock_logger.error.called
+
+
+def test_a_pin_that_will_not_run_with_a_fallback_that_also_will_not_run_keeps_the_pin(
+        tmp_path, mock_logger, monkeypatch):
+    """Both unreadable: no evidence against the fallback, so it is still chosen (an
+    unreadable auto-detect candidate is never rejected) — the pin is not kept."""
+    monkeypatch.setattr("server_process.os.path.exists",
+                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+    home, pinned = _pinned_home(tmp_path)
     sp = ServerProcess(dict(PREFS, nodeBinDir=str(pinned)), mock_logger, home=str(home),
                        runner=UnrunnableNodeRunner())
     assert sp.npx_path == "/opt/homebrew/bin/npx"
-    assert "could not be run" in _said(mock_logger, "warning")
+    assert not mock_logger.error.called
+
+
+def test_a_rejected_pin_with_only_too_old_candidates_after_exclusion(tmp_path, mock_logger, monkeypatch):
+    """exclude_dir + every other candidate too old: nothing usable, so the pin is kept."""
+    monkeypatch.setattr("server_process.os.path.exists", lambda p: p == "/usr/local/bin/npx"
+                        or p == "/opt/homebrew/bin/npx")
+    monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
+    home = tmp_path / "home"
+    home.mkdir()
+    sp = ServerProcess(dict(PREFS, nodeBinDir="/usr/local/bin"), mock_logger, home=str(home),
+                       runner=NodeVersionRunner("v18.20.4"))
+    assert sp.npx_path == "/usr/local/bin/npx"
+    assert "IGNORING" not in _said(mock_logger, "warning")
+
+
+# ---------------------------------------------------------------------------
+# #270 review round: rejected pin + fallback facts (E)
+# ---------------------------------------------------------------------------
+
+def test_pin_too_old_and_fallback_too_old_says_so_instead_of_found_no_other_node(
+        tmp_path, mock_logger, monkeypatch):
+    """Issue acceptance criterion 2, previously untested: every node too old, pin included."""
+    monkeypatch.setattr("server_process.os.path.exists",
+                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+    monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
+    home, pinned = _pinned_home(tmp_path)
+    sp = ServerProcess(dict(PREFS, nodeBinDir=str(pinned)), mock_logger, home=str(home),
+                       runner=NodeVersionRunner("v18.20.4"))
+    assert sp.npx_path == str(pinned / "npx"), "continues with the pin"
+    said = _said(mock_logger, "error") + _said(mock_logger, "warning")
+    assert "found no other node" not in said
+    assert "/opt/homebrew/bin" in said and "v18.20.4" in said and "22.13" in said
+    assert mock_logger.error.call_count == 1
+
+
+def test_pin_unrunnable_and_fallback_known_too_old_ends_with_an_error_naming_the_fallback(
+        tmp_path, mock_logger, monkeypatch):
+    monkeypatch.setattr("server_process.os.path.exists",
+                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+    monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
+    home, pinned = _pinned_home(tmp_path)
+    sp = ServerProcess(dict(PREFS, nodeBinDir=str(pinned)), mock_logger, home=str(home),
+                       runner=_PathRunner({str(pinned): "oserror", "/opt/homebrew": "v18.20.4"}))
+    assert sp.npx_path == str(pinned / "npx")
+    error = _said(mock_logger, "error")
+    assert "/opt/homebrew/bin" in error and "v18.20.4" in error and "22.13" in error
+    assert "could not be run" in error, "and what is wrong with the pin"
+
+
+def test_a_pin_with_no_alternative_at_all_still_says_found_no_other_node(tmp_path, mock_logger, monkeypatch):
+    monkeypatch.setattr("server_process.os.path.exists", lambda p: p == "/usr/local/bin/npx")
+    monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
+    home = tmp_path / "home"
+    home.mkdir()
+    ServerProcess(dict(PREFS, nodeBinDir="/usr/local/bin"), mock_logger, home=str(home),
+                  runner=NodeVersionRunner("v18.20.4"))
+    assert "found no other node" in _said(mock_logger, "warning")
+    assert not mock_logger.error.called
+
+
+def test_skip_warning_only_claims_a_node_when_the_chosen_one_was_read(tmp_path, mock_logger, monkeypatch):
+    monkeypatch.setattr("server_process.os.path.exists",
+                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+    home = tmp_path / "home"
+    home.mkdir()
+    want = _make_nvm(home, "v22.18.0", default_alias="v22")
+    ServerProcess(dict(PREFS), mock_logger, home=str(home),
+                  runner=_PathRunner({"/opt/homebrew": "v20.11.1"}))
+    warned = _said(mock_logger, "warning")
+    assert f"Using {want} instead" in warned
+    assert "Node bin directory" in warned, "says how to silence it"
+
+
+def test_skip_warning_does_not_imply_a_working_node_when_the_chosen_one_was_unreadable(
+        tmp_path, mock_logger, monkeypatch):
+    monkeypatch.setattr("server_process.os.path.exists",
+                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+    home = tmp_path / "home"
+    home.mkdir()
+    want = _make_nvm(home, "v22.18.0", default_alias="v22")
+    sp = ServerProcess(dict(PREFS), mock_logger, home=str(home),
+                       runner=_PathRunner({"/opt/homebrew": "v20.11.1", str(home / ".nvm"): "oserror"}))
+    assert sp.npx_path == str(want), "an unreadable candidate is still not rejected"
+    warned = _said(mock_logger, "warning")
+    assert "instead" not in warned
+    assert "could not be read" in warned and "Exec format error" in warned
+    assert "Node bin directory" in warned
+
+
+def test_accepting_an_unreadable_autodetect_candidate_leaves_a_debug_line(tmp_path, mock_logger, monkeypatch):
+    monkeypatch.setattr("server_process.os.path.exists",
+                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+    home = tmp_path / "home"
+    home.mkdir()
+    ServerProcess(dict(PREFS), mock_logger, home=str(home), runner=UnrunnableNodeRunner())
+    debug = _said(mock_logger, "debug")
+    assert "/opt/homebrew/bin/node" in debug and "Exec format error" in debug
+
+
+# ---------------------------------------------------------------------------
+# F: once per process
+# ---------------------------------------------------------------------------
+
+def test_the_skip_warning_is_logged_once_per_process_not_per_construction(tmp_path, mock_logger, monkeypatch):
+    monkeypatch.setattr("server_process.os.path.exists",
+                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+    home = tmp_path / "home"
+    home.mkdir()
+    _make_nvm(home, "v22.18.0", default_alias="v22")
+    for _ in range(3):
+        ServerProcess(dict(PREFS), mock_logger, home=str(home),
+                      runner=_PathRunner({"/opt/homebrew": "v20.11.1"}))
+    assert mock_logger.warning.call_count == 1
+
+
+def test_the_all_too_old_error_is_logged_once_per_process(tmp_path, mock_logger, monkeypatch):
+    monkeypatch.setattr("server_process.os.path.exists",
+                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+    monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
+    home = tmp_path / "home"
+    home.mkdir()
+    for _ in range(3):
+        ServerProcess(dict(PREFS), mock_logger, home=str(home), runner=NodeVersionRunner("v18.20.4"))
+    assert mock_logger.error.call_count == 1
+
+
+def test_a_different_message_is_not_swallowed_by_the_once_set(tmp_path, mock_logger, monkeypatch):
+    monkeypatch.setattr("server_process.os.path.exists",
+                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+    monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
+    home = tmp_path / "home"
+    home.mkdir()
+    ServerProcess(dict(PREFS), mock_logger, home=str(home), runner=NodeVersionRunner("v18.20.4"))
+    ServerProcess(dict(PREFS), mock_logger, home=str(home), runner=NodeVersionRunner("v19.0.0"))
+    assert mock_logger.error.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# A: a too-old node must not stop a job that is working
+# ---------------------------------------------------------------------------
+
+class _JobRunner(FakeRunner):
+    """launchctl + node in one fake. ``print`` text is configurable so a job can be
+    healthy (pid, no restart record) or crash-looping (no pid, spawn scheduled)."""
+
+    def __init__(self, version="v22.18.0", print_text=None):
+        super().__init__()
+        self.version = version
+        self.print_text = print_text
+
+    def __call__(self, cmd, **kwargs):
+        if len(cmd) >= 2 and cmd[0].endswith("node") and cmd[1] == "--version":
+            self.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=self.version + "\n", stderr="")
+        if (self.print_text is not None and len(cmd) >= 2 and cmd[0] == "launchctl" and cmd[1] == "print"):
+            self.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=self.print_text, stderr="")
+        return super().__call__(cmd, **kwargs)
+
+
+def _boom(*_a, **_k):
+    raise _Touched("must not be touched")
+
+
+def test_a_healthy_running_job_on_a_too_old_node_is_warned_about_and_left_alone(
+        tmp_path, mock_logger, monkeypatch):
+    runner = _JobRunner()
+    sp = _sp(tmp_path, mock_logger, runner)
+    assert sp.ensure_installed() is True                     # healthy start: plist + digest recorded
+    before = open(sp.plist_path, "rb").read()
+    runner.version = "v20.11.1"                              # the node is now too old
+    mock_logger.reset_mock()
+    monkeypatch.setattr(sp, "uninstall", _boom)               # tearing it down is fatal
+    monkeypatch.setattr(sp, "_apply_plist", _boom)            # and so is re-applying it
+    assert sp.ensure_installed() is False
+    assert open(sp.plist_path, "rb").read() == before, "plist not rewritten"
+    assert mock_logger.warning.call_count == 1 and not mock_logger.error.called
+    warned = _said(mock_logger, "warning")
+    assert sp.node_path in warned and "v20.11.1" in warned and "22.13" in warned
+    assert "running anyway" in warned and "not be restartable" in warned
+
+
+def test_a_crash_looping_job_on_a_too_old_node_is_torn_down_as_before(tmp_path, mock_logger):
+    runner = _JobRunner()
+    sp = _sp(tmp_path, mock_logger, runner)
+    assert sp.ensure_installed() is True
+    runner.version = "v20.11.1"
+    runner.print_text = "\tstate = spawn scheduled\n\truns = 9\n\tlast exit code = 1\n"   # no pid
+    assert sp.ensure_installed() is None
+    assert not os.path.exists(sp.plist_path)
+    assert "v20.11.1" in _said(mock_logger, "error")
+
+
+def test_a_job_that_is_not_loaded_on_a_too_old_node_is_refused_as_before(tmp_path, mock_logger):
+    runner = _JobRunner()
+    sp = _sp(tmp_path, mock_logger, runner)
+    assert sp.ensure_installed() is True
+    runner.version = "v20.11.1"
+    runner.returncode = 113                                   # launchctl print: no such job
+    assert sp.ensure_installed() is None
+    assert not os.path.exists(sp.plist_path)
+
+
+def test_a_running_job_with_a_changed_plist_is_not_protected(tmp_path, mock_logger):
+    """The applied digest no longer matches what we would write now: not 'the job we left
+    running', so the fatal path stands."""
+    runner = _JobRunner()
+    sp = _sp(tmp_path, mock_logger, runner)
+    assert sp.ensure_installed() is True
+    runner.version = "v20.11.1"
+    with open(sp._applied_marker_path(), "w", encoding="utf-8") as handle:
+        handle.write("0" * 64 + "\n")
+    assert sp.ensure_installed() is None
+
+
+def test_a_running_job_whose_state_cannot_be_read_is_protected_not_torn_down(
+        tmp_path, mock_logger, monkeypatch):
+    """Existing behaviour for an unparseable pid line (_apply_plist): 'may well be alive,
+    cannot tell it from an orphan — don't risk it'. A too-old node does not change that."""
+    runner = _JobRunner()
+    sp = _sp(tmp_path, mock_logger, runner)
+    assert sp.ensure_installed() is True
+    runner.version = "v20.11.1"
+    runner.print_text = "\tstate = running\n\tpid = banana\n"
+    monkeypatch.setattr(sp, "uninstall", _boom)
+    assert sp.ensure_installed() is False
+
+
+# ---------------------------------------------------------------------------
+# B: no new subprocess on the asyncio loop; one probe per ensure_installed
+# ---------------------------------------------------------------------------
+
+class _CountingRunner(_JobRunner):
+    def probes(self):
+        return [c for c in self.calls if len(c) >= 2 and c[0].endswith("node") and c[1] == "--version"]
+
+
+def test_ensure_installed_probes_the_node_once_even_with_an_install_stamp(tmp_path, mock_logger):
+    runner = _CountingRunner()
+    sp = _sp(tmp_path, mock_logger, runner)
+    with open(sp._install_stamp_path(), "w", encoding="utf-8") as handle:
+        handle.write("v20.11.0\n")                           # a stamp makes abi_warning want a version
+    runner.calls.clear()
+    sp.ensure_installed()
+    assert len(runner.probes()) == 1
+    assert "20.x" in _said(mock_logger, "warning"), "the ABI advisory still fires from the same probe"
+
+
+def test_preflight_without_probe_never_runs_a_subprocess(tmp_path, mock_logger):
+    runner = _CountingRunner()
+    sp = _sp(tmp_path, mock_logger, runner)
+    sp.ensure_installed()
+    sp._node._run = _boom                                      # any probe from here on is fatal
+    assert sp.preflight(probe=False) is None
+
+
+def test_preflight_without_probe_reports_a_remembered_too_old_node(tmp_path, mock_logger):
+    runner = _CountingRunner("v20.11.1")
+    sp = _sp(tmp_path, mock_logger, runner)
+    sp.ensure_installed()                                      # refused, and remembered
+    sp._node._run = _boom
+    problem = sp.preflight(probe=False)
+    assert problem is not None and "v20.11.1" in problem and "22.13" in problem
+
+
+def test_preflight_without_probe_and_nothing_remembered_does_not_judge_the_node(tmp_path, mock_logger):
+    sp = _sp(tmp_path, mock_logger, _boom)                     # nothing may run
+    assert sp.preflight(probe=False) is None
+
+
+def test_the_bridge_diagnosis_reports_a_known_too_old_node_without_probing(tmp_path, mock_logger):
+    """The diagnosis runs on the asyncio loop (ws_json_client's failure reporter)."""
+    import bridge_agent_menu_mixin as mixin  # pylint: disable=import-outside-toplevel
+    bridge = _bridge(tmp_path, mock_logger)
+    bridge._node._run = NodeVersionRunner("v20.11.1")
+    bridge.ensure_installed()
+    bridge._node._run = _boom
+
+    class _Host(mixin.BridgeAgentMenuMixin):
+        pass
+
+    host = _Host.__new__(_Host)
+    host.bridge_process = bridge
+    said = host._bridge_agent_diagnosis()
+    assert "cannot start" in said and "v20.11.1" in said and "22.13" in said

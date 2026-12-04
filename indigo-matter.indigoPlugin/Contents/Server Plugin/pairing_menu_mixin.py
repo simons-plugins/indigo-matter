@@ -4,6 +4,7 @@ export-bridge backup/restore menus (issue #26, #136). See issue #146.
 """
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -19,6 +20,11 @@ from plugin_constants import (
     UNPAIR_TIMEOUT, WINDOW_OPEN_TIMEOUT, degrades_to_list_error,
 )
 from server_process import ServerProcess
+
+# A logger that goes nowhere, for throwaway ServerProcess builds (see _resolve_storage_path).
+_THROWAWAY_LOGGER = logging.getLogger("indigo_matter.throwaway")
+_THROWAWAY_LOGGER.addHandler(logging.NullHandler())
+_THROWAWAY_LOGGER.propagate = False
 
 
 class PairingMenuMixin:
@@ -356,7 +362,9 @@ class PairingMenuMixin:
         # from raw prefs skips the local-mode pinning — always go through it.
         # Tests wanting to intercept THIS construction must patch
         # pairing_menu_mixin.ServerProcess — patching plugin.ServerProcess misses it.
-        return ServerProcess(self._server_prefs(), self.logger).storage_path  # pylint: disable=no-member
+        # The plugin's logger is NOT passed: in manual/remote mode this Mac may not run
+        # matter-server at all, and node resolution would log "cannot run on it" errors.
+        return ServerProcess(self._server_prefs(), _THROWAWAY_LOGGER).storage_path  # pylint: disable=no-member
 
     def _bridge_storage_path(self) -> str:
         """The **export** bridge node's storage dir — sibling of the controller's.

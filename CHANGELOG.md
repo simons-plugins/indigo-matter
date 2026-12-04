@@ -12,13 +12,22 @@ start (#270).
 
 - The plugin now checks the Node it is about to use each time it starts matter-server or the bridge node. If that
   Node is older than 22.13, the log says which Node it is, which version it found, what is needed and how to fix
-  it (install a current Node, or point "Node bin directory" at one), and the server is not started.
+  it (install a current Node, or point "Node bin directory" at one). The server is not started, and a LaunchAgent
+  that was already set up for it is removed.
+- The one exception: if matter-server or the bridge node is already running normally on that Node, it is left
+  running. The log warns that it will not be restartable until Node is updated.
+- When matter-server is not responding, or the bridge node fails to start, the log now gives this reason (or "node
+  not found", or "package not installed") instead of "appears to be crashing" with old error-log lines, or "may
+  not be installed".
 - When looking for a Node on its own, the plugin now skips one that is too old and uses the next one it finds
-  (for example an nvm Node 22 instead of Homebrew's Node 20). If every Node it finds is too old, it logs one
-  error and carries on with the first one, as before.
-- If the plugin cannot read a Node's version at all (the check times out, fails to run, or prints something
-  unrecognisable), it does not treat that as too old: it neither refuses to start nor switches to another Node.
-  A Node you set by hand that will not run is still ignored in favour of auto-detect, as before.
+  (for example an nvm Node 22 instead of Homebrew's Node 20), and says so once per plugin start. If the next one's
+  version cannot be read, it says that instead of claiming a working Node. If every Node it finds is too old, it
+  logs one error and carries on with the first one, as before.
+- If the plugin cannot read a Node's version (the check times out, fails to run, or prints something
+  unrecognisable), it does not treat that as too old: it starts anyway and logs a warning (or, for unrecognisable
+  output, an info line) naming the Node and what went wrong. A Node you set by hand in "Node bin directory" that
+  will not run is still ignored in favour of auto-detect, as before; if auto-detect finds only a Node that is too
+  old, the log now says so and names it.
 
 ## 2026.42.0 — Bridge node 0.19.1: lock commands that cannot be delivered now fail, and a smoke or CO alarm with no battery gets a Power Source
 

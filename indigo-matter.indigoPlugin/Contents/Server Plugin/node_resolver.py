@@ -86,6 +86,27 @@ class NodeCheck(NamedTuple):
     detail: str = ""
 
 
+#: Messages already logged by :func:`_log_once` in this process. Resolution re-runs on every
+#: ``NodeResolver`` construction (startup, each bridge start, menu actions, throwaway
+#: builds), so a standing condition would otherwise be reported each time.
+_LOGGED_ONCE: set = set()
+
+
+def _log_once(logger: Any, level: str, fmt: str, *args: Any) -> None:
+    """Log ``fmt % args`` at ``level`` the first time in this process, then never again."""
+    message = fmt % args if args else fmt
+    key = (level, message)
+    if key in _LOGGED_ONCE:
+        return
+    _LOGGED_ONCE.add(key)
+    getattr(logger, level)("%s", message)
+
+
+def _reset_logged_once() -> None:
+    """Test-only: forget what :func:`_log_once` has said, so tests stay isolated."""
+    _LOGGED_ONCE.clear()
+
+
 def expand_home(path: str, home: str) -> str:
     """Expand a leading ``~`` against the given home dir (no os.environ lookup)."""
     if path.startswith("~"):
@@ -222,7 +243,7 @@ class NodeResolver:
                 # Resolved BEFORE the warning so the message can name what the
                 # pin was shadowing — "falling back" without saying to what
                 # leaves the user exactly as stuck as the silent pin did.
-                fallback = self._autodetect_npx(exclude_dir=self.node_bin_dir)
+                fallback, fallback_too_old = self._scan_autodetect(exclude_dir=self.node_bin_dir)
                 if fallback is None:
                     # Nothing better exists. Using the pin anyway beats resolving
                     # to a path with no node at all: the pin is at least what the
@@ -230,6 +251,20 @@ class NodeResolver:
                     # is reported downstream by ensure_installed/install with its
                     # own remedy. Saying so is the point — a warning that claimed
                     # a fallback which did not happen would be worse than silence.
+                    if fallback_too_old is not None:
+                        # Auto-detect DID find a node — one known too old. Every node on
+                        # this Mac is unusable, so this is an error, naming the fallback.
+                        _log_once(
+                            self.logger, "error",
+                            "The pinned 'Node bin directory' %s is unusable — %s — and "
+                            "auto-detect found only %s (%s), also older than the required "
+                            "%s. Continuing with the pin; install a current Node (e.g. 'brew "
+                            "install node'), or point 'Node bin directory' at one under 'Show "
+                            "advanced server settings' (blank = auto-detect).",
+                            self.node_bin_dir, problem, fallback_too_old.node,
+                            fallback_too_old.version, ".".join(map(str, MIN_NODE_VERSION)),
+                        )
+                        return candidate
                     self.logger.warning(
                         "The pinned 'Node bin directory' %s is unusable — %s — and "
                         "auto-detect found no other node to use instead. Continuing "
@@ -255,13 +290,13 @@ class NodeResolver:
             # Every node we could find is KNOWN to be too old (issue #270). Resolve to
             # the first one anyway — what resolution did before the version check, and
             # a path that exists, so preflight() reports "too old" and not "not found".
-            self.logger.error(
-                "No node new enough was found: %s is %s, older than the required %s, so %s "
-                "cannot run on it. Install a current Node (e.g. 'brew install node'), or "
+            _log_once(
+                self.logger, "error",
+                "No node new enough was found: %s is %s, older than the required %s, so the "
+                "Matter server and bridge node cannot run on it. Install a current Node (e.g. 'brew install node'), or "
                 "point 'Node bin directory' at one under 'Show advanced server settings', "
                 "then restart the plugin.",
                 too_old.node, too_old.version, ".".join(map(str, MIN_NODE_VERSION)),
-                self.spec.package,
             )
             return os.path.join(os.path.dirname(too_old.node), "npx")
         # f. last resort
@@ -304,10 +339,12 @@ class NodeResolver:
     def resolved_node_check(self) -> NodeCheck:
         """:meth:`check_node` on the node this resolver settled on (``node_path``).
 
-        Runs a subprocess with a :data:`NODE_PROBE_TIMEOUT` bound, so call it from an
-        Indigo thread, never from the asyncio loop thread. Its callers (``preflight``
-        via ``ensure_installed``) are plugin startup, menu actions and the export
-        bridge's start seam — none of which is the loop or the watchdog.
+        **Runs a subprocess** (``node --version``, bounded by :data:`NODE_PROBE_TIMEOUT`),
+        so it must only be called from an Indigo thread, never from the asyncio loop
+        thread. ``LaunchAgent.preflight(probe=True)`` — reached from ``ensure_installed``,
+        i.e. plugin startup, menu actions and the export bridge's start seam — is its
+        caller. Code that runs on the loop (the failure diagnostics) calls
+        ``preflight(probe=False)`` instead, which reuses the last result.
         """
         return self.check_node(self.node_path)
 
@@ -407,13 +444,23 @@ class NodeResolver:
             if check.status == NODE_TOO_OLD:
                 rejected.append(check)
                 continue
+            if check.status != NODE_OK:
+                self.logger.debug("auto-detect: could not read the version of %s (%s); accepting it",
+                                  check.node, check.detail)
             if rejected:
-                self.logger.warning(
-                    "Skipping %s: %s is older than the required %s. Using %s instead.",
-                    ", ".join(f"{c.node} ({c.version})" for c in rejected),
-                    "it" if len(rejected) == 1 else "they",
-                    ".".join(map(str, MIN_NODE_VERSION)), path,
-                )
+                skipped = ", ".join(f"{c.node} ({c.version})" for c in rejected)
+                minimum = ".".join(map(str, MIN_NODE_VERSION))
+                silence = ("To silence this, set 'Node bin directory' (under 'Show advanced "
+                           "server settings') to the node you want, or remove or upgrade the old one.")
+                if check.status == NODE_OK:
+                    _log_once(self.logger, "warning",
+                              "Skipping %s: older than the required %s. Using %s instead. %s",
+                              skipped, minimum, path, silence)
+                else:
+                    _log_once(self.logger, "warning",
+                              "Skipping %s: older than the required %s. Using %s, whose version "
+                              "could not be read (%s). %s",
+                              skipped, minimum, path, check.detail, silence)
             return path, None
         return None, (rejected[0] if rejected else None)
 
@@ -477,7 +524,7 @@ class NodeResolver:
             return None
         return max(matches, key=lambda d: _parse_node_version(d) or (-1,))
 
-    def abi_warning(self) -> Optional[str]:
+    def abi_warning(self, check: Optional[NodeCheck] = None) -> Optional[str]:
         """Return an ADVISORY warning if node's major differs from the install stamp.
 
         A mismatch *may* mean the package's native bindings won't load — but the stamp
@@ -486,11 +533,14 @@ class NodeResolver:
         refuse a perfectly good server, so this is a warning only: let the server try,
         and if it really is a mismatch it crash-loops and the agent's error log
         surfaces the cause. Never fires when either version is unknown.
+
+        ``check`` is a probe the caller already made of this resolver's node, so one
+        ``ensure_installed`` costs one ``node --version`` rather than two.
         """
         stamped = self._read_install_node_major()
         if stamped is None:
             return None
-        current = _node_major(self._node_version())
+        current = _node_major(check.version if check is not None else self._node_version())
         if current is None or stamped == current:
             return None
         return (

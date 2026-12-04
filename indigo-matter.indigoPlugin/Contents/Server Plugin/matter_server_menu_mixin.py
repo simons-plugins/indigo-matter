@@ -355,8 +355,8 @@ class MatterServerMenuMixin:
         elif reloaded is None:
             self._restart_expected_until = 0.0
             self.logger.error(
-                "matter-server cannot be restarted — see the error above. Its LaunchAgent "
-                "was removed to stop a crash-loop; fix the cause, then reload the plugin."
+                "matter-server cannot be restarted — see the error above. Any LaunchAgent for "
+                "it was removed so it cannot crash-loop; fix the cause, then reload the plugin."
             )
         else:
             self._restart_expected_until = 0.0  # restart failed — don't suppress the diagnostic

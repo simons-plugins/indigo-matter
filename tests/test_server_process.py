@@ -1037,6 +1037,9 @@ class ProcRunner(FakeRunner):
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
+        if len(cmd) >= 2 and cmd[0].endswith("node") and cmd[1] == "--version":
+            # A healthy node: ensure_installed() now says so when it cannot read the version (#270).
+            return subprocess.CompletedProcess(cmd, 0, stdout="v22.18.0\n", stderr="")
         if cmd and cmd[0] == "ps":
             if "etime=" in cmd:
                 # `ps -o etime= -p N` — process age, for the #183 startup-grace gate.

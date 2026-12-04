@@ -1959,3 +1959,26 @@ class TestInstallExpectedRestartWindow:
         plug._install_bridge_node()
         agent.ensure_installed.assert_not_called()
         bridge.expect_restart.assert_not_called()
+
+
+def test_the_throwaway_server_process_in_manual_mode_does_not_log_through_the_plugin_logger(
+        plug, monkeypatch):
+    """#270 review: _resolve_storage_path builds a ServerProcess only to read its storage
+    path, on a Mac that may not run matter-server at all. Its node resolution (which now
+    logs an ERROR when every node is too old) must not reach the Indigo log."""
+    import pairing_menu_mixin  # pylint: disable=import-outside-toplevel
+    seen = {}
+
+    def _fake(_prefs, logger, **_kw):
+        seen["logger"] = logger
+        return Mock(storage_path="/s")
+
+    monkeypatch.setattr(pairing_menu_mixin, "ServerProcess", _fake)
+    plug.server_process = None
+    plug._server_prefs = lambda: {}
+    assert plug._resolve_storage_path() == "/s"
+    assert seen["logger"] is not plug.logger
+    seen["logger"].error("No node new enough was found")
+    seen["logger"].warning("Skipping")
+    plug.logger.error.assert_not_called()
+    plug.logger.warning.assert_not_called()
