@@ -193,8 +193,8 @@ install guide.
   npm package — Beta, **exact-pinned to 1.6.1** (`DEFAULT_INSTALL_SPEC`; the Install action
   uses this).
 - For export only: a second npm package, `indigo-matter-bridge` — on the npm registry
-  (0.5.0 onward), exact-pinned to **0.8.0** (`DEFAULT_INSTALL_SPEC`) — installed by its
-  own menu item.
+  (0.5.0 onward), exact-pinned to the version in `DEFAULT_INSTALL_SPEC`
+  (`bridge_agent.py`) — installed by its own menu item.
 - Python dep: `websockets` (see `Contents/Server Plugin/requirements.txt`).
 - The **Domio** iOS app for adding devices — optional: the plugin menu's *Commission
   device by setup code…* does the same job from Indigo.

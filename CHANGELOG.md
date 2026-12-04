@@ -3,6 +3,28 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.42.0 — Bridge node 0.19.1: lock commands that cannot be delivered now fail, and a smoke or CO alarm with no battery gets a Power Source
+
+**To get these fixes, update the plugin and then run "Install/update the Matter bridge" (Plugins > Matter).**
+Updating the plugin alone fixes nothing: the fixes are in bridge node 0.19.1, which this release now
+installs in place of 0.19.0. Until you run the menu item, the plugin logs a warning that the running bridge
+node is older than this release expects. The plugin code itself is unchanged apart from that version.
+
+- A lock or unlock sent from a controller while the plugin was not connected to the bridge is now answered
+  as failed, and the lock's state does not change (#423). Before, the controller was told success and the
+  command was thrown away. Details under 2026.41.2.
+- "Unlock with timeout" is now refused. Before, the bridge answered success and showed the lock as unlocked
+  without telling Indigo, so the real door did not move. Details under 2026.41.2.
+- Commands that arrive just after the bridge starts, before the plugin has connected, are now logged as
+  dropped (#422). They were always dropped; you may now see those lines after a bridge restart.
+- A smoke or CO alarm exported with no battery level now has the Power Source that Matter requires, and the
+  warning matter.js logged about it at each bridge start is gone (#380). The bridge describes such an alarm
+  as mains-powered, which is an assumption made from the missing battery level. Controllers are told once
+  that the accessory's layout changed. Details under 2026.41.1.
+
+Checked on one system before release: 64 accessories restored unchanged, one CO alarm upgraded, and a lock
+operated from Apple Home. How Alexa and Google Home show the alarm's new Power Source was not checked.
+
 ## 2026.41.2 — Fixes in the bridge node source: a lock command with no plugin attached now fails, and early commands are logged
 
 **Nothing changes for you yet.** These fixes are in the bridge node source and reach nobody until a new bridge node version is published, a plugin release moves
