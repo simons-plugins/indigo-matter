@@ -10,9 +10,12 @@ device Y" after a migrate), the plugin logged it again every time an unrelated n
 cleared, which could be days later (#248).
 
 - Each notice from the bridge node is now logged once per time it appears. A new notice beside an existing one is
-  logged on its own, and one that clears and later comes back is logged again.
-- This only changes the Indigo log. Notices still stay on the export dialog's status line until the bridge node
-  restarts.
+  logged on its own, and one that clears and later comes back is logged again, provided the plugin saw a report
+  without it in between (it checks about every 15 seconds while connected).
+- Switching the export off and on again makes a notice that is still present be logged again. A reconnect or a
+  bridge-node restart on its own does not.
+- This only changes the Indigo log. A notice about something that happened (such as a migrate) stays on the export
+  dialog's status line until the bridge node restarts; other notices stay until their cause clears.
 
 ## 2026.42.1 — A Node that is too old is now reported, instead of "connection lost" forever
 

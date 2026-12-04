@@ -63,7 +63,8 @@ class TestStandingWarningIsSaidOnce:
 
 
 class TestClearingAndReturning:
-    def test_a_warning_that_clears_completely_and_returns_is_said_again(self, h, mock_logger):
+    def test_a_warning_that_clears_completely_and_returns_is_said_again(
+            self, h, mock_logger, bridge_mod):
         report(h, PERSIST)
         report(h)
         assert h.bridge._node_warnings == frozenset()
@@ -99,3 +100,42 @@ class TestWithTheFailedEndpointFilter:
         self._both(h, status([failure()], warnings=[PREFIXED, PERSIST]))
         assert said(mock_logger, PERSIST) == 1
         assert said(mock_logger, PREFIXED) == 1
+
+
+class TestSessionBoundaries:
+    """Export switched OFF ends the session for the latch; a reconnect does not."""
+
+    @staticmethod
+    def _attached(h, *warnings):
+        h.bridge._on_attached(status(None, warnings=list(warnings)), False)
+
+    def test_export_switched_off_and_on_says_a_still_present_warning_again(
+            self, h, mock_logger, bridge_mod):
+        self._attached(h, PERSIST, CHURN)
+        h.prefs[bridge_mod.PREF_EXPORT_ENABLED] = False
+        h.bridge.exports_changed()
+        assert h.bridge._node_warnings == frozenset()
+        h.prefs[bridge_mod.PREF_EXPORT_ENABLED] = True
+        h.bridge.exports_changed()
+        self._attached(h, PERSIST)
+        assert said(mock_logger, PERSIST) == 2
+
+    def test_a_plain_reattach_keeps_the_latch(self, h, mock_logger):
+        self._attached(h, PERSIST)
+        self._attached(h, PERSIST, CHURN)
+        assert said(mock_logger, PERSIST) == 1 and said(mock_logger, CHURN) == 1
+
+    def test_through_the_real_callers_attach_then_health_tick(self, h, mock_logger):
+        self._attached(h, NOTICE)
+        h.client.attached = True
+        for warnings in ([NOTICE, CHURN], [NOTICE]):
+            h.client.status = status(None, warnings=warnings)
+            h.bridge.health_tick()
+        assert said(mock_logger, NOTICE) == 1 and said(mock_logger, CHURN) == 1
+
+
+def test_a_one_for_one_swap_logs_only_the_newcomer(h, mock_logger):
+    report(h, NOTICE)
+    mock_logger.warning.reset_mock()
+    report(h, CHURN)
+    assert said(mock_logger, CHURN) == 1 and said(mock_logger, NOTICE) == 0
