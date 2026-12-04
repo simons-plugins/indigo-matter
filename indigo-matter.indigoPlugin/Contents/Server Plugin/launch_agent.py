@@ -46,7 +46,7 @@ from typing import Any, Callable, Optional
 # server_process.py import both from this module (pre-dating the node-resolver split),
 # and tests/test_launch_agent.py imports INSTALL_NODE_STAMP the same way.
 from node_resolver import (  # pylint: disable=unused-import
-    INSTALL_NODE_STAMP, MIN_NODE_VERSION, NodeResolver, _parse_node_version, expand_home,
+    INSTALL_NODE_STAMP, MIN_NODE_VERSION, NODE_TOO_OLD, NodeResolver, _parse_node_version, expand_home,
 )
 
 DEFAULT_PROJECT_DIRNAME = "indigo-matter"   # ~/indigo-matter (npm install location)
@@ -415,6 +415,19 @@ class LaunchAgent:
                 f"node was not found at {self.node_path}. Set the 'Node bin "
                 f"directory' plugin pref to a folder containing node/npx, or install "
                 f"Node (e.g. 'brew install node'), then restart the plugin."
+            )
+        # Probed on EVERY call, so the refusal repeats at every start attempt. Only a node
+        # we READ as too old is fatal: a probe that tells us nothing (timeout, OSError,
+        # non-zero exit, unparseable output) passes, because a failed preflight uninstalls
+        # the plist and would stop a server that may be working (issue #270).
+        check = self._node.resolved_node_check()
+        if check.status == NODE_TOO_OLD:
+            return (
+                f"the resolved node ({self.node_path}) is {check.version}, below the "
+                f"{'.'.join(map(str, MIN_NODE_VERSION))} that {self.spec.package} needs. "
+                f"Install a current Node (e.g. 'brew install node'), or point the 'Node bin "
+                f"directory' plugin pref (Show advanced server settings) at one, then "
+                f"restart the plugin."
             )
         entry = self._server_entry()
         if not self._exists(entry):

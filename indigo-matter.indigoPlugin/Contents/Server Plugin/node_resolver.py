@@ -26,7 +26,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 NPX_CANDIDATES = ("/opt/homebrew/bin/npx", "/usr/local/bin/npx")
 
@@ -60,6 +60,30 @@ NODE_PROBE_TIMEOUT = 10
 # resolver is handed the same project_dir (see LaunchAgent.__init__), so they all read
 # and write the one stamp file — the extraction does not make this per-resolver.
 INSTALL_NODE_STAMP = ".indigo-node"
+
+
+#: The four ways a ``node --version`` probe can come out, kept distinct on purpose
+#: (issue #270). "Too old" is the only verdict that is EVIDENCE the node cannot run
+#: matter-server; the other two non-OK verdicts are "could not tell", and what to do
+#: about those differs per caller (see :class:`NodeCheck`).
+NODE_OK = "ok"
+NODE_TOO_OLD = "too_old"
+NODE_UNPARSEABLE = "unparseable"   # it ran and printed something that is not a version
+NODE_UNRUNNABLE = "unrunnable"     # no version at all: missing, OSError, non-zero, timeout, empty
+
+
+class NodeCheck(NamedTuple):
+    """The verdict of one version probe of one node binary.
+
+    ``status`` is one of the ``NODE_*`` constants. Only ``NODE_TOO_OLD`` means "known
+    to be below :data:`MIN_NODE_VERSION`"; ``version`` is the string the node printed
+    (``""`` when it printed nothing) and ``detail`` says why a probe yielded no version.
+    """
+
+    status: str
+    node: str
+    version: str = ""
+    detail: str = ""
 
 
 def expand_home(path: str, home: str) -> str:
@@ -224,9 +248,22 @@ class NodeResolver:
                     self.node_bin_dir, problem, fallback,
                 )
                 return fallback
-        found = self._autodetect_npx()
+        found, too_old = self._scan_autodetect()
         if found:
             return found
+        if too_old:
+            # Every node we could find is KNOWN to be too old (issue #270). Resolve to
+            # the first one anyway — what resolution did before the version check, and
+            # a path that exists, so preflight() reports "too old" and not "not found".
+            self.logger.error(
+                "No node new enough was found: %s is %s, older than the required %s, so %s "
+                "cannot run on it. Install a current Node (e.g. 'brew install node'), or "
+                "point 'Node bin directory' at one under 'Show advanced server settings', "
+                "then restart the plugin.",
+                too_old.node, too_old.version, ".".join(map(str, MIN_NODE_VERSION)),
+                self.spec.package,
+            )
+            return os.path.join(os.path.dirname(too_old.node), "npx")
         # f. last resort
         self.logger.warning(
             "Could not locate npx (checked nodeBinDir, Homebrew, nvm, and PATH). "
@@ -236,6 +273,44 @@ class NodeResolver:
         )
         return NPX_CANDIDATES[0]
 
+    def check_node(self, node_path: str) -> NodeCheck:
+        """Probe ``node_path`` and classify the answer (issue #270).
+
+        One probe, four distinguishable outcomes (the ``NODE_*`` constants). The split
+        between :data:`NODE_TOO_OLD` and the two "could not tell" verdicts is the point:
+        callers that GATE on this (``preflight`` uninstalls the LaunchAgent on a fatal
+        reason) may only act on ``NODE_TOO_OLD``.
+
+        A node that runs but whose ``--version`` output does not parse is
+        ``NODE_UNPARSEABLE``, an unknown: ``install()`` already refuses to block on an
+        unreadable version, and rejecting a working node over a string we failed to read
+        would be the worse failure. Node only prints something unparseable for
+        pre-release builds (``v25.0.0-nightly`` and friends), which are NEWER than the
+        minimum.
+        """
+        version, detail = self._probe_node_version_detail(node_path)
+        if version is None:
+            return NodeCheck(NODE_UNRUNNABLE, node_path, "", detail)
+        parsed = _parse_node_version(version)
+        if parsed is None:
+            return NodeCheck(NODE_UNPARSEABLE, node_path, version,
+                             f"it reports {version!r}, which does not parse as a version")
+        if parsed[:2] < MIN_NODE_VERSION:
+            return NodeCheck(NODE_TOO_OLD, node_path, version,
+                             f"its node ({node_path}) is {version}, older than the required "
+                             f"{'.'.join(map(str, MIN_NODE_VERSION))}")
+        return NodeCheck(NODE_OK, node_path, version)
+
+    def resolved_node_check(self) -> NodeCheck:
+        """:meth:`check_node` on the node this resolver settled on (``node_path``).
+
+        Runs a subprocess with a :data:`NODE_PROBE_TIMEOUT` bound, so call it from an
+        Indigo thread, never from the asyncio loop thread. Its callers (``preflight``
+        via ``ensure_installed``) are plugin startup, menu actions and the export
+        bridge's start seam — none of which is the loop or the watchdog.
+        """
+        return self.check_node(self.node_path)
+
     def _pin_problem(self, npx_path: str) -> Optional[str]:
         """Why the pinned bin dir must not be used, or ``None`` if it is fine.
 
@@ -243,10 +318,15 @@ class NodeResolver:
         (which is the binary the LaunchAgent actually execs — the npm package
         exposes no bin entry point):
 
-        * it yields no version — deleted, not executable, an architecture this
-          Mac cannot execute, exited non-zero, printed nothing, or hung long
-          enough to trip the probe timeout;
+        * it yields no version (:data:`NODE_UNRUNNABLE`) — deleted, not executable,
+          an architecture this Mac cannot execute, exited non-zero, printed nothing,
+          or hung long enough to trip the probe timeout;
         * it runs and reports a version below :data:`MIN_NODE_VERSION`.
+
+        A pin that "will not run" IS rejected, unlike an auto-detect candidate or the
+        preflight node (issue #270): the pin has a defined alternative (auto-detect),
+        and #101 depends on rejecting it. An unparseable version is accepted, logged at
+        debug so the choice is auditable.
 
         The reason string carries the underlying diagnostic (errno text, or the
         first line of stderr) rather than just "could not be run". "Bad CPU type
@@ -254,30 +334,19 @@ class NodeResolver:
         WHY, and this warning is the one line a user pastes into a support
         thread — issue #101 exists because the only symptom was a connection
         refused that pointed at nothing.
-
-        A node that runs but whose ``--version`` output does not parse is NOT a
-        problem: that is an unknown, and ``install()`` already refuses to block
-        on an unreadable version for the same reason — refusing a working node
-        over a string we failed to read would be the worse failure. Node only
-        prints something unparseable for pre-release builds (``v25.0.0-nightly``
-        and friends), which are NEWER than the minimum, so rejecting them would
-        punish exactly the users most deliberate about their node. Logged at
-        debug so the choice is at least auditable.
         """
         node = os.path.join(os.path.dirname(npx_path), "node")
-        version, detail = self._probe_node_version_detail(node)
-        if version is None:
-            return f"the node beside it ({node}) could not be run: {detail}"
-        parsed = _parse_node_version(version)
-        if parsed is None:
+        check = self.check_node(node)
+        if check.status == NODE_UNRUNNABLE:
+            return f"the node beside it ({node}) could not be run: {check.detail}"
+        if check.status == NODE_UNPARSEABLE:
             self.logger.debug(
                 "pinned node %s reports %r, which does not parse as a version — accepting it",
-                node, version,
+                node, check.version,
             )
             return None
-        if parsed[:2] < MIN_NODE_VERSION:
-            return (f"its node ({node}) is {version}, older than the required "
-                    f"{'.'.join(map(str, MIN_NODE_VERSION))}")
+        if check.status == NODE_TOO_OLD:
+            return check.detail
         return None
 
     def _autodetect_npx(self, *, exclude_dir: str = "") -> Optional[str]:
@@ -294,27 +363,59 @@ class NodeResolver:
         itself ("IGNORING …, which resolved <the same path>"), while a healthy
         node further down the chain (nvm, PATH) was never reached.
 
-        Returns None when nothing was found, so the caller can tell "found a
+        Returns None when nothing usable was found, so the caller can tell "found a
         different node" from "there is no alternative" — those need different
-        messages and different outcomes.
+        messages and different outcomes. A candidate whose node is KNOWN too old is
+        not usable (issue #270); see :meth:`_scan_autodetect`.
+        """
+        return self._scan_autodetect(exclude_dir=exclude_dir)[0]
+
+    def _scan_autodetect(self, *, exclude_dir: str = "") -> tuple[Optional[str], Optional[NodeCheck]]:
+        """Walk steps (b)–(e), returning ``(usable, first_too_old)``, the latter a :class:`NodeCheck`.
+
+        ``usable`` is the first candidate whose node is not KNOWN to be below
+        :data:`MIN_NODE_VERSION`; ``first_too_old`` is the check of the first candidate that was
+        skipped for that reason (so a caller with nothing better can still resolve to a
+        node that exists, as before the fix). A candidate whose probe tells us nothing
+        (:data:`NODE_UNRUNNABLE` / :data:`NODE_UNPARSEABLE`) is NOT skipped: resolving
+        elsewhere on no evidence would trade a possibly working node for another.
+
+        Candidates are generated lazily, so the nvm tree and PATH are only consulted
+        when the earlier ones were skipped, and each distinct path is probed once.
         """
         skip = os.path.normpath(exclude_dir) if exclude_dir else ""
 
-        def usable(path: Optional[str]) -> Optional[str]:
-            if not path:
-                return None
-            return None if skip and os.path.normpath(os.path.dirname(path)) == skip else path
+        def candidates():
+            # b + c. Homebrew
+            for candidate in NPX_CANDIDATES:
+                if os.path.exists(candidate):
+                    yield candidate
+            # d. nvm
+            yield self._resolve_nvm_npx()
+            # e. PATH
+            yield shutil.which("npx")
 
-        # b + c. Homebrew
-        for candidate in NPX_CANDIDATES:
-            if os.path.exists(candidate) and usable(candidate):
-                return candidate
-        # d. nvm
-        nvm_npx = usable(self._resolve_nvm_npx())
-        if nvm_npx:
-            return nvm_npx
-        # e. PATH
-        return usable(shutil.which("npx"))
+        rejected: list[NodeCheck] = []
+        seen: set[str] = set()
+        for path in candidates():
+            if not path or path in seen:
+                continue
+            seen.add(path)
+            if skip and os.path.normpath(os.path.dirname(path)) == skip:
+                continue
+            check = self.check_node(os.path.join(os.path.dirname(path), "node"))
+            if check.status == NODE_TOO_OLD:
+                rejected.append(check)
+                continue
+            if rejected:
+                self.logger.warning(
+                    "Skipping %s: %s is older than the required %s. Using %s instead.",
+                    ", ".join(f"{c.node} ({c.version})" for c in rejected),
+                    "it" if len(rejected) == 1 else "they",
+                    ".".join(map(str, MIN_NODE_VERSION)), path,
+                )
+            return path, None
+        return None, (rejected[0] if rejected else None)
 
     def _resolve_nvm_npx(self) -> Optional[str]:
         """Find an nvm-installed ``npx``.
