@@ -2302,9 +2302,12 @@ class ExportBridge:
         When the node also sent ``failedEndpoints`` and :meth:`_apply_export_failures` handled
         every entry, its per-device ``export failed for device`` warnings are NOT repeated here.
 
-        Latched on the warning SET, so a standing fault (a full disk does not
-        un-fill) is said once per streak rather than once per 15s watchdog tick,
-        while a *new* fault appearing beside it is said immediately.
+        Latched per warning (issue #248): only warnings that were not in the previous
+        report are said. A standing fault (a full disk does not un-fill) is said once
+        per streak rather than once per 15s watchdog tick; a *new* fault appearing
+        beside it is said immediately without repeating the standing one; one
+        disappearing while others remain says nothing; and a warning that clears
+        and later returns is new again. An empty report empties the latch.
         """
         warnings = frozenset(getattr(status, "warnings", ()) or ())
         if (getattr(status, "failed_endpoints_sent", False) is True
@@ -2322,10 +2325,9 @@ class ExportBridge:
         if not warnings:
             self._node_warnings = frozenset()
             return
-        if warnings == self._node_warnings:
-            return
+        new = warnings - self._node_warnings
         self._node_warnings = warnings
-        for warning in sorted(warnings):
+        for warning in sorted(new):
             self._logger.warning("Matter bridge: the bridge node reports — %s", warning)
 
     # ------------------------------------------------------------------
