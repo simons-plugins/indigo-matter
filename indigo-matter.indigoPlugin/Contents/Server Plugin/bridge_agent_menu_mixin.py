@@ -62,8 +62,10 @@ class BridgeAgentMenuMixin:
 
         The ``agent_start`` seam. Called by :class:`export_bridge.ExportBridge`
         on the empty→non-empty allow-list transition, on whichever Indigo thread
-        made that change — never on the loop. Blocking, but only by a couple of
-        ``launchctl`` calls; ``install`` is deliberately NOT attempted here (npm
+        made that change. One rare path is on the loop: ``ExportBridge._un_export``'s
+        ``finally`` calls ``start()`` when a device was re-added during an un-export (it
+        already ran ``launchctl`` there). Blocking, by a couple of ``launchctl`` calls and,
+        since #270, one bounded ``node --version`` probe; ``install`` is deliberately NOT attempted here (npm
         takes a minute and this can run from ``deviceDeleted``), so a missing
         package surfaces as ``ensure_installed``'s actionable preflight error
         naming the install menu.

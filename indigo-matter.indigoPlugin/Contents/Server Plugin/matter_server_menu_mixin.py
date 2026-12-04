@@ -335,6 +335,14 @@ class MatterServerMenuMixin:
             # start the server a SECOND time for nothing — two outages, every device's
             # session dropped twice; False = job left running, so we do the restart.
             reloaded = self.server_process.ensure_installed()
+            if reloaded is False and self.server_process.left_alone_reason:
+                # Left running BECAUSE its node is too old (#270): restart() would boot it
+                # out and back onto that same node. Refuse; the working server stays up.
+                self._restart_expected_until = 0.0
+                self.logger.error(
+                    "matter-server was NOT restarted and is still running: %s",
+                    self.server_process.left_alone_reason)
+                return
             restarted = True if reloaded else (
                 False if reloaded is None else self.server_process.restart()
             )

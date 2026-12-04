@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from unittest.mock import Mock
 
 import pytest
 
@@ -569,7 +570,7 @@ def test_a_healthy_running_job_on_a_too_old_node_is_warned_about_and_left_alone(
     assert mock_logger.warning.call_count == 1 and not mock_logger.error.called
     warned = _said(mock_logger, "warning")
     assert sp.node_path in warned and "v20.11.1" in warned and "22.13" in warned
-    assert "running anyway" in warned and "not be restartable" in warned
+    assert "running anyway" in warned and "Restart menu will refuse" in warned
 
 
 def test_a_crash_looping_job_on_a_too_old_node_is_torn_down_as_before(tmp_path, mock_logger):
@@ -676,3 +677,64 @@ def test_the_bridge_diagnosis_reports_a_known_too_old_node_without_probing(tmp_p
     host.bridge_process = bridge
     said = host._bridge_agent_diagnosis()
     assert "cannot start" in said and "v20.11.1" in said and "22.13" in said
+
+
+# ---------------------------------------------------------------------------
+# #270 second review round
+# ---------------------------------------------------------------------------
+
+def test_left_alone_reason_is_set_by_the_left_alone_path_and_cleared_by_every_other_outcome(
+        tmp_path, mock_logger):
+    runner = _JobRunner()
+    sp = _sp(tmp_path, mock_logger, runner)
+    assert sp.left_alone_reason is None
+    assert sp.ensure_installed() is True
+    assert sp.left_alone_reason is None
+    runner.version = "v20.11.1"
+    assert sp.ensure_installed() is False
+    assert "v20.11.1" in sp.left_alone_reason and "22.13" in sp.left_alone_reason
+    runner.version = "v22.18.0"
+    assert sp.ensure_installed() is not None
+    assert sp.left_alone_reason is None, "cleared once the node is fine again"
+    runner.version = "v20.11.1"
+    runner.returncode = 113                                     # job gone: refused, not left alone
+    assert sp.ensure_installed() is None
+    assert sp.left_alone_reason is None
+
+
+@pytest.mark.parametrize("state", ["suspected", "looping"])
+def test_a_running_job_that_may_be_respawn_looping_is_torn_down(tmp_path, mock_logger, monkeypatch, state):
+    """A pid is not health: with the respawn check deleted these would be protected."""
+    runner = _JobRunner()
+    sp = _sp(tmp_path, mock_logger, runner)
+    assert sp.ensure_installed() is True
+    runner.version = "v20.11.1"
+    monkeypatch.setattr(sp, "respawn_state", lambda: state)
+    assert sp.ensure_installed() is None
+    assert not os.path.exists(sp.plist_path)
+    assert sp.left_alone_reason is None
+
+
+def test_a_running_job_with_an_unreadable_respawn_record_is_protected(tmp_path, mock_logger, monkeypatch):
+    runner = _JobRunner()
+    sp = _sp(tmp_path, mock_logger, runner)
+    assert sp.ensure_installed() is True
+    runner.version = "v20.11.1"
+    monkeypatch.setattr(sp, "respawn_state", lambda: "unknown")
+    monkeypatch.setattr(sp, "uninstall", _boom)
+    assert sp.ensure_installed() is False
+
+
+def test_a_throwaway_logger_does_not_use_up_the_one_time_message(tmp_path, mock_logger, monkeypatch):
+    """_resolve_storage_path builds a ServerProcess with a null logger; that must not
+    consume the once-per-process message a real construction would then have said."""
+    monkeypatch.setattr("server_process.os.path.exists", _homebrew_arm_plus_tmp)
+    monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
+    home = tmp_path / "home"
+    home.mkdir()
+    quiet = Mock()
+    ServerProcess(dict(PREFS), quiet, home=str(home), runner=NodeVersionRunner("v18.20.4"))
+    assert quiet.error.call_count == 1
+    for _ in range(2):
+        ServerProcess(dict(PREFS), mock_logger, home=str(home), runner=NodeVersionRunner("v18.20.4"))
+    assert mock_logger.error.call_count == 1

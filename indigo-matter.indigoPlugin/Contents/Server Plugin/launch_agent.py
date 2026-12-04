@@ -325,6 +325,11 @@ class LaunchAgent:
         # preflight(). Lets the failure diagnostics, which run on the asyncio loop,
         # report "too old" without running a subprocess of their own.
         self._last_node_check: Optional[NodeCheck] = None
+        #: Set by :meth:`ensure_installed` when it left a working job running on a node that is
+        #: too old (it then returns False); None after every other outcome. Callers that treat
+        #: False as "left running, so restart it" must refuse to when this is set — a restart
+        #: boots the job out and back onto the same too-old node (issue #270).
+        self.left_alone_reason: Optional[str] = None
         # Mirrored from the spec so callers (the pairing/backup menus, fabric backup)
         # keep reading it off the agent itself.
         self.storage_path = spec.storage_path
@@ -824,15 +829,18 @@ class LaunchAgent:
         os.makedirs(self.storage_path, exist_ok=True)
         os.makedirs(self.log_dir, exist_ok=True)
         os.makedirs(os.path.dirname(self.plist_path), exist_ok=True)
+        self.left_alone_reason = None
         problem = self.preflight()
         check = self._last_node_check   # the ONE probe this call makes; abi_warning reuses it
         if problem:
             if check is not None and check.status == NODE_TOO_OLD and self._job_is_working():
                 # A node that is too old is no reason to stop a server that is up on it
                 # (issue #270 review). Leave the loaded job and its plist alone.
+                self.left_alone_reason = problem
                 self.logger.warning(
-                    "%s: %s The LaunchAgent is running anyway and was left alone, but it "
-                    "will not be restartable until Node is updated.", self.spec.package, problem)
+                    "%s: %s The LaunchAgent is running anyway and was left alone; the Restart "
+                    "menu will refuse to restart it until Node is updated.",
+                    self.spec.package, problem)
                 return False
             self.logger.error("%s cannot start: %s", self.spec.package, problem)
             if self._exists(self.plist_path):

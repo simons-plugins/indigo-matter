@@ -2431,7 +2431,7 @@ def test_menu_restart_sets_window_on_success(plug, plugin_mod, monkeypatch):
     # ServerProcess MUST be patched: the menu rebuilds it from current prefs, and an
     # unpatched one would construct a real instance against the real $HOME (whose
     # ensure_installed can delete the developer's live LaunchAgent plist).
-    rebuilt = SimpleNamespace(ensure_installed=Mock(return_value=False),
+    rebuilt = SimpleNamespace(ensure_installed=Mock(return_value=False), left_alone_reason=None,
                               restart=Mock(return_value=True))
     monkeypatch.setattr(plugin_mod.matter_server_menu_mixin, "ServerProcess", lambda *a, **k: rebuilt)
     plug.server_process = SimpleNamespace(restart=Mock(return_value=True))
@@ -2443,8 +2443,27 @@ def test_menu_restart_sets_window_on_success(plug, plugin_mod, monkeypatch):
     rebuilt.restart.assert_called_once()
 
 
+def test_menu_restart_refuses_when_the_job_was_left_alone_on_a_too_old_node(plug, plugin_mod, monkeypatch):
+    """#270 review: ensure_installed() is False for "left running, so restart it" — but a job
+    left alone BECAUSE its node is too old must not be bounced onto that same node."""
+    def _boom():
+        raise AssertionError("restart() must not run: it would kill a working server")
+
+    rebuilt = SimpleNamespace(
+        ensure_installed=Mock(return_value=False), restart=_boom,
+        left_alone_reason="the resolved node (/opt/homebrew/bin/node) is v20.11.1, below the 22.13")
+    monkeypatch.setattr(plugin_mod.matter_server_menu_mixin, "ServerProcess", lambda *a, **k: rebuilt)
+    plug.server_process = SimpleNamespace()
+    plug.pluginPrefs = _IndigoDict({"serverLocation": "local"})
+    plug._restart_expected_until = 0.0
+    plug.menuRestartMatterServer()
+    said = _errors(plug)
+    assert "v20.11.1" in said and "NOT restarted" in said and "still running" in said, said
+    assert plug._restart_expected_until == 0.0, "no expected-outage window: nothing is going down"
+
+
 def _restart_rig(plug, plugin_mod, monkeypatch, restart_ok=True):
-    rebuilt = SimpleNamespace(ensure_installed=Mock(return_value=False),
+    rebuilt = SimpleNamespace(ensure_installed=Mock(return_value=False), left_alone_reason=None,
                               restart=Mock(return_value=restart_ok))
     monkeypatch.setattr(plugin_mod.matter_server_menu_mixin, "ServerProcess", lambda *a, **k: rebuilt)
     plug.server_process = SimpleNamespace(restart=Mock(return_value=restart_ok))
@@ -2567,7 +2586,7 @@ def test_a_failed_install_restart_does_not_resume(plug, plugin_mod, monkeypatch)
 
 
 def test_menu_restart_clears_window_on_failure(plug, plugin_mod, monkeypatch):
-    rebuilt = SimpleNamespace(ensure_installed=Mock(return_value=False),
+    rebuilt = SimpleNamespace(ensure_installed=Mock(return_value=False), left_alone_reason=None,
                               restart=Mock(return_value=False))
     monkeypatch.setattr(plugin_mod.matter_server_menu_mixin, "ServerProcess", lambda *a, **k: rebuilt)
     plug.server_process = SimpleNamespace(restart=Mock(return_value=False))
@@ -2591,7 +2610,8 @@ def test_menu_restart_applies_prefs_changed_since_startup(plug, plugin_mod, monk
     parent = Mock()
     parent.ensure_installed.return_value = False   # job left running, so restart() must run
     parent.restart.return_value = True
-    rebuilt = SimpleNamespace(ensure_installed=parent.ensure_installed, restart=parent.restart)
+    rebuilt = SimpleNamespace(ensure_installed=parent.ensure_installed, restart=parent.restart,
+                              left_alone_reason=None)
 
     def _factory(prefs, logger):
         seen.update(prefs)
@@ -2616,7 +2636,8 @@ def test_menu_restart_does_not_double_restart_when_prefs_changed(plug, plugin_mo
     # exists for.
     parent = Mock()
     parent.ensure_installed.return_value = True
-    rebuilt = SimpleNamespace(ensure_installed=parent.ensure_installed, restart=parent.restart)
+    rebuilt = SimpleNamespace(ensure_installed=parent.ensure_installed, restart=parent.restart,
+                              left_alone_reason=None)
     monkeypatch.setattr(plugin_mod.matter_server_menu_mixin, "ServerProcess", lambda *a, **k: rebuilt)
     plug.server_process = SimpleNamespace(restart=Mock())  # non-None: management is on
     plug.pluginPrefs = _IndigoDict({"serverLocation": "local"})
@@ -2633,7 +2654,8 @@ def test_menu_restart_stops_when_preflight_tore_the_plist_down(plug, plugin_mod,
     # so the menu must stop and say what actually happened.
     parent = Mock()
     parent.ensure_installed.return_value = None
-    rebuilt = SimpleNamespace(ensure_installed=parent.ensure_installed, restart=parent.restart)
+    rebuilt = SimpleNamespace(ensure_installed=parent.ensure_installed, restart=parent.restart,
+                              left_alone_reason=None)
     monkeypatch.setattr(plugin_mod.matter_server_menu_mixin, "ServerProcess", lambda *a, **k: rebuilt)
     plug.server_process = SimpleNamespace(restart=Mock())  # non-None: management is on
     plug.pluginPrefs = _IndigoDict({"serverLocation": "local"})

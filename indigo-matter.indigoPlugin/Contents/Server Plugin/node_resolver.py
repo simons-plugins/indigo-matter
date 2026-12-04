@@ -90,12 +90,14 @@ class NodeCheck(NamedTuple):
 #: ``NodeResolver`` construction (startup, each bridge start, menu actions, throwaway
 #: builds), so a standing condition would otherwise be reported each time.
 _LOGGED_ONCE: set = set()
+# Keyed on the LOGGER as well as the message, so a throwaway logger (see
+# pairing_menu_mixin._THROWAWAY_LOGGER) cannot use up the message a real logger would say.
 
 
 def _log_once(logger: Any, level: str, fmt: str, *args: Any) -> None:
-    """Log ``fmt % args`` at ``level`` the first time in this process, then never again."""
+    """Log ``fmt % args`` at ``level`` the first time THIS logger says it, then never again."""
     message = fmt % args if args else fmt
-    key = (level, message)
+    key = (logger, level, message)
     if key in _LOGGED_ONCE:
         return
     _LOGGED_ONCE.add(key)
@@ -341,10 +343,12 @@ class NodeResolver:
 
         **Runs a subprocess** (``node --version``, bounded by :data:`NODE_PROBE_TIMEOUT`),
         so it must only be called from an Indigo thread, never from the asyncio loop
-        thread. ``LaunchAgent.preflight(probe=True)`` — reached from ``ensure_installed``,
-        i.e. plugin startup, menu actions and the export bridge's start seam — is its
-        caller. Code that runs on the loop (the failure diagnostics) calls
-        ``preflight(probe=False)`` instead, which reuses the last result.
+        thread. ``LaunchAgent.preflight(probe=True)`` is its caller, reached from
+        ``ensure_installed``: plugin startup, the install/restart menus, and the export
+        bridge's start seam. That seam is an Indigo thread except on one rare path
+        (``ExportBridge._un_export``'s ``finally`` can call ``start()`` on the loop; it
+        already ran ``launchctl`` there). The failure diagnostics, which do run on the loop,
+        call ``preflight(probe=False)`` instead, which reuses the last result.
         """
         return self.check_node(self.node_path)
 
