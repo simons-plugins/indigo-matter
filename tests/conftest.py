@@ -33,6 +33,14 @@ def load_bridge_frames() -> dict:
     return json.loads(BRIDGE_FRAMES_PATH.read_text(encoding="utf-8"))
 
 
+@pytest.fixture(autouse=True)
+def _fresh_node_resolver_log_once():
+    """node_resolver logs some messages once per PROCESS; give every test a clean slate."""
+    import node_resolver  # pylint: disable=import-outside-toplevel
+    node_resolver._reset_logged_once()  # pylint: disable=protected-access
+    yield
+
+
 @pytest.fixture
 def mock_logger():
     """A Mock logger exposing the standard logging methods."""

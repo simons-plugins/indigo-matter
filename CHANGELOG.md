@@ -3,6 +3,36 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.42.1 — A Node that is too old is now reported, instead of "connection lost" forever
+
+matter-server and the Matter bridge node need Node 22.13 or newer. Until now only a Node you had set by hand in
+"Node bin directory" was checked against that. The Node the plugin found for itself was not, so on a Mac whose
+Node is older (Homebrew still on Node 20, say) the only symptom was "matter-server is not responding" on every
+start (#270).
+
+- The plugin now checks the Node it is about to use whenever it sets up matter-server or the bridge node's
+  LaunchAgent: at plugin start, from the install and restart menus, and when the bridge node is started. (Restoring
+  a fabric backup restarts an existing LaunchAgent without this check.) If that Node is older than 22.13, the log
+  says which Node it is, which version it found, what is needed and how to fix it (install a current Node, or point
+  "Node bin directory" at one). The server is not started, and a LaunchAgent that was already set up for it is
+  removed.
+- The one exception: if the server's process is running, is not crash-looping, and its launch settings are
+  unchanged, it is left running and the log warns about the old Node. The "Restart the Matter controller" menu
+  then refuses to restart it, with an error, until Node is updated.
+- When matter-server is not responding, the log now gives the reason it cannot start (Node too old, Node not found,
+  or package not installed) instead of "appears to be crashing" with old error-log lines, or "may not be
+  installed". For the bridge node only the "Node too old" reason is new. If a server that was left running on an old
+  Node later fails for an unrelated reason, that report will still give the old-Node reason.
+- When looking for a Node on its own, the plugin now skips one that is too old and uses the next one it finds
+  (for example an nvm Node 22 instead of Homebrew's Node 20), and says so once each time the plugin starts. If the
+  next one's version cannot be read, it says that instead of claiming a working Node. If every Node it finds is too
+  old, it logs one error (once each time the plugin starts) and carries on with the first one, as before.
+- If the plugin cannot read a Node's version (the check times out, fails to run, or prints something
+  unrecognisable), it does not treat that as too old: it starts anyway and logs a warning (or, for unrecognisable
+  output, an info line) naming the Node and what went wrong. A Node you set by hand in "Node bin directory" that
+  will not run is still ignored in favour of auto-detect, as before; if auto-detect finds only a Node that is too
+  old, the log now says so and names it.
+
 ## 2026.42.0 — Bridge node 0.19.1: lock commands that cannot be delivered now fail, and a smoke or CO alarm with no battery gets a Power Source
 
 **To get these fixes, update the plugin and then run "Install/update the Matter bridge" (Plugins > Matter).**

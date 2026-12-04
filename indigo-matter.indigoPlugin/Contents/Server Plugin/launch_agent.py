@@ -46,7 +46,8 @@ from typing import Any, Callable, Optional
 # server_process.py import both from this module (pre-dating the node-resolver split),
 # and tests/test_launch_agent.py imports INSTALL_NODE_STAMP the same way.
 from node_resolver import (  # pylint: disable=unused-import
-    INSTALL_NODE_STAMP, MIN_NODE_VERSION, NodeResolver, _parse_node_version, expand_home,
+    INSTALL_NODE_STAMP, MIN_NODE_VERSION, NODE_TOO_OLD, NODE_UNPARSEABLE, NODE_UNRUNNABLE, NodeCheck,
+    NodeResolver, _parse_node_version, expand_home,
 )
 
 DEFAULT_PROJECT_DIRNAME = "indigo-matter"   # ~/indigo-matter (npm install location)
@@ -320,6 +321,15 @@ class LaunchAgent:
         # preflight()/install() (node_path) need them too — see node_resolver.py.
         self.npx_path = self._node.npx_path
         self.node_path = self._node.node_path
+        # The last version probe of node_path (issue #270), set by every probing
+        # preflight(). Lets the failure diagnostics, which run on the asyncio loop,
+        # report "too old" without running a subprocess of their own.
+        self._last_node_check: Optional[NodeCheck] = None
+        #: Set by :meth:`ensure_installed` when it left a working job running on a node that is
+        #: too old (it then returns False); None after every other outcome. Callers that treat
+        #: False as "left running, so restart it" must refuse to when this is set — a restart
+        #: boots the job out and back onto the same too-old node (issue #270).
+        self.left_alone_reason: Optional[str] = None
         # Mirrored from the spec so callers (the pairing/backup menus, fabric backup)
         # keep reading it off the agent itself.
         self.storage_path = spec.storage_path
@@ -400,21 +410,43 @@ class LaunchAgent:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    def preflight(self) -> Optional[str]:
+    def preflight(self, *, probe: bool = True) -> Optional[str]:
         """Return a FATAL reason the agent can't launch, else None.
 
-        Guards the two failures that otherwise surface only as a launchd crash-loop
+        Guards the failures that otherwise surface only as a launchd crash-loop
         (and a bare "connection refused" at the WS client): a missing node
-        interpreter, or the agent's npm package not being installed. Both are
-        common for nvm users whose ``nodeBinDir`` didn't resolve to a real bin dir.
-        The Node-ABI check is deliberately NOT here — see :meth:`abi_warning` (it is
-        advisory, not fatal, because a stale stamp must never block a working server).
+        interpreter, a node KNOWN to be older than :data:`MIN_NODE_VERSION`, or the
+        agent's npm package not being installed. The Node-ABI check is deliberately
+        NOT here — see :meth:`abi_warning` (it is advisory, not fatal, because a
+        stale stamp must never block a working server).
+
+        ``probe=True`` runs ``node --version`` (a subprocess, bounded by a timeout) and
+        remembers the answer; call it from an Indigo thread only. ``probe=False`` runs
+        NO subprocess and judges the node by the last remembered probe (nothing
+        remembered means the version is not judged) — the form for code on the asyncio
+        loop, such as the failure diagnostics.
         """
         if not self._exists(self.node_path):
+            self._last_node_check = None
             return (
                 f"node was not found at {self.node_path}. Set the 'Node bin "
                 f"directory' plugin pref to a folder containing node/npx, or install "
                 f"Node (e.g. 'brew install node'), then restart the plugin."
+            )
+        # Probed on every probing call, so the refusal repeats at every start attempt. Only
+        # a node we READ as too old is fatal: a probe that tells us nothing (timeout,
+        # OSError, non-zero exit, unparseable output) passes, because a failed preflight
+        # uninstalls the plist and would stop a server that may be working (issue #270).
+        if probe:
+            self._last_node_check = self._node.resolved_node_check()
+        check = self._last_node_check
+        if check is not None and check.status == NODE_TOO_OLD:
+            return (
+                f"the resolved node ({self.node_path}) is {check.version}, below the "
+                f"{'.'.join(map(str, MIN_NODE_VERSION))} that {self.spec.package} needs. "
+                f"Install a current Node (e.g. 'brew install node'), or point the 'Node bin "
+                f"directory' plugin pref (Show advanced server settings) at one, then "
+                f"restart the plugin."
             )
         entry = self._server_entry()
         if not self._exists(entry):
@@ -797,13 +829,32 @@ class LaunchAgent:
         os.makedirs(self.storage_path, exist_ok=True)
         os.makedirs(self.log_dir, exist_ok=True)
         os.makedirs(os.path.dirname(self.plist_path), exist_ok=True)
+        self.left_alone_reason = None
         problem = self.preflight()
+        check = self._last_node_check   # the ONE probe this call makes; abi_warning reuses it
         if problem:
+            if check is not None and check.status == NODE_TOO_OLD and self._job_is_working():
+                # A node that is too old is no reason to stop a server that is up on it
+                # (issue #270 review). Leave the loaded job and its plist alone.
+                self.left_alone_reason = problem
+                self.logger.warning(
+                    "%s: %s The LaunchAgent is running anyway and was left alone; the Restart "
+                    "menu will refuse to restart it until Node is updated.",
+                    self.spec.package, problem)
+                return False
             self.logger.error("%s cannot start: %s", self.spec.package, problem)
             if self._exists(self.plist_path):
                 self.uninstall()  # stop an existing crash-loop; leaves storage intact
             return None
-        abi = self.abi_warning()
+        if check is not None and check.status == NODE_UNRUNNABLE:
+            self.logger.warning(
+                "%s: could not read the version of node %s (%s); starting anyway.",
+                self.spec.package, self.node_path, check.detail)
+        elif check is not None and check.status == NODE_UNPARSEABLE:
+            self.logger.info(
+                "%s: node %s reports %r, which does not parse as a version; starting anyway.",
+                self.spec.package, self.node_path, check.version)
+        abi = self._node.abi_warning(check=check) if check is not None else self.abi_warning()
         if abi:
             self.logger.warning("%s: %s", self.spec.package, abi)  # advisory — do NOT block
         self._warn_on_settings()
@@ -812,6 +863,26 @@ class LaunchAgent:
             handle.write(desired)
         self.logger.info("Wrote LaunchAgent %s", self.plist_path)
         return self._apply_plist(desired)
+
+    def _job_is_working(self) -> bool:
+        """Whether the loaded job is one a refusal must not tear down (issue #270 review).
+
+        Every one of: the plist we would write now is the one last applied; launchd has
+        the job running with a pid; and it is not in a respawn loop. Where launchd cannot
+        be read, this follows what :meth:`_apply_plist` already does for the same facts
+        and PROTECTS the job (an unparseable pid line "may well be alive"; an unreadable
+        respawn record changes nothing) — tearing down a possibly-working server on no
+        evidence is the failure this guards against. A suspected or confirmed loop, a
+        loaded-but-dead job, no job, or no matching applied digest all read as not working.
+        """
+        if self._read_applied_digest() != self._digest_of(self.build_plist()):
+            return False
+        state = self.run_state()
+        if state == self.UNKNOWN:
+            return True
+        if state != self.RUNNING:
+            return False
+        return self.respawn_state() in (RESPAWN_NOT_LOOPING, RESPAWN_UNKNOWN)
 
     def _apply_plist(self, desired: bytes) -> bool:
         """Make launchd run the plist just written; True if it was actually (re)loaded.

@@ -581,7 +581,11 @@ def test_a_pin_whose_node_is_too_old_falls_back_to_autodetect(tmp_path, prefs, m
     Homebrew node, with no pref surgery by the user."""
     monkeypatch.setattr("server_process.os.path.exists",
                         lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
-    sp, pinned = _pinned(tmp_path, prefs, mock_logger, NodeVersionRunner("v18.20.4"))
+    # Only the PIN's node is old; Homebrew's is healthy (since #270 auto-detect
+    # version-checks its candidates too, so a runner that says "v18 everywhere" would
+    # leave no healthy fallback).
+    sp, pinned = _pinned(tmp_path, prefs, mock_logger,
+                         PerPathNodeRunner({str(tmp_path): "v18.20.4"}))
     assert sp.npx_path == "/opt/homebrew/bin/npx"
     said = " ".join(str(c.args[0]) % c.args[1:] for c in mock_logger.warning.call_args_list)
     assert "IGNORING" in said
@@ -704,7 +708,8 @@ def test_the_minimum_node_version_boundary(tmp_path, prefs, mock_logger, monkeyp
     pass unnoticed."""
     monkeypatch.setattr("server_process.os.path.exists",
                         lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
-    sp, pinned = _pinned(tmp_path, prefs, mock_logger, NodeVersionRunner(version))
+    sp, pinned = _pinned(tmp_path, prefs, mock_logger,
+                         PerPathNodeRunner({str(tmp_path): version}))   # Homebrew stays healthy (#270)
     expected = str(pinned / "npx") if honoured else "/opt/homebrew/bin/npx"
     assert sp.npx_path == expected
 
@@ -1032,6 +1037,9 @@ class ProcRunner(FakeRunner):
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
+        if len(cmd) >= 2 and cmd[0].endswith("node") and cmd[1] == "--version":
+            # A healthy node: ensure_installed() now says so when it cannot read the version (#270).
+            return subprocess.CompletedProcess(cmd, 0, stdout="v22.18.0\n", stderr="")
         if cmd and cmd[0] == "ps":
             if "etime=" in cmd:
                 # `ps -o etime= -p N` — process age, for the #183 startup-grace gate.
@@ -1536,7 +1544,7 @@ def test_install_returns_false_when_npm_exec_raises(tmp_path, prefs, mock_logger
 def test_abi_warning_flags_node_major_mismatch(tmp_path, prefs, mock_logger):
     # installed with node 20, now resolving node 22
     sp = _sp_with_tools(tmp_path, prefs, mock_logger, tools=("npx", "node"),
-                        entry=True, runner=NodeVersionRunner("v22.5.0"))
+                        entry=True, runner=NodeVersionRunner("v22.18.0"))
     _write_stamp(sp, "v20.11.0\n")
     warning = sp.abi_warning()
     assert warning is not None and "20" in warning and "22" in warning
@@ -1546,7 +1554,7 @@ def test_abi_warning_flags_node_major_mismatch(tmp_path, prefs, mock_logger):
 def test_ensure_installed_warns_but_still_writes_plist_on_abi_mismatch(tmp_path, prefs, mock_logger):
     # a stale stamp must NOT block a possibly-working server or tear down its plist.
     sp = _sp_with_tools(tmp_path, prefs, mock_logger, tools=("npx", "node"),
-                        entry=True, runner=NodeVersionRunner("v22.5.0"))
+                        entry=True, runner=NodeVersionRunner("v22.18.0"))
     _write_stamp(sp, "v20.11.0\n")
     sp.ensure_installed()
     assert os.path.exists(sp.plist_path)           # server still gets to run

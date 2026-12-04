@@ -1165,6 +1165,12 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 f" Recent matter-server errors:\n{tail}" if tail else
                 " Its error log is empty; check ~/Library/Logs/indigo-matter/matter-server.log")
             return
+        # preflight(probe=False): no subprocess on the loop, and the reason the agent was
+        # refused (node too old / not found / package missing) beats guessing from the log.
+        problem = sp.preflight(probe=False)
+        if problem:
+            self.logger.error("matter-server cannot start: %s", problem)
+            return
         if tail:
             # describe_fatal_cause() is a single quick `ps -p` at most — cheap enough
             # to do inline, same as the tail_error_log() file read just above.

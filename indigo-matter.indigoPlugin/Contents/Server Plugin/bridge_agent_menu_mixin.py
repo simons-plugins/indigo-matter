@@ -62,8 +62,10 @@ class BridgeAgentMenuMixin:
 
         The ``agent_start`` seam. Called by :class:`export_bridge.ExportBridge`
         on the empty→non-empty allow-list transition, on whichever Indigo thread
-        made that change — never on the loop. Blocking, but only by a couple of
-        ``launchctl`` calls; ``install`` is deliberately NOT attempted here (npm
+        made that change. One rare path is on the loop: ``ExportBridge._un_export``'s
+        ``finally`` calls ``start()`` when a device was re-added during an un-export (it
+        already ran ``launchctl`` there). Blocking, by a couple of ``launchctl`` calls and,
+        since #270, one bounded ``node --version`` probe; ``install`` is deliberately NOT attempted here (npm
         takes a minute and this can run from ``deviceDeleted``), so a missing
         package surfaces as ``ensure_installed``'s actionable preflight error
         naming the install menu.
@@ -218,7 +220,10 @@ class BridgeAgentMenuMixin:
         # "checked {project_dir}", which it had not looked at. A missing package
         # is also the case where the error log is empty *for the right reason*:
         # launchd never got far enough to write one.
-        problem = agent.preflight()
+        # probe=False: this is reached from the asyncio loop (ws_json_client's repeated-failure
+        # report), where a `node --version` subprocess must not run. A known too-old node is
+        # still reported, from the check the agent's last ensure_installed() remembered.
+        problem = agent.preflight(probe=False)
         if problem:
             return f"The bridge node cannot start: {problem}"
         tail = agent.tail_error_log()
