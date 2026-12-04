@@ -207,6 +207,19 @@ def test_an_inconclusive_probe_never_uninstalls_the_plist(tmp_path, mock_logger,
     assert "cannot start" not in _said(mock_logger, "error")
 
 
+def _homebrew_arm_plus_tmp(path):
+    """exists(): the fake Homebrew arm64 npx, plus real files OUTSIDE the system node dirs.
+
+    Without the exclusion a machine that really has /usr/local/bin/npx (the CI runner does)
+    leaks its own node into auto-detect and the test resolves that instead of the fixture.
+    """
+    if path == "/opt/homebrew/bin/npx":
+        return True
+    if path.startswith(("/opt/homebrew/", "/usr/local/bin/")):
+        return False
+    return _real_exists(path)
+
+
 # ---------------------------------------------------------------------------
 # Healthy node: silence
 # ---------------------------------------------------------------------------
@@ -235,7 +248,7 @@ def test_a_healthy_resolved_node_logs_no_warning_or_error_at_construction(tmp_pa
 
 def test_autodetect_skips_an_old_homebrew_node_and_picks_nvm(tmp_path, mock_logger, monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     home = tmp_path / "home"
     home.mkdir()
     want = _make_nvm(home, "v22.18.0", default_alias="v22")
@@ -250,7 +263,7 @@ def test_autodetect_skips_an_old_homebrew_node_and_picks_nvm(tmp_path, mock_logg
 
 def test_autodetect_keeps_the_first_candidate_when_it_is_healthy(tmp_path, mock_logger, monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     home = tmp_path / "home"
     home.mkdir()
     _make_nvm(home, "v22.18.0", default_alias="v22")
@@ -270,7 +283,7 @@ def test_autodetect_does_not_reject_a_candidate_it_could_not_read(tmp_path, mock
     """Resolving elsewhere because we could not READ a version would swap a possibly
     working node for another on no evidence."""
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     home = tmp_path / "home"
     home.mkdir()
     _make_nvm(home, "v22.18.0", default_alias="v22")
@@ -282,7 +295,7 @@ def test_autodetect_does_not_reject_a_candidate_it_could_not_read(tmp_path, mock
 def test_every_candidate_too_old_keeps_the_last_resort_and_logs_one_error(tmp_path, mock_logger,
                                                                           monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
     home = tmp_path / "home"
     home.mkdir()
@@ -357,7 +370,7 @@ def _pinned_home(tmp_path):
 def test_a_pin_that_will_not_run_is_still_rejected_in_favour_of_a_healthy_fallback(
         tmp_path, mock_logger, monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     home, pinned = _pinned_home(tmp_path)
     sp = ServerProcess(dict(PREFS, nodeBinDir=str(pinned)), mock_logger, home=str(home),
                        runner=_PathRunner({str(pinned): "oserror"}))      # Homebrew stays healthy
@@ -371,7 +384,7 @@ def test_a_pin_that_will_not_run_with_a_fallback_that_also_will_not_run_keeps_th
     """Both unreadable: no evidence against the fallback, so it is still chosen (an
     unreadable auto-detect candidate is never rejected) — the pin is not kept."""
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     home, pinned = _pinned_home(tmp_path)
     sp = ServerProcess(dict(PREFS, nodeBinDir=str(pinned)), mock_logger, home=str(home),
                        runner=UnrunnableNodeRunner())
@@ -400,7 +413,7 @@ def test_pin_too_old_and_fallback_too_old_says_so_instead_of_found_no_other_node
         tmp_path, mock_logger, monkeypatch):
     """Issue acceptance criterion 2, previously untested: every node too old, pin included."""
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
     home, pinned = _pinned_home(tmp_path)
     sp = ServerProcess(dict(PREFS, nodeBinDir=str(pinned)), mock_logger, home=str(home),
@@ -415,7 +428,7 @@ def test_pin_too_old_and_fallback_too_old_says_so_instead_of_found_no_other_node
 def test_pin_unrunnable_and_fallback_known_too_old_ends_with_an_error_naming_the_fallback(
         tmp_path, mock_logger, monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
     home, pinned = _pinned_home(tmp_path)
     sp = ServerProcess(dict(PREFS, nodeBinDir=str(pinned)), mock_logger, home=str(home),
@@ -439,7 +452,7 @@ def test_a_pin_with_no_alternative_at_all_still_says_found_no_other_node(tmp_pat
 
 def test_skip_warning_only_claims_a_node_when_the_chosen_one_was_read(tmp_path, mock_logger, monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     home = tmp_path / "home"
     home.mkdir()
     want = _make_nvm(home, "v22.18.0", default_alias="v22")
@@ -453,7 +466,7 @@ def test_skip_warning_only_claims_a_node_when_the_chosen_one_was_read(tmp_path, 
 def test_skip_warning_does_not_imply_a_working_node_when_the_chosen_one_was_unreadable(
         tmp_path, mock_logger, monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     home = tmp_path / "home"
     home.mkdir()
     want = _make_nvm(home, "v22.18.0", default_alias="v22")
@@ -468,7 +481,7 @@ def test_skip_warning_does_not_imply_a_working_node_when_the_chosen_one_was_unre
 
 def test_accepting_an_unreadable_autodetect_candidate_leaves_a_debug_line(tmp_path, mock_logger, monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     home = tmp_path / "home"
     home.mkdir()
     ServerProcess(dict(PREFS), mock_logger, home=str(home), runner=UnrunnableNodeRunner())
@@ -482,7 +495,7 @@ def test_accepting_an_unreadable_autodetect_candidate_leaves_a_debug_line(tmp_pa
 
 def test_the_skip_warning_is_logged_once_per_process_not_per_construction(tmp_path, mock_logger, monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     home = tmp_path / "home"
     home.mkdir()
     _make_nvm(home, "v22.18.0", default_alias="v22")
@@ -494,7 +507,7 @@ def test_the_skip_warning_is_logged_once_per_process_not_per_construction(tmp_pa
 
 def test_the_all_too_old_error_is_logged_once_per_process(tmp_path, mock_logger, monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
     home = tmp_path / "home"
     home.mkdir()
@@ -505,7 +518,7 @@ def test_the_all_too_old_error_is_logged_once_per_process(tmp_path, mock_logger,
 
 def test_a_different_message_is_not_swallowed_by_the_once_set(tmp_path, mock_logger, monkeypatch):
     monkeypatch.setattr("server_process.os.path.exists",
-                        lambda p: _real_exists(p) or p == "/opt/homebrew/bin/npx")
+                        _homebrew_arm_plus_tmp)
     monkeypatch.setattr("launch_agent.shutil.which", lambda _name: None)
     home = tmp_path / "home"
     home.mkdir()
@@ -647,7 +660,8 @@ def test_preflight_without_probe_and_nothing_remembered_does_not_judge_the_node(
     assert sp.preflight(probe=False) is None
 
 
-def test_the_bridge_diagnosis_reports_a_known_too_old_node_without_probing(tmp_path, mock_logger):
+def test_the_bridge_diagnosis_reports_a_known_too_old_node_without_probing(tmp_path, mock_logger,
+                                                                           mock_indigo_base):
     """The diagnosis runs on the asyncio loop (ws_json_client's failure reporter)."""
     import bridge_agent_menu_mixin as mixin  # pylint: disable=import-outside-toplevel
     bridge = _bridge(tmp_path, mock_logger)
