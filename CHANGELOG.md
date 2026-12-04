@@ -3,6 +3,23 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.42.1 — A Node that is too old is now reported, instead of "connection lost" forever
+
+matter-server and the Matter bridge node need Node 22.13 or newer. Until now only a Node you had set by hand in
+"Node bin directory" was checked against that. The Node the plugin found for itself was not, so on a Mac whose
+Node is older (Homebrew still on Node 20, say) the only symptom was "matter-server is not responding" on every
+start (#270).
+
+- The plugin now checks the Node it is about to use each time it starts matter-server or the bridge node. If that
+  Node is older than 22.13, the log says which Node it is, which version it found, what is needed and how to fix
+  it (install a current Node, or point "Node bin directory" at one), and the server is not started.
+- When looking for a Node on its own, the plugin now skips one that is too old and uses the next one it finds
+  (for example an nvm Node 22 instead of Homebrew's Node 20). If every Node it finds is too old, it logs one
+  error and carries on with the first one, as before.
+- If the plugin cannot read a Node's version at all (the check times out, fails to run, or prints something
+  unrecognisable), it does not treat that as too old: it neither refuses to start nor switches to another Node.
+  A Node you set by hand that will not run is still ignored in favour of auto-detect, as before.
+
 ## 2026.42.0 — Bridge node 0.19.1: lock commands that cannot be delivered now fail, and a smoke or CO alarm with no battery gets a Power Source
 
 **To get these fixes, update the plugin and then run "Install/update the Matter bridge" (Plugins > Matter).**
