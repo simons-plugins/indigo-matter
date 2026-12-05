@@ -3,7 +3,7 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
-## 2026.42.3 — Two small fixes for exported accessories, in bridge node 0.19.2 (not yet released)
+## 2026.42.7 — Two small fixes for exported accessories, in bridge node 0.19.2 (not yet released)
 
 These two fixes are in bridge node 0.19.2. **They do not reach anyone with this release.** The bridge node ships as a
 separate package, and 0.19.2 has to be published and then pinned in a later plugin release before any install
@@ -17,6 +17,52 @@ uses it. Until then exported accessories behave exactly as before.
 - An exported accessory with a battery now says its battery powers that accessory, not the whole bridge (#428).
   Nothing visible was known to go wrong, and the Apple Home battery display has not yet been checked against this
   change.
+
+## 2026.42.5 — Docs corrections, a clearer sprinkler reason and one new log line
+
+- The reason shown for sprinklers in the export picker now reads "sprinkler export is v2 (matter.js valve control is
+  a stub)" instead of saying Matter has no irrigation type (it does; the valve support is what is missing).
+- New log warning: if the Matter server's launchd job is already loaded with settings that have not changed and it
+  reports a process id the plugin cannot read, the plugin still leaves it running untouched, but now says so instead
+  of staying silent.
+- The follow-up check after starting the Matter server no longer reports an unreadable process id as "did not
+  survive its own bootstrap"; it waits and checks again instead.
+- When `launchctl bootstrap` fails and the plugin falls back to `launchctl load`, the Matter server's or the bridge
+  node's launchd job now gets the same follow-up check that it holds its port as the normal start-up path does.
+- Docs: the commissioning `discriminator` is accepted but unused; the exported colour-temperature range and the
+  Alexa accessory-limit estimate are stated accurately.
+- Internal: tests for lsof exit codes, a protocol parity test and a more faithful `ps` test fake.
+
+## 2026.42.4 — Thread mesh: a device of yours is no longer drawn twice under its router
+
+The Thread mesh report and map could draw one of your sleepy devices twice: once as itself, and again as an
+anonymous "Child 0x...." under its router (#386). The code compared the router's address with the device's
+own, and the two can never be equal.
+
+A device is now recognised among its router's child entries by its own Thread address. The match needs that
+address to arrive intact: older matter-server data can round it, and then it does not match. It also covers a
+stale entry still held by an old router after the device moved. Whenever a device cannot be told apart from
+its router's child entries, nothing is hidden: both are drawn and the report adds a line naming the device,
+instead of guessing which entry is it. A device that keeps its radio on and hears several routers is named
+under each router it could belong to.
+
+On the test mesh no router currently lists any children, so nothing was drawn twice there. The address match
+is confirmed on router entries and tested on a child entry built to match, but it has not yet been seen on a
+real child entry on a live mesh page.
+
+## 2026.42.2 — A standing notice from the bridge node is no longer repeated in the log
+
+When the bridge node reports a notice that stays until it restarts (for example "Accessory X is now driven by
+device Y" after a migrate), the plugin logged it again every time an unrelated notice from the node arrived or
+cleared, which could be days later (#248).
+
+- Each notice from the bridge node is now logged once per time it appears. A new notice beside an existing one is
+  logged on its own, and one that clears and later comes back is logged again, provided the plugin saw a report
+  without it in between (it checks about every 15 seconds while connected).
+- Switching the export off and on again makes a notice that is still present be logged again. A reconnect or a
+  bridge-node restart on its own does not.
+- This only changes the Indigo log. A notice about something that happened (such as a migrate) stays on the export
+  dialog's status line until the bridge node restarts; other notices stay until their cause clears.
 
 ## 2026.42.1 — A Node that is too old is now reported, instead of "connection lost" forever
 

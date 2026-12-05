@@ -116,7 +116,7 @@ ROLE_LABELS = {
 # --------------------------------------------------------------------------
 REASON_LOOP_GUARD = "created by this plugin (loop guard)"
 REASON_FAN = "fan export is v2 (matter.js FanControl is a stub)"
-REASON_SPRINKLER = "Matter has no irrigation type; per-zone valve export is v2"
+REASON_SPRINKLER = "sprinkler export is v2 (matter.js valve control is a stub)"
 REASON_MULTI_IO = "no coherent single-accessory representation"
 REASON_SENSOR_UNITS = "no faithful Matter sensor type"
 #: Replaces the former ``REASON_NO_ROLE`` / ``REASON_SENSOR_NO_VALUE`` pair

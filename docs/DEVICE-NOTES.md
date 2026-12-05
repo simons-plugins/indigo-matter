@@ -188,6 +188,12 @@ commanded-value push plus `CT_TOLERANCE_MIREDS`, ADR-0013) converges the
 fabric on the commanded value and tolerates exactly this gap; it is not a
 fix to the bulb's own reporting.
 
+**Exported colour temperature spans 153–500 mireds, 2000–6536 K.** Export
+publishes that generic range (`MIREDS_MIN`/`MIREDS_MAX` in `export_handlers.py`
+and `bridge-node/src/endpoints.ts`); a bulb warmer than 2000 K is capped at
+2000 K. A device with a declared or learned narrower bound publishes that
+instead (ADR-0014).
+
 ## Thread mesh (observed 2026-09-01)
 
 **IKEA rev-2 vs rev-3 ThreadNetworkDiagnostics firmware differ in what they
