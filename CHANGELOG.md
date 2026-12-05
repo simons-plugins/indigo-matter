@@ -3,6 +3,21 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.43.0 — Bridge node 0.19.2: an exported lock refuses operating modes it does not act on
+
+**To get the two bridge fixes, update the plugin and then run "Install/update the Matter bridge" (Plugins > Matter).**
+Updating the plugin alone does not change the bridge: the fixes are in bridge node 0.19.2, which this release now
+installs in place of 0.19.1. Until you run the menu item, the plugin logs a warning that the running bridge node is
+older than this release expects. The plugin fixes listed under 2026.42.1 to 2026.42.5 below arrive with the plugin
+update itself.
+
+- An exported door lock reports that only the Normal operating mode is supported and refuses any other (#427).
+  Locking and unlocking are unchanged; checked from Apple Home on a real lock.
+- An exported accessory with a battery says its battery powers that accessory, not the whole bridge (#428). Apple
+  Home still shows the battery level; checked on a door sensor.
+
+Details of both are under 2026.42.7 below.
+
 ## 2026.42.7 — Two small fixes for exported accessories, in bridge node 0.19.2 (not yet released)
 
 These two fixes are in bridge node 0.19.2. **They do not reach anyone with this release.** The bridge node ships as a
