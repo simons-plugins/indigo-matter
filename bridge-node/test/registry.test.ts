@@ -14,12 +14,12 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it, mock } from "node:test";
 
-import { Endpoint, type EndpointType, Environment, Logger, LogLevel, ServerNode, VendorId } from "@matter/main";
+import { Endpoint, type EndpointType, Environment, Logger, LocalActorContext, LogLevel, ServerNode, VendorId } from "@matter/main";
 import { BasicInformationServer } from "@matter/main/behaviors/basic-information";
 import { BridgedDeviceBasicInformationServer } from "@matter/main/behaviors/bridged-device-basic-information";
 import { ColorControlServer } from "@matter/main/behaviors/color-control";
@@ -39,6 +39,7 @@ import { OnOffLightDevice } from "@matter/main/devices/on-off-light";
 import { SmokeCoAlarmDevice } from "@matter/main/devices/smoke-co-alarm";
 import { AggregatorEndpoint } from "@matter/main/endpoints/aggregator";
 import { DeviceTypeConformanceService } from "@matter/main/node";
+import { FabricIndex, Status, StatusResponseError } from "@matter/main/types";
 
 import { COUNTDOWNS_FILE, CountdownStore } from "../src/countdowns.js";
 import { EndpointMapStore } from "../src/endpoint-map.js";
@@ -7751,3 +7752,117 @@ describe("rekey chains, rollbacks and unwired accessories (issue #379 review, ad
         }
     });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #427: a door lock's OperatingMode is not writable to anything but Normal
+// ---------------------------------------------------------------------------
+
+describe("door lock OperatingMode (issue #427)", () => {
+    const NON_NORMAL = [
+        ["Vacation", DoorLock.OperatingMode.Vacation],
+        ["Privacy", DoorLock.OperatingMode.Privacy],
+        ["NoRemoteLockUnlock", DoorLock.OperatingMode.NoRemoteLockUnlock],
+        ["Passage", DoorLock.OperatingMode.Passage],
+    ] as const;
+
+    /** A controller-style attribute write (fabric in the acting context), as the stock `$Changing` guard sees it. */
+    async function writeMode(endpoint: Endpoint, mode: number): Promise<unknown> {
+        try {
+            await LocalActorContext.act("controller-write", async context => {
+                const remote = Object.create(context, { fabric: { value: FabricIndex(1) } });
+                endpoint.agentFor(remote as never).get(DoorLockServer).state.operatingMode = mode;
+            });
+            return undefined;
+        } catch (error) {
+            return error;
+        }
+    }
+
+    const doorLock = (endpoint: Endpoint) => endpoint.stateOf("doorLock") as Record<string, unknown>;
+
+    for (const [name, mode] of NON_NORMAL) {
+        it(`a write of ${name} is rejected with ConstraintError; the mode reads back Normal and lockState is untouched`, async () => {
+            const h = await harness();
+            try {
+                await h.registry.reconcile([spec(9, Role.doorLock, { states: { locked: true } })], false);
+                const endpoint = only(h);
+                const lockBefore = doorLock(endpoint).lockState;
+                const error = await writeMode(endpoint, mode);
+                assert.ok(error instanceof StatusResponseError, `not rejected (${String(error)})`);
+                assert.equal(error.code, Status.ConstraintError);
+                assert.equal(doorLock(endpoint).operatingMode, DoorLock.OperatingMode.Normal, "stored mode moved");
+                assert.equal(doorLock(endpoint).lockState, lockBefore, "lockState moved");
+                assert.deepEqual(h.commands, [], "a mode write must not reach the plugin");
+            } finally {
+                await h.close();
+            }
+        });
+    }
+
+    it("a write of Normal is accepted and reads back Normal", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(9, Role.doorLock, { states: { locked: true } })], false);
+            const endpoint = only(h);
+            const lockBefore = doorLock(endpoint).lockState;
+            assert.equal(await writeMode(endpoint, DoorLock.OperatingMode.Normal), undefined);
+            assert.equal(doorLock(endpoint).operatingMode, DoorLock.OperatingMode.Normal);
+            assert.equal(doorLock(endpoint).lockState, lockBefore);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("SupportedOperatingModes tells a controller the truth: only Normal is supported (every other bit set, alwaysSet 2047)", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(9, Role.doorLock)], false);
+            // A matter.js bitmap object, not a plain one: compare field by field.
+            const supported = doorLock(only(h)).supportedOperatingModes as Record<string, unknown>;
+            const expected = { normal: false, vacation: true, privacy: true, noRemoteLockUnlock: true, passage: true, alwaysSet: 2047 };
+            for (const [field, value] of Object.entries(expected)) {
+                assert.equal(supported[field], value, `supportedOperatingModes.${field}`);
+            }
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("lockState is unaffected by a rejected write followed by the plugin's own set_state", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(9, Role.doorLock, { states: { locked: true } })], false);
+            const endpoint = only(h);
+            await writeMode(endpoint, DoorLock.OperatingMode.Privacy);
+            await h.registry.setState(9, { locked: false });
+            assert.equal(doorLock(endpoint).lockState, DoorLock.LockState.Unlocked);
+            assert.equal(doorLock(endpoint).operatingMode, DoorLock.OperatingMode.Normal);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("a lock built before this fix, with a non-Normal mode in its storage, restores as Normal", async () => {
+        const storagePath = mkdtempSync(join(SCRATCH_ROOT, "indigo-matter-427-restore-"));
+        scratchRoots.push(storagePath);
+        const first = await harness({ storagePath });
+        try {
+            await first.registry.reconcile([spec(9, Role.doorLock, { states: { locked: true } })], false);
+            first.recordIdentities();
+        } finally {
+            await first.close();
+        }
+        // Plant what an unfixed bridge persisted: the fixed one refuses this write on the wire, so write the
+        // endpoint's storage file directly (the node is closed). The file holds the JSON value.
+        const file = join(storagePath, "indigo-matter-bridge", "root.parts.aggregator.parts.indigo-9.doorLock.operatingMode");
+        writeFileSync(file, String(DoorLock.OperatingMode.NoRemoteLockUnlock));
+        const second = await harness({ storagePath });
+        try {
+            await second.registry.restore([spec(9, Role.doorLock, { reachable: false })]);
+            assert.equal(doorLock(only(second)).operatingMode, DoorLock.OperatingMode.Normal);
+        } finally {
+            await second.close();
+        }
+    });
+});
+

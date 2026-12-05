@@ -1541,9 +1541,10 @@ class IndigoColorTemperatureControlServer extends ColorControlServer.with("Color
  * than on the invocation, because that is when the bolt actually moved.
  */
 class IndigoDoorLockServer extends DoorLockServer.with() {
-    // Audit note (#423 follow-up, unfixed): the controller-writable `OperatingMode` attribute (id 37) is
-    // exposed. A write stores a value the plugin never hears about, and the value gates nothing here,
-    // because our overrides skip matter.js's stock authorisation. It does not move `lockState`.
+    // #427: the controller-writable `OperatingMode` attribute (id 37) is exposed, but a write stores a value the
+    // plugin never hears about and that gates nothing here (our overrides skip matter.js's stock authorisation).
+    // So `doorLockDefaults()` seeds `supportedOperatingModes` with only Normal supported, and the stock
+    // `operatingMode$Changing` guard refuses everything else with ConstraintError. Nothing is overridden here.
 
     override lockDoor(): MaybePromise {
         emitCommand(this.endpoint.id, "lock", {}, true);
@@ -2439,6 +2440,18 @@ function doorLockDefaults(): Record<string, unknown> {
     return {
         lockType: DoorLock.LockType.Other,
         operatingMode: DoorLock.OperatingMode.Normal,
+        // #427: only Normal. The bits are INVERTED (set = NOT supported) and `alwaysSet` must be 2047, which
+        // matter.js checks. Its own default leaves NoRemoteLockUnlock supported, so a controller could "enable"
+        // a mode this bridge never honours; the stock guard rejects every unsupported write, and a persisted
+        // non-Normal value is reset to Normal at start-up.
+        supportedOperatingModes: {
+            normal: false,
+            vacation: true,
+            privacy: true,
+            noRemoteLockUnlock: true,
+            passage: true,
+            alwaysSet: 2047,
+        },
         actuatorEnabled: true,
     };
 }
