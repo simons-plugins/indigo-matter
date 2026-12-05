@@ -132,8 +132,8 @@ define this" nor a no-op reason. Everything else is `ok: false` with a short rea
 **Every `command` that carries a `commandId` is answered**, whichever path it leaves by: not exported, a
 role that cannot bridge it, the bridge stopping, the device gone from Indigo, the device lookup raising,
 the dispatch raising, a command the role does not define, a no-op, or permission refused. An
-exception before `handler.dispatch` returns is `ok: false`; an exception after it returned normally does not change
-`ok: true`. The answer is sent from the completion of the worker's future (or at once on the event loop
+exception before `handler.dispatch` returns is `ok: false`; an exception after it returned normally does
+not change `ok: true`. The answer is sent from the completion of the worker's future (or at once on the event loop
 for a refusal decided there), not after the 30-second `COMMAND_TIMEOUT` wait, so a call that returns late
 is still answered. The one case that cannot be answered is a `command` frame the plugin cannot parse; the
 node's wait ends it.
