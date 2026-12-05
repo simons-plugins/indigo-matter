@@ -3,6 +3,11 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.42.8 — Design record for lock commands (no behaviour change)
+
+- Docs only: ADR-0023 (proposed) sets out how a lock or unlock from a controller will be answered only after the
+  plugin reports whether it handed the command to Indigo (#426). Nothing is built yet.
+
 ## 2026.42.7 — Two small fixes for exported accessories, in bridge node 0.19.2 (not yet released)
 
 These two fixes are in bridge node 0.19.2. **They do not reach anyone with this release.** The bridge node ships as a
