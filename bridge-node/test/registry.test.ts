@@ -7866,3 +7866,104 @@ describe("door lock OperatingMode (issue #427)", () => {
     });
 });
 
+// ---------------------------------------------------------------------------
+// Issue #428: a battery PowerSource lists its own endpoint
+// ---------------------------------------------------------------------------
+
+describe("battery PowerSource endpointList (issue #428)", () => {
+    const endpointListOf = (endpoint: Endpoint): number[] =>
+        ((endpoint.stateOf("powerSource") as { endpointList: unknown[] }).endpointList).map(Number);
+
+    it("a created battery endpoint lists ITSELF, not the whole node", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.contactSensor, { battery: true, states: { batteryLevel: 48 } })], false);
+            const endpoint = only(h);
+            assert.deepEqual(endpointListOf(endpoint), [Number(endpoint.number)]);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("a battery endpoint with no reading yet (batPercentRemaining null) still lists itself", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.onOffLight, { battery: true })], false);
+            const endpoint = only(h);
+            assert.deepEqual(endpointListOf(endpoint), [Number(endpoint.number)]);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("a restored battery endpoint lists itself, with the same number it had", async () => {
+        const storagePath = mkdtempSync(join(SCRATCH_ROOT, "indigo-matter-428-restore-"));
+        scratchRoots.push(storagePath);
+        const first = await harness({ storagePath });
+        let number: number;
+        try {
+            await first.registry.reconcile([spec(1, Role.contactSensor, { battery: true })], false);
+            first.recordIdentities();
+            number = Number(only(first).number);
+        } finally {
+            await first.close();
+        }
+        const second = await harness({ storagePath });
+        try {
+            await second.registry.restore([spec(1, Role.contactSensor, { battery: true, reachable: false })]);
+            assert.equal(Number(only(second).number), number);
+            assert.deepEqual(endpointListOf(only(second)), [number]);
+        } finally {
+            await second.close();
+        }
+    });
+
+    it("a later battery push does not clobber the list", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.contactSensor, { battery: true })], false);
+            const endpoint = only(h);
+            await h.registry.setState(1, { batteryLevel: 40 });
+            assert.equal((endpoint.stateOf("powerSource") as Record<string, unknown>).batPercentRemaining, 80);
+            assert.deepEqual(endpointListOf(endpoint), [Number(endpoint.number)]);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("a wired alarm is unchanged: lists itself, and the log line names the PowerSource", async () => {
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.smokeAlarm, { battery: false })], false);
+            assert.deepEqual(endpointListOf(only(h)), [Number(only(h).number)]);
+        } finally {
+            await h.close();
+        }
+    });
+
+    it("a failing endpointList write on a battery endpoint is logged and the endpoint stays live, on create AND restore", async () => {
+        const realSet = Endpoint.prototype.set;
+        const failing = mock.method(Endpoint.prototype, "set", function (this: Endpoint, ...args: unknown[]) {
+            const patch = args[0] as { powerSource?: { endpointList?: unknown } } | undefined;
+            if (patch?.powerSource?.endpointList !== undefined) {
+                return Promise.reject(new Error("injected endpointList failure"));
+            }
+            return (realSet as (...a: unknown[]) => Promise<unknown>).apply(this, args);
+        });
+        const h = await harness();
+        try {
+            await h.registry.reconcile([spec(1, Role.contactSensor, { battery: true })], false);
+            await h.registry.restore([spec(2, Role.onOffLight, { battery: true, reachable: false })]);
+            assert.equal(h.registry.size, 2, "both battery endpoints must stay live");
+            assert.deepEqual(h.registry.failedEndpoints(), [], "a cosmetic attribute is not a failed endpoint");
+            const lines = h.logs.filter(line =>
+                /could not set the PowerSource's endpointList \(.*injected endpointList failure\)/.test(line),
+            );
+            assert.equal(lines.length, 2, h.logs.join("\n"));
+            assert.ok(lines[0]!.includes("endpoint 1 ") && lines[1]!.includes("endpoint 2 "), "each names its device id");
+        } finally {
+            failing.mock.restore();
+            await h.close();
+        }
+    });
+});

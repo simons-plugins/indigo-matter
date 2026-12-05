@@ -1924,21 +1924,20 @@ const BATTERY_INITIAL = { batPercentRemaining: null, batReplacementNeeded: false
  * listed is the one in use. Nothing here is ever updated: inventing
  * "Unavailable" on an unreachable device would be this bridge's opinion
  * standing in for a reading. `endpointList` is set separately, once the
- * endpoint has its number ({@link publishWiredEndpointList}).
+ * endpoint has its number ({@link publishPowerSourceEndpointList}).
  */
 const WIRED_INITIAL = { status: PowerSource.PowerSourceStatus.Active };
 
 /**
- * Point a wired PowerSource at its own endpoint (issue #380 review).
+ * Point an endpoint's PowerSource (wired, issue #380; battery, issue #428) at its own endpoint.
  *
  * `endpointList: []` means "powers the entire node" (Matter core 11.7.7.32),
- * which for a bridge would claim the whole bridge is this one alarm's supply;
+ * which for a bridge would claim the whole bridge is this one accessory's supply;
  * a non-empty list "shall include the endpoint upon which the cluster instance
  * resides". The number only exists after `aggregator.add()`, so this runs
- * after it, on create and on restore alike. Wired only: the battery path is
- * deliberately untouched here.
+ * after it, on create and on restore alike.
  */
-export async function publishWiredEndpointList(endpoint: Endpoint): Promise<void> {
+export async function publishPowerSourceEndpointList(endpoint: Endpoint): Promise<void> {
     await endpoint.set({ [POWER_SOURCE]: { endpointList: [endpoint.number] } } as never);
 }
 
