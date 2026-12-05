@@ -1545,6 +1545,7 @@ class IndigoDoorLockServer extends DoorLockServer.with() {
     // plugin never hears about and that gates nothing here (our overrides skip matter.js's stock authorisation).
     // So `doorLockDefaults()` seeds `supportedOperatingModes` with only Normal supported, and the stock
     // `operatingMode$Changing` guard refuses everything else with ConstraintError. Nothing is overridden here.
+    // Advertising NoRemoteLockUnlock as unsupported deviates from the spec on purpose: see `doorLockDefaults()`.
 
     override lockDoor(): MaybePromise {
         emitCommand(this.endpoint.id, "lock", {}, true);
@@ -2439,10 +2440,14 @@ function doorLockDefaults(): Record<string, unknown> {
     return {
         lockType: DoorLock.LockType.Other,
         operatingMode: DoorLock.OperatingMode.Normal,
-        // #427: only Normal. The bits are INVERTED (set = NOT supported) and `alwaysSet` must be 2047, which
-        // matter.js checks. Its own default leaves NoRemoteLockUnlock supported, so a controller could "enable"
-        // a mode this bridge never honours; the stock guard rejects every unsupported write, and a persisted
-        // non-Normal value is reset to Normal at start-up.
+        // #427: only Normal is advertised as supported. The bits are INVERTED (set = NOT supported) and
+        // `alwaysSet` must be 2047. KNOWN SPEC DEVIATION: the Matter spec makes both Normal and
+        // NoRemoteLockUnlock mandatory to support (@matter/model: OperatingModeEnum and OperatingModesBitmap),
+        // which is why matter.js's default leaves it supported. This bridge reports it unsupported on purpose:
+        // it does not honour the mode, and honouring it would let any admin make the door stop answering
+        // remote lock/unlock with nothing visible to the Indigo user as to why. matter.js does not validate
+        // this (it checks only `alwaysSet` and that Normal is supported). The stock guard then rejects every
+        // other write, and a persisted non-Normal value is reset to Normal at start-up.
         supportedOperatingModes: {
             normal: false,
             vacation: true,

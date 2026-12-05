@@ -14,7 +14,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it, mock } from "node:test";
@@ -7855,7 +7855,9 @@ describe("door lock OperatingMode (issue #427)", () => {
         // Plant what an unfixed bridge persisted: the fixed one refuses this write on the wire, so write the
         // endpoint's storage file directly (the node is closed). The file holds the JSON value.
         const file = join(storagePath, "indigo-matter-bridge", "root.parts.aggregator.parts.indigo-9.doorLock.operatingMode");
+        const stored = (): string => readFileSync(file, "utf8").trim();
         writeFileSync(file, String(DoorLock.OperatingMode.NoRemoteLockUnlock));
+        assert.equal(stored(), "3", "the planted value is in storage before restart");
         const second = await harness({ storagePath });
         try {
             await second.registry.restore([spec(9, Role.doorLock, { reachable: false })]);
@@ -7863,6 +7865,8 @@ describe("door lock OperatingMode (issue #427)", () => {
         } finally {
             await second.close();
         }
+        // The stale 3 was actually loaded and then reset (a wrong path would also read Normal): the file is rewritten.
+        assert.equal(stored(), "0", "the planted 3 was read and reset to Normal in storage");
     });
 });
 
@@ -7931,7 +7935,7 @@ describe("battery PowerSource endpointList (issue #428)", () => {
         }
     });
 
-    it("a wired alarm is unchanged: lists itself, and the log line names the PowerSource", async () => {
+    it("a wired alarm is unchanged: its PowerSource still lists itself", async () => {
         const h = await harness();
         try {
             await h.registry.reconcile([spec(1, Role.smokeAlarm, { battery: false })], false);

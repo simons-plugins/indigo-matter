@@ -11,7 +11,8 @@ uses it. Until then exported accessories behave exactly as before.
 
 - An exported door lock no longer accepts "no remote lock or unlock" as its operating mode (#427). A controller could
   set it and be told it worked, but the lock kept accepting remote lock and unlock. The lock now reports that only
-  Normal is supported and refuses any other mode. Vacation, Privacy and Passage were already refused. Locking and
+  Normal is supported and refuses any other mode. The Matter spec expects a lock to support "no remote lock or
+  unlock"; the bridge deliberately reports it as unsupported because it does not act on it. Vacation, Privacy and Passage were already refused. Locking and
   unlocking are unchanged.
 - An exported accessory with a battery now says its battery powers that accessory, not the whole bridge (#428).
   Nothing visible was known to go wrong, and the Apple Home battery display has not yet been checked against this
