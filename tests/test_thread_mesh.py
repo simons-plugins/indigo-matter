@@ -15,6 +15,7 @@ never a crash.
 """
 from __future__ import annotations
 
+import base64
 import dataclasses
 import json
 import re
@@ -1179,6 +1180,32 @@ def _sed_386(node_id, own_rloc16=None, parent_router_id=5):
     return parse_node_diag(node_id, f"sed {node_id}", True, attrs)
 
 
+def _iface(ext):
+    return {"0": "thread0", "4": base64.b64encode(ext.to_bytes(8, "big")).decode(), "7": 4}
+
+
+def _router_with_ext(node_id, router_id, child_rows):
+    """Router whose child table holds ``(ext, rloc16)`` rows (ext may be a float)."""
+    return parse_node_diag(node_id, "router", True, {
+        "0/53/1": 5,
+        "0/53/8": [{"0": 1, "1": router_id << 10, "2": router_id, "3": 63, "4": 0, "5": 0, "6": 0,
+                    "7": 0, "8": True, "9": False}],
+        "0/53/7": [{**_child_row(ext, rloc16), "5": 3 if ext in (102,) else 2} for ext, rloc16 in child_rows],
+    })
+
+
+def _sed_ext(node_id, ext, own_rloc16=None, parent_router_id=5):
+    attrs = {
+        "0/53/1": 2,
+        "0/53/7": [{"0": 1, "1": 5, "2": parent_router_id << 10, "5": 3, "6": -50, "7": -50,
+                    "8": 0, "9": 0, "10": True, "11": True, "13": False}],
+        "0/51/0": [_iface(ext)],
+    }
+    if own_rloc16 is not None:
+        attrs.update({"0/53/64": own_rloc16, "0/53/65531": [64]})
+    return parse_node_diag(node_id, f"sed {node_id}", True, attrs)
+
+
 def _anon_rlocs(mesh):
     return {n.rloc16 for n in mesh.nodes if n.key.startswith("child:") and n.rloc16 is not None}
 
@@ -1228,9 +1255,137 @@ class TestOwnedChildMatching386:
         mesh = build_mesh([_router_386(52, [6 << 10 | 1]), _sed_386(60, 6 << 10 | 1)])
         assert 6 << 10 | 1 in _anon_rlocs(mesh)
 
+    # --- #386 follow-up: General Diagnostics hardware address == Thread ext address ---
+
+    def test_ext_match_draws_the_child_once(self):
+        mesh = build_mesh([_router_386(52, [5 << 10 | 1]), _sed_ext(60, 100)])
+        assert not any(n.key.startswith("child:") for n in mesh.nodes)
+        assert not any("may also be drawn" in msg for _nid, msg in mesh.warnings)
+
+    def test_ext_match_on_a_stale_row_under_a_different_router_removes_that_row_too(self):
+        # Child now sits under router 6 (current parent row) but router 5 still lists it.
+        stale = _router_386(52, [5 << 10 | 1])
+        current = _router_with_ext(53, 6, [(100, 6 << 10 | 2)])
+        mesh = build_mesh([stale, current, _sed_ext(60, 100, parent_router_id=6)])
+        assert not any(n.key.startswith("child:") for n in mesh.nodes)
+
+    def test_two_owned_and_one_unowned_sibling_by_ext_unowned_survives(self):
+        rows = [(100, 5 << 10 | 1), (101, 5 << 10 | 2), (102, 5 << 10 | 3)]
+        mesh = build_mesh([_router_with_ext(52, 5, rows), _sed_ext(60, 100), _sed_ext(61, 101)])
+        placeholder = [n for n in mesh.nodes if n.key.endswith("#unattributed")]
+        assert len(placeholder) == 1 and placeholder[0].name == "1 unattributed child(ren)"
+        link = next(link for link in mesh.links if link.a == placeholder[0].key)
+        assert link.lqi == 3  # the surviving row is the unowned one, not an owned one
+
+    def test_float_row_ext_does_not_match_and_both_are_drawn_with_a_warning(self):
+        router = _router_with_ext(52, 5, [(100.0, 5 << 10 | 1)])
+        mesh = build_mesh([router, _sed_ext(60, 100)])
+        assert 5 << 10 | 1 in _anon_rlocs(mesh)
+        assert any("sed 60" in msg and "may also be drawn" in msg for _nid, msg in mesh.warnings)
+
+    def test_exact_row_ext_that_matches_nothing_is_not_warned_about(self):
+        # A readable ext against exact rows is positive evidence the device is not a row.
+        mesh = build_mesh([_router_with_ext(52, 5, [(999, 5 << 10 | 1)]), _sed_ext(60, 100)])
+        assert 5 << 10 | 1 in _anon_rlocs(mesh)
+        assert not any("sed 60" in msg for _nid, msg in mesh.warnings)
+
+    def test_two_thread_interfaces_give_no_key(self):
+        entry = {"4": base64.b64encode((100).to_bytes(8, "big")).decode(), "7": 4}
+        diag = parse_node_diag(60, "x", True, {"0/53/1": 2, "0/51/0": [entry, dict(entry)]})
+        assert diag.own_ext_address is None
+
+    @pytest.mark.parametrize("value", [
+        base64.b64encode(b"\x01" * 7).decode(), base64.b64encode(b"\x01" * 9).decode(),
+        "not base64!!", "", None, 12345, ["x"],
+    ])
+    def test_bad_hardware_address_gives_no_key_and_no_exception(self, value):
+        diag = parse_node_diag(60, "x", True, {"0/53/1": 2, "0/51/0": [{"4": value, "7": 4}]})
+        assert diag.own_ext_address is None
+
+    def test_non_thread_interface_is_ignored_and_exact_8_bytes_is_big_endian(self):
+        wifi = {"4": base64.b64encode(b"\xaa" * 6).decode(), "7": 1}
+        diag = parse_node_diag(60, "x", True, {"0/53/1": 2, "0/51/0": [wifi, _iface(0x0102030405060708)]})
+        assert diag.own_ext_address == 0x0102030405060708
+
+    def test_malformed_network_interfaces_never_raise(self):
+        for raw in (None, "x", [None, 3, {"7": 4}], {}):
+            assert parse_node_diag(60, "x", True, {"0/53/1": 2, "0/51/0": raw}).own_ext_address is None
+
+    def test_ext_and_rloc_disagreeing_ext_wins_and_rloc_claims_nothing_extra(self):
+        # ext says row A (0x1401); own RLOC16 says row B (0x1402). Chosen: ext wins.
+        rows = [(100, 5 << 10 | 1), (102, 5 << 10 | 2)]  # row B (ext 102) has lqi 3
+        sed = _sed_ext(60, 100, own_rloc16=5 << 10 | 2)
+        mesh = build_mesh([_router_with_ext(52, 5, rows), sed])
+        placeholder = [n for n in mesh.nodes if n.key.endswith("#unattributed")]
+        assert len(placeholder) == 1, "row B stays drawn: the RLOC key claimed nothing extra"
+        assert next(link for link in mesh.links if link.a == placeholder[0].key).lqi == 3
+
+    def test_routers_hardware_address_in_a_peers_non_child_row_is_unaffected(self):
+        peer = parse_node_diag(70, "peer", True, {
+            "0/53/1": 5,
+            "0/53/8": [{"0": 1, "1": 6 << 10, "2": 6, "3": 63, "4": 0, "5": 0, "6": 0,
+                        "7": 0, "8": True, "9": False}],
+            "0/53/7": [{"0": 555, "1": 5, "2": 5 << 10, "5": 3, "6": -50, "7": -50, "8": 0, "9": 0,
+                        "10": True, "11": True, "13": False}],
+            "0/51/0": [_iface(666)],
+        })
+        router = _router_with_ext(52, 5, [])
+        mesh = build_mesh([router, peer])
+        assert not any(n.key.startswith("child:") for n in mesh.nodes)
+        assert any(link.kind == "router" for link in mesh.links)
+
     def test_rloc16_not_advertised_in_attribute_list_is_ignored(self):
         diag = parse_node_diag(60, "sed", True, {"0/53/1": 2, "0/53/64": 5 << 10 | 1, "0/53/65531": []})
         assert diag.own_rloc16 is None
+
+
+LIVE_FIXTURE = Path(__file__).parent / "fixtures" / "thread_mesh" / "nodes_live_2026-12.json"
+
+
+def _live_diags(extra_child_row=None):
+    raw = json.loads(LIVE_FIXTURE.read_text(encoding="utf-8"))
+    diags = []
+    for node in raw:
+        attrs = dict(node["attributes"])
+        if extra_child_row and node["node_id"] == extra_child_row[0]:
+            attrs["0/53/7"] = list(attrs["0/53/7"]) + [extra_child_row[1]]
+        diag = parse_node_diag(node["node_id"], f"n{node['node_id']}", node["available"], attrs)
+        if diag is not None:
+            diags.append(diag)
+    return diags
+
+
+class TestLiveFixture386:
+    """Sanitised capture from the live matter-server (2026-12): clusters 0x33/0x35 only."""
+
+    def test_no_anonymous_children_and_every_thread_node_has_an_ext_address(self):
+        diags = _live_diags()
+        assert len(diags) == 9
+        assert all(d.own_ext_address is not None for d in diags)
+        assert not any(n.key.startswith("child:") for n in build_mesh(diags).nodes)
+
+    def test_hardware_address_equals_the_ext_address_other_nodes_report_for_that_router(self):
+        diags = _live_diags()
+        checked = 0
+        for router in (d for d in diags if d.is_router):
+            for other in diags:
+                for row in other.neighbours:
+                    if row.rloc16 == router.rloc16:
+                        assert row.ext_address == router.own_ext_address
+                        checked += 1
+        assert checked >= 5
+
+    def test_a_child_row_for_an_owned_device_is_drawn_once(self):
+        by_id = {d.node_id: d for d in _live_diags()}
+        row = {"0": by_id[46].own_ext_address, "1": 5, "2": 0xCC03, "3": 100, "4": 1, "5": 3, "6": -40,
+               "7": -40, "8": 0, "9": 0, "10": False, "11": False, "12": True, "13": True}
+        assert by_id[46].parent.rloc16 == 0xCC00 and by_id[39].rloc16 == 0xCC00
+        mesh = build_mesh(_live_diags(extra_child_row=(39, row)))
+        assert not any(n.key.startswith("child:") for n in mesh.nodes)
+        assert sum(1 for n in mesh.nodes if n.node_id == 46) == 1
+        # control: the same row for an unowned ext IS drawn
+        stranger = dict(row, **{"0": 7})
+        assert 0xCC03 in _anon_rlocs(build_mesh(_live_diags(extra_child_row=(39, stranger))))
 
 
 # ---------------------------------------------------------------------------

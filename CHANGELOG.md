@@ -7,10 +7,16 @@ current version is `Info.plist`'s `PluginVersion`.
 
 The Thread mesh report and map could draw one of your sleepy devices twice: once as itself, and again as an
 anonymous "Child 0x...." under its router (#386). The code compared the router's address with the device's
-own, and the two can never be equal. A device is now matched to its router's child entry only by the device's
-own address, and only when the device reports one (none of the devices seen so far do). When it does not, both
-are still drawn and the report adds a line naming the device, instead of guessing which entry is it. This was
-found by reading the code and a captured fixture; it has not been checked against a live mesh page.
+own, and the two can never be equal.
+
+A device is now recognised among its router's child entries by its own Thread address, which the device
+reports and the router lists exactly. That match also covers a stale entry still held by an old router after
+the device moved. If a device's address cannot be read or compared, nothing is hidden: both are drawn and the
+report adds a line naming the device, instead of guessing which entry is it.
+
+On the test mesh no router currently lists any children, so nothing was drawn twice there. The address match
+is confirmed on router entries and tested on a child entry built to match, but it has not yet been seen on a
+real child entry on a live mesh page.
 
 ## 2026.42.1 — A Node that is too old is now reported, instead of "connection lost" forever
 

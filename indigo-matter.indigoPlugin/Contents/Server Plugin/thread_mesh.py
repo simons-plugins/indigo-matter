@@ -12,8 +12,12 @@ nodes):
 
 1. **Nodes and routers are keyed by RLOC16 / router id, never by ExtAddress.**
    matter-server serialises a Thread ExtAddress (a uint64) as a JS ``Number``, which
-   silently loses low bits above 2**53 — every real ext address in the fixture is
-   above that limit. Two independent readings of the *same* physical router can
+   silently loses low bits above 2**53 — every real ext address in the 2026-09-01
+   fixture is above that limit. (Live data from 2026-12 carries them as exact
+   integers, and a node's General Diagnostics hardware address equals the ext
+   address other nodes' rows give for it, so :func:`build_mesh` uses exact integer
+   equality for child-row identity (#386); a lossy or float value simply never
+   matches.) Two independent readings of the *same* physical router can
    still agree with each other (same lossy conversion, same source), which is enough
    to *corroborate* an identity, but not enough to *establish* one. RLOC16 (and the
    router id folded into it, ``rloc16 >> 10``) is a 16-bit field carried intact, and
@@ -65,6 +69,8 @@ consult it before drawing any conclusion from ``neighbours``/``parent``.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 import textwrap
 from collections import Counter
@@ -83,6 +89,11 @@ __all__ = [
 
 # ThreadNetworkDiagnostics cluster, always read on endpoint 0.
 CLUSTER_THREAD_DIAG = 0x0035
+#: General Diagnostics (0x33) NetworkInterfaces (attribute 0): its Thread entry's
+#: HardwareAddress is the node's Thread extended address (#386).
+CLUSTER_GENERAL_DIAG = 0x0033
+ATTR_NETWORK_INTERFACES = 0
+INTERFACE_TYPE_THREAD = 4
 
 ATTR_CHANNEL = 0
 ATTR_ROUTING_ROLE = 1
@@ -292,6 +303,9 @@ class Neighbour:
     rx_on_when_idle: bool
     full_thread_device: bool
     is_child: bool
+    #: False when the row's ext address arrived as something other than an exact
+    #: JSON integer (a float): such a value is never compared for identity (#386).
+    ext_is_exact: bool = True
 
     @property
     def router_id(self) -> int:
@@ -370,6 +384,7 @@ def _parse_neighbours(raw: Any) -> tuple[list[Neighbour], list[str], bool]:
                 rx_on_when_idle=bool(entry["10"]),
                 full_thread_device=bool(entry["11"]),
                 is_child=bool(entry["13"]),
+                ext_is_exact=isinstance(entry["0"], int) and not isinstance(entry["0"], bool),
             ))
         except (TypeError, ValueError, KeyError):
             warnings.append(f"neighbour[{index}]: malformed struct, skipped")
@@ -408,7 +423,7 @@ def _parse_routes(raw: Any) -> tuple[list[Route], list[str]]:
 
 
 @dataclass  # pylint: disable=too-many-instance-attributes
-class NodeDiag:
+class NodeDiag:  # pylint: disable=too-many-instance-attributes
     """One node's ThreadNetworkDiagnostics, parsed from cache or a live read.
 
     ``read_error`` is only ever set while ``source == "cache"``; a successful live
@@ -466,6 +481,10 @@ class NodeDiag:
     #: router's child rows (#386): ``parent.rloc16`` is the PARENT's address and can
     #: never equal a child row's RLOC16.
     own_rloc16: Optional[int] = None
+    #: This node's own Thread extended address, from General Diagnostics
+    #: NetworkInterfaces' single Thread entry (#386). ``None`` = unknown; any
+    #: ambiguity (two Thread entries, wrong length, undecodable) is ``None``.
+    own_ext_address: Optional[int] = None
 
     @property
     def role_name(self) -> str:
@@ -540,6 +559,28 @@ def _self_entry_router_ids(routes: list[Route]) -> set[int]:
     return {route.router_id for route in routes if route.is_self}
 
 
+def _own_ext_address(attributes: Mapping) -> Optional[int]:
+    """The node's Thread extended address from General Diagnostics
+    NetworkInterfaces (``0/51/0``): the one entry of type 4 (Thread), its
+    HardwareAddress (key ``4``, base64 of exactly 8 bytes) read big-endian. Anything
+    else — no entry, two Thread entries, wrong length, undecodable — is ``None``;
+    this never guesses and never raises (#386)."""
+    raw = _attr(attributes, ATTR_NETWORK_INTERFACES, cluster=CLUSTER_GENERAL_DIAG)
+    if not isinstance(raw, list):
+        return None
+    thread = [e for e in raw if isinstance(e, Mapping) and e.get("7") == INTERFACE_TYPE_THREAD]
+    if len(thread) != 1:
+        return None
+    value = thread[0].get("4")
+    if not isinstance(value, str):
+        return None
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return int.from_bytes(decoded, "big") if len(decoded) == 8 else None
+
+
 def parse_node_diag(  # pylint: disable=too-many-locals
         node_id: int, name: str, available: bool, attributes: Mapping) -> Optional[NodeDiag]:
     """Parse one node's ThreadNetworkDiagnostics attributes into a :class:`NodeDiag`.
@@ -605,6 +646,7 @@ def parse_node_diag(  # pylint: disable=too-many-locals
         parse_warnings=warnings,
         neighbours_known=neighbours_known,
         own_rloc16=own_rloc16,
+        own_ext_address=_own_ext_address(attributes),
     )
 
 
@@ -986,6 +1028,24 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
     def target_key(router_id: int) -> str:
         return owned_key_by_router_id.get(router_id, _router_key(router_id))
 
+    # #386: an owned non-router is recognised among a router's child rows by its own
+    # Thread extended address (exact integer equality, on WHICHEVER router lists it —
+    # a stale row on an old parent is still that device). An ext shared by two owned
+    # devices identifies neither. Rows whose ext is not an exact int never match.
+    ext_counts = Counter(d.own_ext_address for d in diags if not d.is_router and d.own_ext_address is not None)
+    ext_owner = {ext: d for d in diags if not d.is_router and (ext := d.own_ext_address) is not None
+                 and ext_counts[ext] == 1}
+    ext_claimed_rlocs: dict[str, set[int]] = {}
+    ext_matched_nodes: set[int] = set()
+    for diag in diags:
+        if not diag.is_router:
+            continue
+        for child in diag.children:
+            owner = ext_owner.get(child.ext_address) if child.ext_is_exact else None
+            if owner is not None:
+                ext_claimed_rlocs.setdefault(_mesh_key(diag), set()).add(child.rloc16)
+                ext_matched_nodes.add(owner.node_id)
+
     links: list[MeshLink] = []
     #: router mesh key -> the set of THAT router's own children's RLOC16s that
     #: some owned SED/ED has actually claimed as its parent — identity-based
@@ -996,6 +1056,9 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
     #: router mesh key -> owned non-router devices attached to it whose own address
     #: could not be used to recognise their child row (#386); reported, never guessed.
     unmatched_owned: dict[str, list[str]] = {}
+    #: owned devices with a readable ext that matched no row; only reported when the
+    #: router has child rows whose ext was not an exact int (so a match was impossible).
+    unmatched_owned_ext: dict[str, list[str]] = {}
     for diag in diags:
         own_key = _mesh_key(diag)
         if diag.is_router:
@@ -1020,10 +1083,21 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
                 # the parent router's address and can't equal any of its child rows
                 # (#386). It must also sit under the router this device says is its
                 # parent: a stale own address from before a re-attach claims nothing.
-                if diag.own_rloc16 is not None and diag.own_rloc16 >> 10 == parent.router_id:
+                # If its extended address already matched a row somewhere, that is the
+                # identity: the RLOC16 key claims nothing extra, so the two keys can
+                # never claim two different rows for one device.
+                rloc_usable = diag.own_rloc16 is not None and diag.own_rloc16 >> 10 == parent.router_id
+                if diag.node_id in ext_matched_nodes:
+                    pass
+                elif rloc_usable:
                     identified_child_rlocs.setdefault(parent_key, set()).add(diag.own_rloc16)
-                else:
+                elif diag.own_ext_address is None:
+                    # Neither key readable: the only case that is reported as "may be
+                    # drawn twice" (a readable ext that matched no row is positive
+                    # evidence the device is not among the rows).
                     unmatched_owned.setdefault(parent_key, []).append(diag.name)
+                else:
+                    unmatched_owned_ext.setdefault(parent_key, []).append(diag.name)
 
     # Children a router's own NeighborTable reports that no owned SED/ED claims as
     # its parent become anonymous nodes for the excess only — never phantom nodes
@@ -1043,16 +1117,18 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
         if not diag.is_router or not diag.children:
             continue
         own_key = _mesh_key(diag)
-        claimed_rlocs = identified_child_rlocs.get(own_key, set())
+        claimed_rlocs = identified_child_rlocs.get(own_key, set()) | ext_claimed_rlocs.get(own_key, set())
         identified = sum(1 for child in diag.children if child.rloc16 in claimed_rlocs)
         excess = [child for child in diag.children if child.rloc16 not in claimed_rlocs]
         if not excess:
             continue
-        unmatched_names = unmatched_owned.get(own_key, [])
+        unmatched_names = list(unmatched_owned.get(own_key, []))
+        if any(not child.ext_is_exact for child in excess):
+            unmatched_names += unmatched_owned_ext.get(own_key, [])
         if unmatched_names:
             mesh_warnings.append((diag.node_id, (
-                f"{', '.join(unmatched_names)} attach(es) to this router but own address is not readable, "
-                "so may also be drawn once more as an anonymous child of it"
+                f"{', '.join(unmatched_names)} attach(es) to this router but own address is not readable "
+                "or not comparable, so may also be drawn once more as an anonymous child of it"
             )))
         if identified == 0:
             for child in excess:
