@@ -1020,11 +1020,14 @@ class TestSyntheticCases:
         }
         router = parse_node_diag(52, "router with 2 children", True, router_attrs)
 
-        def _sed(node_id, parent_rloc16):
+        def _sed(node_id, own_rloc16):
+            # As on real data: the parent row carries the ROUTER's address (5 << 10);
+            # the child's own address comes from its own RLOC16 attribute (0x40).
             return parse_node_diag(node_id, f"sed {node_id}", True, {
                 "0/53/1": 2,
-                "0/53/7": [{"0": node_id, "1": 5, "2": parent_rloc16, "5": 3, "6": -50, "7": -50,
+                "0/53/7": [{"0": 1, "1": 5, "2": 5 << 10, "5": 3, "6": -50, "7": -50,
                             "8": 0, "9": 0, "10": True, "11": True, "13": False}],
+                "0/53/64": own_rloc16, "0/53/65531": [64],
             })
 
         sed_a = _sed(60, 5 << 10 | 1)
@@ -1107,8 +1110,9 @@ class TestMeshWarnings:
             router = parse_node_diag(71, "router", True, router_attrs)
             sed = parse_node_diag(72, "sed", True, {
                 "0/53/1": 2,
-                "0/53/7": [{"0": 72, "1": 5, "2": 5 << 10 | 1, "5": 3, "6": -50, "7": -50,
+                "0/53/7": [{"0": 1, "1": 5, "2": 5 << 10, "5": 3, "6": -50, "7": -50,
                             "8": 0, "9": 0, "10": True, "11": True, "13": False}],
+                "0/53/64": 5 << 10 | 1, "0/53/65531": [64],
             })
             return build_mesh([router, sed])
 
@@ -1142,6 +1146,91 @@ class TestMeshWarnings:
         mesh = build_mesh([router])
         assert any(n.key == "child:0x1401" for n in mesh.nodes)
         assert not any(n.key.endswith("#unattributed") for n in mesh.nodes)
+
+
+# ---------------------------------------------------------------------------
+# #386 — an owned child must not also be drawn as an anonymous child row
+# ---------------------------------------------------------------------------
+
+def _child_row(ext, rloc16):
+    return {"0": ext, "1": 5, "2": rloc16, "5": 3, "6": -50, "7": -50,
+            "8": 0, "9": 0, "10": True, "11": True, "13": True}
+
+
+def _router_386(node_id, child_rlocs):
+    return parse_node_diag(node_id, "router", True, {
+        "0/53/1": 5,
+        "0/53/8": [{"0": 1, "1": 5 << 10, "2": 5, "3": 63, "4": 0, "5": 0, "6": 0,
+                    "7": 0, "8": True, "9": False}],
+        "0/53/7": [_child_row(100 + i, r) for i, r in enumerate(child_rlocs)],
+    })
+
+
+def _sed_386(node_id, own_rloc16=None, parent_router_id=5):
+    """A sleepy owned child shaped like real data: the parent row carries the
+    ROUTER's RLOC16 (low bits zero), as 0x2E's does (0xCC00)."""
+    attrs = {
+        "0/53/1": 2,
+        "0/53/7": [{"0": 1, "1": 5, "2": parent_router_id << 10, "5": 3, "6": -50, "7": -50,
+                    "8": 0, "9": 0, "10": True, "11": True, "13": False}],
+    }
+    if own_rloc16 is not None:
+        attrs.update({"0/53/64": own_rloc16, "0/53/65531": [64]})
+    return parse_node_diag(node_id, f"sed {node_id}", True, attrs)
+
+
+def _anon_rlocs(mesh):
+    return {n.rloc16 for n in mesh.nodes if n.key.startswith("child:") and n.rloc16 is not None}
+
+
+class TestOwnedChildMatching386:
+    def test_owned_child_with_readable_own_rloc_is_drawn_once(self):
+        mesh = build_mesh([_router_386(52, [5 << 10 | 1]), _sed_386(60, 5 << 10 | 1)])
+        assert not any(n.key.startswith("child:") for n in mesh.nodes)
+        assert not any("unattributed" in n.name for n in mesh.nodes)
+
+    def test_real_fixture_children_are_not_silently_matched(self):
+        # Real data (2026-09-01): no node exposes its own RLOC16, so 0x3F's child row
+        # 0x5C04 must stay drawn and the report must say why it cannot be matched.
+        mesh = build_mesh(_all_diags())
+        assert 0x5C04 in _anon_rlocs(mesh)
+        assert all(d.own_rloc16 is None for d in _all_diags())
+
+    def test_owned_child_with_unreadable_own_address_stays_unmatched_and_is_reported(self):
+        mesh = build_mesh([_router_386(52, [5 << 10 | 1]), _sed_386(60)])
+        assert 5 << 10 | 1 in _anon_rlocs(mesh), "nothing dropped"
+        assert any("sed 60" in msg and "not readable" in msg for _nid, msg in mesh.warnings)
+
+    def test_two_owned_children_each_match_their_own_row_only(self):
+        rows = [5 << 10 | 1, 5 << 10 | 2, 5 << 10 | 3]
+        mesh = build_mesh([_router_386(52, rows), _sed_386(60, rows[0]), _sed_386(61, rows[1])])
+        # the unowned third sibling survives, collapsed in the placeholder, not swallowed
+        placeholder = [n for n in mesh.nodes if n.key.endswith("#unattributed")]
+        assert len(placeholder) == 1 and placeholder[0].name == "1 unattributed child(ren)"
+
+    def test_unowned_sibling_survives_next_to_owned_child(self):
+        mesh = build_mesh([_router_386(52, [5 << 10 | 1, 5 << 10 | 2]), _sed_386(60, 5 << 10 | 1)])
+        assert any(n.key.endswith("#unattributed") for n in mesh.nodes)
+
+    def test_one_matched_child_does_not_hide_a_second_unreadable_one(self):
+        rows = [5 << 10 | 1, 5 << 10 | 2]
+        mesh = build_mesh([_router_386(52, rows), _sed_386(60, rows[0]), _sed_386(61)])
+        assert any(n.key.endswith("#unattributed") for n in mesh.nodes)
+        assert any("sed 61" in msg for _nid, msg in mesh.warnings)
+
+    def test_stale_row_after_child_moved_to_a_new_parent_is_not_removed(self):
+        # The child now sits under router 6 (own 0x1801); router 5 still lists 0x1401.
+        mesh = build_mesh([_router_386(52, [5 << 10 | 1]), _sed_386(60, 6 << 10 | 1, parent_router_id=6)])
+        assert 5 << 10 | 1 in _anon_rlocs(mesh)
+
+    def test_own_address_inconsistent_with_parent_claims_nothing(self):
+        # own RLOC16 says router 6 but the parent link says router 5: don't trust either.
+        mesh = build_mesh([_router_386(52, [6 << 10 | 1]), _sed_386(60, 6 << 10 | 1)])
+        assert 6 << 10 | 1 in _anon_rlocs(mesh)
+
+    def test_rloc16_not_advertised_in_attribute_list_is_ignored(self):
+        diag = parse_node_diag(60, "sed", True, {"0/53/1": 2, "0/53/64": 5 << 10 | 1, "0/53/65531": []})
+        assert diag.own_rloc16 is None
 
 
 # ---------------------------------------------------------------------------

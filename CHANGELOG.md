@@ -3,6 +3,15 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.42.4 — Thread mesh: a device of yours is no longer drawn twice under its router
+
+The Thread mesh report and map could draw one of your sleepy devices twice: once as itself, and again as an
+anonymous "Child 0x...." under its router (#386). The code compared the router's address with the device's
+own, and the two can never be equal. A device is now matched to its router's child entry only by the device's
+own address, and only when the device reports one (none of the devices seen so far do). When it does not, both
+are still drawn and the report adds a line naming the device, instead of guessing which entry is it. This was
+found by reading the code and a captured fixture; it has not been checked against a live mesh page.
+
 ## 2026.42.1 — A Node that is too old is now reported, instead of "connection lost" forever
 
 matter-server and the Matter bridge node need Node 22.13 or newer. Until now only a Node you had set by hand in

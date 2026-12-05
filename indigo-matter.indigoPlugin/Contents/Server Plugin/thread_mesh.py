@@ -458,6 +458,14 @@ class NodeDiag:
     #: event this plugin has itself observed for this node. In-memory only,
     #: never persisted across a reload (#344).
     last_event_seen: Optional[float] = None
+    #: This node's OWN RLOC16, read from the provisional RLOC16 attribute (0x40) and
+    #: only when the node's AttributeList advertises it (ADR-0003). No node seen so
+    #: far implements it (fixture, 2026-09-01), so this is ``None`` on real data
+    #: today — and ``None`` means "unknown", never "no match". It is the only key
+    #: :func:`build_mesh` accepts for recognising an owned sleepy device among its
+    #: router's child rows (#386): ``parent.rloc16`` is the PARENT's address and can
+    #: never equal a child row's RLOC16.
+    own_rloc16: Optional[int] = None
 
     @property
     def role_name(self) -> str:
@@ -567,6 +575,10 @@ def parse_node_diag(  # pylint: disable=too-many-locals
                 if value is not None:
                     counters[counter_name] = value
 
+    own_rloc16: Optional[int] = None
+    if isinstance(attribute_list, list) and ATTR_RLOC16 in attribute_list:
+        own_rloc16 = _opt_int(_attr(attributes, ATTR_RLOC16))
+
     if role in (ROLE_ROUTER, ROLE_LEADER):
         self_candidates = _self_entry_router_ids(routes)
         if len(self_candidates) > 1:
@@ -592,6 +604,7 @@ def parse_node_diag(  # pylint: disable=too-many-locals
         read_error="RoutingRole unreadable" if role_unreadable else None,
         parse_warnings=warnings,
         neighbours_known=neighbours_known,
+        own_rloc16=own_rloc16,
     )
 
 
@@ -980,6 +993,9 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
     #: NeighborTable entries count as "identified" cannot depend on iteration
     #: order (#334 finding B5.2 — see the anonymous-children block below).
     identified_child_rlocs: dict[str, set[int]] = {}
+    #: router mesh key -> owned non-router devices attached to it whose own address
+    #: could not be used to recognise their child row (#386); reported, never guessed.
+    unmatched_owned: dict[str, list[str]] = {}
     for diag in diags:
         own_key = _mesh_key(diag)
         if diag.is_router:
@@ -1000,7 +1016,14 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
                     avg_rssi=parent.avg_rssi, last_rssi=parent.last_rssi,
                     lqi=parent.lqi, frame_error_pct=parent.frame_error_pct, seen_from=own_key,
                 ))
-                identified_child_rlocs.setdefault(parent_key, set()).add(parent.rloc16)
+                # The key is the child's OWN RLOC16 — never ``parent.rloc16``, which is
+                # the parent router's address and can't equal any of its child rows
+                # (#386). It must also sit under the router this device says is its
+                # parent: a stale own address from before a re-attach claims nothing.
+                if diag.own_rloc16 is not None and diag.own_rloc16 >> 10 == parent.router_id:
+                    identified_child_rlocs.setdefault(parent_key, set()).add(diag.own_rloc16)
+                else:
+                    unmatched_owned.setdefault(parent_key, []).append(diag.name)
 
     # Children a router's own NeighborTable reports that no owned SED/ED claims as
     # its parent become anonymous nodes for the excess only — never phantom nodes
@@ -1025,6 +1048,12 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
         excess = [child for child in diag.children if child.rloc16 not in claimed_rlocs]
         if not excess:
             continue
+        unmatched_names = unmatched_owned.get(own_key, [])
+        if unmatched_names:
+            mesh_warnings.append((diag.node_id, (
+                f"{', '.join(unmatched_names)} attach(es) to this router but own address is not readable, "
+                "so may also be drawn once more as an anonymous child of it"
+            )))
         if identified == 0:
             for child in excess:
                 child_key = _child_key(child.rloc16)
