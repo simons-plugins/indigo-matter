@@ -5,7 +5,7 @@ current version is `Info.plist`'s `PluginVersion`.
 
 ## 2026.43.1 — Design record for lock commands (no behaviour change)
 
-- Docs only: ADR-0023 (proposed) sets out how a lock or unlock from a controller will be answered only after the
+- Docs only: ADR-0023 (accepted) sets out how a lock or unlock from a controller will be answered only after the
   plugin reports whether it handed the command to Indigo (#426). Nothing is built yet.
 
 ## 2026.43.0 — Bridge node 0.19.2: a lock refuses modes it ignores, and a battery is credited to its own accessory
