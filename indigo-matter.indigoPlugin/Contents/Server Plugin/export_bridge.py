@@ -444,8 +444,11 @@ class ExportBridge:
         self._completed = 0
         #: Set while the queue-depth warning has been said for this streak.
         self._queue_warned = False
-        #: The last §4.3 ``warnings`` set the node reported, so a standing
-        #: persistence failure is said once rather than once per attach.
+        #: The §4.3 ``warnings`` the node last reported, so a standing
+        #: persistence failure is said once rather than once per attach (see
+        #: :meth:`_report_node_warnings`). Survives a reattach, a reconnect and a
+        #: node restart on purpose; emptied only when the report is empty or
+        #: export is switched off (:meth:`exports_changed`).
         self._node_warnings: frozenset = frozenset()
         #: The last drift set reported, for the same reason — see
         #: :meth:`_on_drift_detected`.
@@ -723,6 +726,9 @@ class ExportBridge:
             # PREF_EXPORT_ENABLED: off is "stop updating the accessories", not
             # "delete them from every ecosystem". Drop the socket and stop the
             # agent; the endpoints, the pairings and the allow-list all stand.
+            # Switching export off ends the session for the node-warning latch (#248):
+            # whatever is still wrong when it is switched back on is said again.
+            self._node_warnings = frozenset()
             if self.client is not None:
                 self._logger.info("Matter bridge: export is switched off — disconnecting from the "
                                   "bridge node. Exported accessories are LEFT paired and will show "
@@ -2302,9 +2308,16 @@ class ExportBridge:
         When the node also sent ``failedEndpoints`` and :meth:`_apply_export_failures` handled
         every entry, its per-device ``export failed for device`` warnings are NOT repeated here.
 
-        Latched on the warning SET, so a standing fault (a full disk does not
-        un-fill) is said once per streak rather than once per 15s watchdog tick,
-        while a *new* fault appearing beside it is said immediately.
+        Latched per warning (issue #248): only warnings that were not in the previous
+        report are said. A standing fault (a full disk does not un-fill) is said once
+        per streak rather than once per 15s watchdog tick; a *new* fault appearing
+        beside it is said immediately without repeating the standing one; one
+        disappearing while others remain says nothing; and a warning that clears
+        and later returns is new again (provided the plugin saw a report without it in
+        between). An empty report empties the latch, and so does switching export off
+        (:meth:`exports_changed`): that ends the session, so a fault still present after
+        export is switched back on is said again. A reattach, a reconnect or a node
+        restart does NOT reset it — a bouncing socket must not repeat a standing warning.
         """
         warnings = frozenset(getattr(status, "warnings", ()) or ())
         if (getattr(status, "failed_endpoints_sent", False) is True
@@ -2322,10 +2335,9 @@ class ExportBridge:
         if not warnings:
             self._node_warnings = frozenset()
             return
-        if warnings == self._node_warnings:
-            return
+        new = warnings - self._node_warnings
         self._node_warnings = warnings
-        for warning in sorted(warnings):
+        for warning in sorted(new):
             self._logger.warning("Matter bridge: the bridge node reports — %s", warning)
 
     # ------------------------------------------------------------------

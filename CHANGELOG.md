@@ -3,6 +3,20 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.42.2 — A standing notice from the bridge node is no longer repeated in the log
+
+When the bridge node reports a notice that stays until it restarts (for example "Accessory X is now driven by
+device Y" after a migrate), the plugin logged it again every time an unrelated notice from the node arrived or
+cleared, which could be days later (#248).
+
+- Each notice from the bridge node is now logged once per time it appears. A new notice beside an existing one is
+  logged on its own, and one that clears and later comes back is logged again, provided the plugin saw a report
+  without it in between (it checks about every 15 seconds while connected).
+- Switching the export off and on again makes a notice that is still present be logged again. A reconnect or a
+  bridge-node restart on its own does not.
+- This only changes the Indigo log. A notice about something that happened (such as a migrate) stays on the export
+  dialog's status line until the bridge node restarts; other notices stay until their cause clears.
+
 ## 2026.42.1 — A Node that is too old is now reported, instead of "connection lost" forever
 
 matter-server and the Matter bridge node need Node 22.13 or newer. Until now only a Node you had set by hand in

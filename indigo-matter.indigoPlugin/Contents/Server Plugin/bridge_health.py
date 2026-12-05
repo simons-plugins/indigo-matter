@@ -352,9 +352,10 @@ class BridgeHealthReporter:
         self._health_state: Optional[tuple] = None
         #: The fabric_index set named in the last "more connected fabrics than
         #: slots" warning (issue #288), so a STANDING overflow (still the same
-        #: 6 fabrics next tick) is said once per streak — same shape as
-        #: ``ExportBridge._node_warnings``. Cleared the moment the overflow set
-        #: changes, including back to none.
+        #: 6 fabrics next tick) is said once per streak. Unlike
+        #: ``ExportBridge._node_warnings`` (which says only newly arrived
+        #: warnings) a change to the set repeats the whole new set. Cleared the
+        #: moment the overflow set changes, including back to none.
         self._dropped_fabrics_warned: frozenset = frozenset()
         #: Set once :meth:`_find_health_device_for_unknown` has performed its
         #: ONE-per-session full ``indigo.devices.iter("self")`` scan (issue
@@ -661,8 +662,9 @@ class BridgeHealthReporter:
         """Say, once per streak, which connected fabrics did not fit
         ``FABRIC_SLOT_COUNT`` slots (issue #288) — no silent caps, matching
         the workspace's degradation-path convention. Cleared the moment the
-        overflow set changes, including back to none, the same latch shape
-        as ``ExportBridge._report_node_warnings``.
+        overflow set changes, including back to none. Unlike
+        ``ExportBridge._report_node_warnings`` (which says only the warnings that are
+        new), this compares the whole set and repeats all of it when it changes.
         """
         indices = frozenset(getattr(fabric, "fabric_index", None) for fabric in dropped)
         if not indices:
@@ -692,9 +694,9 @@ class BridgeHealthReporter:
         to the same ``checked=False`` a CURRENT node reports when its
         mitigation has failed — both mean "never looked", but only the
         second is news. An old node must stay silent forever; a current one
-        that goes from checked to unchecked must say so once, the same latch
-        shape ``ExportBridge._report_node_warnings`` uses for the
-        persistence-failure set.
+        that goes from checked to unchecked must say so once: a boolean latch
+        (re-armed on recovery), so a standing fault is said once per streak, as
+        ``ExportBridge._report_node_warnings`` does for a standing warning.
         """
         if hygiene is None or not getattr(hygiene, "sent", False):
             return
