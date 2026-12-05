@@ -62,6 +62,11 @@ Chosen option: 3, for the `doorLock` role only.
   `{"accepted": <bool>}`: `true` when it was still waiting for that id on that socket, `false` when it
   was not (already timed out, already answered, unknown, or sent out on another socket). `false` is not
   an error response. A malformed request gets `malformed_args` as usual.
+* New request, plugin to node: `command_begin` with `{"commandId": "<str>"}`, sent immediately before
+  the plugin runs the command. The node answers `{"accepted": <bool>}`: `true` only when it is still
+  waiting for that id on that socket, no more than **5 seconds** have passed since it wrote the event,
+  and it has not already accepted a begin for that id. Anything else is `false`, and is not an error
+  response.
 
 The flag belongs to the socket, not to the node. It is stored with that socket's client state before the
 attach reconcile starts, and "send a `commandId` and wait" is decided from the same socket the event is
@@ -104,6 +109,10 @@ written, and waits for the matching `command_result`:
 * The wait fails at once, same status, when: the socket it went out on stops being the attached client
   (it closed, or another client attached and superseded it), the endpoint is removed or recreated, or the
   node is shutting down.
+* A `command_begin` is accepted only inside the first **5 seconds** of the wait, measured on the node's
+  own clock from the moment it wrote the event. After that the node refuses it, and goes on waiting for
+  the `ok: false` that follows. The node is the only party that knows whether the controller is still
+  being made to wait, so it is the one that decides whether the command may still run.
 * A result that arrives after the wait ended gets `accepted: false`. If it says `ok: true` the node logs
   that the controller was told "failed" for a command the plugin reports it then carried out.
 * Two commands for the same lock may be in flight at once, each with its own id. The plugin's single
@@ -118,20 +127,28 @@ define this" nor a no-op reason. Everything else is `ok: false` with a short rea
 
 **Every `command` that carries a `commandId` is answered**, whichever path it leaves by: not exported, a
 role that cannot bridge it, the bridge stopping, the device gone from Indigo, the device lookup raising,
-the dispatch raising, a command the role does not define, a no-op, or expired. An exception before
-`handler.dispatch` returns is `ok: false`; an exception after it returned normally does not change
+the dispatch raising, a command the role does not define, a no-op, or permission refused. An exception
+before `handler.dispatch` returns is `ok: false`; an exception after it returned normally does not change
 `ok: true`. The answer is sent from the completion of the worker's future (or at once on the event loop
 for a refusal decided there), not after the 30-second `COMMAND_TIMEOUT` wait, so a call that returns late
 is still answered. The one case that cannot be answered is a `command` frame the plugin cannot parse; the
 node's wait ends it.
 
-**A lock command that waited too long is not run.** The plugin records when the event arrived
-(monotonic). Immediately before `handler.dispatch`, after the device lookup, if more than **5 seconds**
-have passed it does not dispatch; it logs, and reports `ok: false, reason: "expired"`. The 3 seconds
-between the plugin's 5 and the node's 8 are for the Indigo call itself. This is what stops a command
-queued behind a wedged device from unlocking a door long after the controller gave up. It also means a
-lock command stuck behind a long run of other commands in the single worker is refused rather than run
-late.
+**A lock command is run only with the node's permission.** Immediately before `handler.dispatch`, after
+the device lookup, the command worker sends `command_begin` and waits up to **1 second** for the answer.
+It dispatches only on `accepted: true`. On `accepted: false`, no answer in time, or a connection that is
+no longer the one the command arrived on, it does not dispatch; it logs, and reports
+`ok: false, reason: "expired"` if it still can. The plugin keeps no expiry clock of its own.
+
+The permission is asked of the node, rather than timed in the plugin, because the plugin cannot know two
+things the node does: how long the event sat before the plugin read it, and whether the node has already
+told the controller "failed" (its wait timed out, the socket closed or was superseded, the endpoint went,
+the node is stopping). One question answers both. A plugin clock started on arrival would let through a
+command that the plugin was slow to read, or one queued when the connection dropped and still young.
+
+The 3 seconds between the node's 5 and its 8 are for the Indigo call itself. This is what stops a command
+queued behind a wedged device, or behind a long run of other commands in the single worker, from
+unlocking a door after the controller gave up.
 
 ### What the answer does and does not mean
 
@@ -142,29 +159,31 @@ the owning plugin, the radio or the bolt. The lock's real state still reaches th
 
 ### The two times, and the controller's own patience
 
-The 8 and 5 seconds are measured on the node and the plugin. The driver "reported as failed, then not
+The 8 and 5 seconds are both measured on the node. The driver "reported as failed, then not
 run" also depends on a third clock nobody here controls: how long the controller itself waits for the
 answer. matter.js imposes no limit on a handler's promise, but a controller may give up sooner than 8
-seconds. If it gives up before the plugin's 5-second expiry, it can show a failure for a command that
-still runs, and the node cannot see that happen.
+seconds. If it gives up before the node's 5-second permission window closes, it can show a failure for
+a command that still runs, and the node cannot see that happen.
 
 So the measurement is a gate, not a footnote: before the node release that carries this, the wait is
 tried on the test rig from Apple Home with a deliberately delayed answer. If a controller gives up sooner
-than 8 seconds, both numbers are lowered together, keeping the plugin's expiry at least 3 seconds below
+than 8 seconds, both numbers are lowered together, keeping the permission window at least 3 seconds below
 the node's wait and the node's wait below the controller's. Changing the two numbers on that evidence
 does not need a new ADR; changing the rule does.
 
 ### Consequences
 
 * Good, because a lock command the plugin could not hand to Indigo is now reported to the controller as
-  failed, and one that expired in the queue is not run late.
+  failed, and one the node has stopped waiting for is not run late.
 * Good, because old and new plugins and nodes mix safely, with no forced upgrade.
 * Bad, because the invoke is held open while the plugin works. Normally that is the time of one Indigo
   call; at worst 8 seconds.
-* Bad, because one window remains: a dispatch that starts inside 5 seconds and whose Indigo call then
-  blocks for more than about 3 seconds is reported as failed and may still complete. The late-result log
-  line names it.
-* Bad, because a controller less patient than the plugin's expiry reopens the fault, unseen by the node
+* Bad, because every lock command costs one more round trip on the local socket before it runs.
+* Bad, because one window remains, from the moment the node grants permission: an Indigo call that then
+  blocks for more than about 3 seconds, or a connection that drops after permission was granted, is
+  reported as failed and may still complete. The late-result log line names the first; nothing can name
+  the second.
+* Bad, because a controller less patient than the permission window reopens the fault, unseen by the node
   (see above).
 * Bad, because other roles keep today's optimistic answer. That is deliberate (see option 4).
 
@@ -190,17 +209,21 @@ does not need a new ADR; changing the rule does.
 ### Confirmation
 
 Shared golden frames for the new `attach` argument, the `command` event with `commandId`, and
-`command_result` with both answers, checked by both suites. BRIDGE_PROTOCOL §3 (new `command_result`),
+`command_begin` and `command_result` with both answers each, checked by both suites. BRIDGE_PROTOCOL §3
+(new `command_begin` and `command_result`),
 §3.1 and §5 are updated in the same change, including §5's sentence that no such frame exists.
 
 Node tests: success; explicit failure; timeout; socket closed while waiting; a new client attaching while
 a wait is pending; an old client attaching after a new one (no `commandId`, no wait); endpoint removed
-during the wait; two lock commands for one endpoint in flight; a late result; and a `set_state` for the
+during the wait; two lock commands for one endpoint in flight; a late result; a `command_begin` inside
+5 seconds (accepted), after 5 seconds, after the wait ended, repeated, and on another socket (all
+refused); and a `set_state` for the
 lock sent BEFORE its `command_result`, which must apply at once and not delay the result.
 
 Plugin tests: one per exit path listed above; the device lookup raising; a dispatch that returns after
-`COMMAND_TIMEOUT` still answers; the 5-second expiry with a dispatcher that raises if called, checked
-after the device lookup; no result sent when no `commandId` came.
+`COMMAND_TIMEOUT` still answers; with a dispatcher that raises if called: permission refused, no answer
+to `command_begin` within 1 second, and the connection closed or replaced while the command was queued;
+the `command_begin` is sent after the device lookup; no result sent when no `commandId` came.
 
 Then, on the test rig from Apple Home: a lock and an unlock, one forced failure, and the delayed-answer
 measurement.
@@ -215,6 +238,7 @@ release, then a pin bump; existing installs get the node through the plugin's up
   roles this ADR names.
 - DO: keep `lockOnInvoke = false` on the door-lock behaviour for as long as its invoke can wait.
 - DO: answer every `command` that carries a `commandId`, including the ones not run.
-- DON'T: run a lock command after its expiry, and DON'T move `lockState` from a `command_result`; only
+- DON'T: run a command that carries a `commandId` without an accepted `command_begin`, DON'T add a
+  plugin-side clock in its place, and DON'T move `lockState` from a `command_result`; only
   `set_state` does that.
 - DON'T: make the node wait for other roles without a new decision.
