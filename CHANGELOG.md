@@ -13,7 +13,8 @@ A device is now recognised among its router's child entries by its own Thread ad
 address to arrive intact: older matter-server data can round it, and then it does not match. It also covers a
 stale entry still held by an old router after the device moved. Whenever a device cannot be told apart from
 its router's child entries, nothing is hidden: both are drawn and the report adds a line naming the device,
-instead of guessing which entry is it.
+instead of guessing which entry is it. A device that keeps its radio on and hears several routers is named
+under each router it could belong to.
 
 On the test mesh no router currently lists any children, so nothing was drawn twice there. The address match
 is confirmed on router entries and tested on a child entry built to match, but it has not yet been seen on a

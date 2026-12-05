@@ -481,10 +481,10 @@ class NodeDiag:  # pylint: disable=too-many-instance-attributes
     #: This node's OWN RLOC16, read from the provisional RLOC16 attribute (0x40) and
     #: only when the node's AttributeList advertises it (ADR-0003). No node seen so
     #: far implements it (fixture, 2026-09-01), so this is ``None`` on real data
-    #: today — and ``None`` means "unknown", never "no match". It is the only key
-    #: :func:`build_mesh` accepts for recognising an owned sleepy device among its
-    #: router's child rows (#386): ``parent.rloc16`` is the PARENT's address and can
-    #: never equal a child row's RLOC16.
+    #: today — and ``None`` means "unknown", never "no match". It is the FALLBACK
+    #: key :func:`build_mesh` uses to recognise an owned device among its router's
+    #: child rows (#386), only when no ext-address row was claimed for it:
+    #: ``parent.rloc16`` is the PARENT's address and can never equal a child row's.
     own_rloc16: Optional[int] = None
     #: This node's own Thread extended address, from General Diagnostics
     #: NetworkInterfaces' single Thread entry (#386). ``None`` = unknown; any
@@ -530,13 +530,20 @@ class NodeDiag:  # pylint: disable=too-many-instance-attributes
         """The neighbour that is this (non-router) node's parent: a full-thread,
         radio-on-when-idle neighbour, preferring one that is not itself our child,
         and — if several remain — the one with the best AverageRssi."""
-        if self.is_router:
+        preferred = self.parent_candidates
+        if not preferred:
             return None
-        candidates = [n for n in self.neighbours if n.rx_on_when_idle and n.full_thread_device]
-        if not candidates:
-            return None
-        preferred = [n for n in candidates if not n.is_child] or candidates
         return max(preferred, key=lambda n: n.avg_rssi if n.avg_rssi is not None else -1000)
+
+    @property
+    def parent_candidates(self) -> list[Neighbour]:
+        """Every neighbour :attr:`parent` chooses between (same criteria). A sleepy
+        device has exactly one; a node that keeps its radio on (REED, MED/FED) hears
+        several routers, and then :attr:`parent` is only the best-RSSI guess."""
+        if self.is_router:
+            return []
+        candidates = [n for n in self.neighbours if n.rx_on_when_idle and n.full_thread_device]
+        return [n for n in candidates if not n.is_child] or candidates
 
     @property
     def children(self) -> list[Neighbour]:
@@ -682,7 +689,10 @@ def _router_key(router_id: int) -> str:
 
 
 def _child_key(rloc16: int) -> str:
-    """The mesh key for an anonymous child identified by its own RLOC16 (only
+    """NOTE: the key has no router or row index, so two unclaimed rows with the same
+    RLOC16 share a key (and overlap on the page) — pre-existing, left alone.
+
+    The mesh key for an anonymous child identified by its own RLOC16 (only
     used when NONE of a router's children are already attributed to an owned
     device — see :func:`build_mesh`'s ``identified == 0`` branch, B5.2)."""
     return f"child:0x{rloc16:04X}"
@@ -1101,8 +1111,18 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
                     avg_rssi=parent.avg_rssi, last_rssi=parent.last_rssi,
                     lqi=parent.lqi, frame_error_pct=parent.frame_error_pct, seen_from=own_key,
                 ))
-                if not any(key == parent_key for key, _index in node_claims.get(diag.node_id, ())):
-                    unmatched_owned.setdefault(parent_key, []).append(diag.name)
+                candidates = diag.parent_candidates
+                if len(candidates) <= 1:
+                    # Unambiguous parent (every sleepy device): it must have claimed a
+                    # row on THAT router.
+                    if not any(key == parent_key for key, _index in node_claims.get(diag.node_id, ())):
+                        unmatched_owned.setdefault(parent_key, []).append(diag.name)
+                elif not node_claims.get(diag.node_id):
+                    # A device that keeps its radio on hears several routers, so its
+                    # parent is only a guess: with no claim anywhere it could belong
+                    # to any of them — name it under each candidate router.
+                    for candidate_key in dict.fromkeys(target_key(c.router_id) for c in candidates):
+                        unmatched_owned.setdefault(candidate_key, []).append(diag.name)
 
     # Children a router's own NeighborTable reports that no owned SED/ED claims as
     # its parent become anonymous nodes for the excess only — never phantom nodes

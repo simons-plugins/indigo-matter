@@ -1206,6 +1206,18 @@ def _sed_ext(node_id, ext, own_rloc16=None, parent_router_id=5):
     return parse_node_diag(node_id, f"sed {node_id}", True, attrs)
 
 
+def _reed(node_id, rssi_by_router, ext=None):
+    """A REED (radio always on) hearing several routers: ``parent`` is only the best RSSI."""
+    attrs = {
+        "0/53/1": 4,
+        "0/53/7": [{"0": 1, "1": 5, "2": rid << 10, "5": 3, "6": rssi, "7": rssi, "8": 0, "9": 0,
+                    "10": True, "11": True, "13": False} for rid, rssi in rssi_by_router.items()],
+    }
+    if ext is not None:
+        attrs["0/51/0"] = [_iface(ext)]
+    return parse_node_diag(node_id, f"reed {node_id}", True, attrs)
+
+
 def _anon_rlocs(mesh):
     return {n.rloc16 for n in mesh.nodes if n.key.startswith("child:") and n.rloc16 is not None}
 
@@ -1315,9 +1327,58 @@ class TestOwnedChildMatching386:
     def test_rloc_key_claims_at_most_one_row_per_router(self):
         rows = [(100, 5 << 10 | 1), (101, 5 << 10 | 1)]
         mesh = build_mesh([_router_with_ext(52, 5, rows), _sed_386(60, 5 << 10 | 1)])
-        assert not any(n.key.endswith("#unattributed") for n in mesh.nodes), "both rows drawn individually"
+        # Neither row is claimed, so no placeholder: two MeshNodes are emitted, one per row.
+        # They share the key ``child:0x1401`` (``_child_key`` has no router/row index —
+        # pre-existing), so the page will overlap them; the model still holds both.
+        assert not any(n.key.endswith("#unattributed") for n in mesh.nodes)
         assert any("sed 60" in msg and "may also be drawn" in msg for _nid, msg in mesh.warnings)
-        assert sum(1 for n in mesh.nodes if n.key.startswith("child:")) == 2
+        anon = [n for n in mesh.nodes if n.key.startswith("child:")]
+        assert len(anon) == 2 and {n.key for n in anon} == {"child:0x1401"}
+
+    def test_two_owned_devices_sharing_an_ext_identify_neither(self):
+        router = _router_with_ext(52, 5, [(100, 5 << 10 | 1)])
+        mesh = build_mesh([router, _sed_ext(60, 100), _sed_ext(61, 100)])
+        assert _anon_rlocs(mesh) == {5 << 10 | 1}, "the row stays drawn"
+        msg = next(m for nid, m in mesh.warnings if nid == 52 and "may also be drawn" in m)
+        assert "sed 60" in msg and "sed 61" in msg
+
+    def test_two_owned_devices_sharing_an_ext_under_different_routers_identify_neither(self):
+        r1 = _router_with_ext(52, 5, [(100, 5 << 10 | 1)])
+        r2 = _router_with_ext(53, 6, [(555, 6 << 10 | 1)])
+        mesh = build_mesh([r1, r2, _sed_ext(60, 100), _sed_ext(61, 100, parent_router_id=6)])
+        assert _anon_rlocs(mesh) == {5 << 10 | 1, 6 << 10 | 1}
+        by_router = {nid: m for nid, m in mesh.warnings if "may also be drawn" in m}
+        assert "sed 60" in by_router[52] and "sed 61" in by_router[53]
+
+    # --- parent is a guess for devices that keep their radio on (REED/MED/FED) ---
+
+    def test_reed_matched_on_one_router_is_not_named_under_its_best_rssi_router(self):
+        r1 = _router_with_ext(52, 5, [(100, 5 << 10 | 1)])
+        r2 = _router_with_ext(53, 6, [(777, 6 << 10 | 9)])
+        mesh = build_mesh([r1, r2, _reed(60, {5: -70, 6: -40}, ext=100)])
+        assert _anon_rlocs(mesh) == {6 << 10 | 9}, "R1 row hidden, R2 row drawn"
+        assert not any("may also be drawn" in msg for _nid, msg in mesh.warnings)
+
+    def test_unmatched_reed_is_named_only_under_candidates_with_unclaimed_rows(self):
+        r1 = _router_with_ext(52, 5, [(100, 5 << 10 | 1)])
+        r2 = _router_with_ext(53, 6, [])  # best RSSI, but no child rows
+        mesh = build_mesh([r1, r2, _reed(60, {5: -70, 6: -40})])
+        named = {nid for nid, msg in mesh.warnings if "reed 60" in msg and "may also be drawn" in msg}
+        assert named == {52}
+
+    def test_unmatched_reed_is_named_under_every_candidate_with_unclaimed_rows(self):
+        r1 = _router_with_ext(52, 5, [(100, 5 << 10 | 1)])
+        r2 = _router_with_ext(53, 6, [(777, 6 << 10 | 9)])
+        mesh = build_mesh([r1, r2, _reed(60, {5: -70, 6: -40})])
+        named = {nid for nid, msg in mesh.warnings if "reed 60" in msg and "may also be drawn" in msg}
+        assert named == {52, 53}
+
+    def test_unambiguous_sed_is_still_named_only_under_its_one_parent(self):
+        r1 = _router_with_ext(52, 5, [(100, 5 << 10 | 1)])
+        r2 = _router_with_ext(53, 6, [(777, 6 << 10 | 9)])
+        mesh = build_mesh([r1, r2, _sed_386(60)])
+        named = {nid for nid, msg in mesh.warnings if "sed 60" in msg and "may also be drawn" in msg}
+        assert named == {52}
 
     @pytest.mark.parametrize("ext", [0, 2 ** 64 - 1])
     def test_degenerate_hardware_address_is_no_key(self, ext):
@@ -1435,6 +1496,22 @@ class TestLiveFixture386:
         # control: the same row for an unowned ext IS drawn
         stranger = dict(row, **{"0": 7})
         assert 0xCC03 in _anon_rlocs(build_mesh(_live_diags(extra_child_row=(39, stranger))))
+
+    def test_live_reed_69_is_named_only_because_it_genuinely_has_no_claim(self):
+        # Node 69 is a REED hearing 7 routers (so its parent is a guess). Give router 39 a
+        # stranger child row: 69 claims no row anywhere, so it IS named under router 39.
+        stranger = {"0": 7, "1": 5, "2": 0xCC03, "3": 100, "4": 1, "5": 3, "6": -40, "7": -40,
+                    "8": 0, "9": 0, "10": False, "11": False, "12": True, "13": True}
+        diags = _live_diags(extra_child_row=(39, stranger))
+        reed = next(d for d in diags if d.node_id == 69)
+        assert len(reed.parent_candidates) > 1 and reed.own_ext_address is not None
+        mesh = build_mesh(diags)
+        named = {nid for nid, msg in mesh.warnings if "n69" in msg and "may also be drawn" in msg}
+        assert named == {39}
+        # ...and once 69 does claim a row (its own ext on router 39), it is named nowhere.
+        own = dict(stranger, **{"0": reed.own_ext_address, "2": 0xCC04})
+        diags2 = _live_diags(extra_child_row=(39, own))
+        assert not any("n69" in msg and "may also be drawn" in msg for _nid, msg in build_mesh(diags2).warnings)
 
 
 # ---------------------------------------------------------------------------
