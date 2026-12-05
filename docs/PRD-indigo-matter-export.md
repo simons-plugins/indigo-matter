@@ -240,7 +240,7 @@ them into a PRD where they can rot.
 | Any device created by `indigo-matter` | Loop guard (XNG3), enforced at §5.1 |
 | Valve role | **Descoped 2026-08-04.** matter.js's `ValveConfigurationAndControlServer` is an empty stub — the whole command surface would be ours to implement — and ecosystem support is poor (Apple unresolved, Alexa ignores the type). v2 candidate |
 | Fan role (Dimmer- or SpeedControl-backed) | **Descoped 2026-08-04.** matter.js's `FanControlServer` only seeds a default `fanMode`; all fan behaviour would be ours to implement. v2 candidate |
-| Sprinkler devices | Matter has no irrigation-controller type; per-zone Water Valve is a lossy fit (and Water Valve itself is descoped). v2 candidate |
+| Sprinkler devices | Matter does define an Irrigation System device type (0x0040, present in matter.js 0.18.0), but an Irrigation System must be composed of at least one Water Valve endpoint per zone, and the ValveConfigurationAndControl server lives on those Water Valve endpoints, where matter.js has it as an empty stub, so the whole valve command surface would be ours to implement (the same blocker as the descoped Valve role); the mapping may still be lossy for Indigo sprinklers. v2 candidate |
 | MultiIO devices | No coherent single-accessory representation |
 | `custom` devices with no resolvable role | **Superseded 2026-08-18 by issue #252 / ADR-0012** — a custom device with a boolean state is now `MappableDevice`, exportable once the user declares which state is its reading. Only one with nothing boolean to publish is still excluded |
 | Garage doors | Needs the polarity handling the catalog doesn't yet carry (`onState` true = closed, turnOn = close), and mis-mapping is a physical-safety issue. Blocked on the catalog role/polarity work |
@@ -281,8 +281,8 @@ handling and `device_sync.py`'s `DEVICE_TYPE_AGGREGATOR`).
   discriminates on the event context (`ctx.offline`) or the Indigo↔ecosystem
   loop is infinite.
 - **Endpoint count:** no hard cap in v1, but log a warning past ~100 exports —
-  ecosystem per-home accessory limits will bite first (Alexa hard-caps at 50
-  bridged devices; Apple degrades past ~200). Memory is not the constraint:
+  ecosystem per-home accessory limits will bite first (a community estimate puts Alexa's cap at about 50
+  bridged devices, unsourced and contested; Apple degrades past ~200). Memory is not the constraint:
   measured ~145MB RSS floor + ~0.3MB per endpoint at 0.17.8 (XOQ6 answered).
 
 ### 5.4 Lifecycle hooks

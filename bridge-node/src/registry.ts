@@ -13,7 +13,7 @@ import { BridgedDeviceBasicInformationServer } from "@matter/main/behaviors/brid
 import {
     applyCtBoundsUpdate,
     hasWiredPowerSource,
-    publishWiredEndpointList,
+    publishPowerSourceEndpointList,
     applyLabel,
     applyReachable,
     applyStates,
@@ -1413,14 +1413,14 @@ export class EndpointRegistry {
             }
         }
         const wired = hasWiredPowerSource(spec.role, spec.battery);
-        if (wired) {
-            // #380 — the alarm's own number is only known now. Best-effort: a cosmetic attribute is
-            // not worth taking a live accessory out of PartsList (on restore, an alarm that vanishes).
+        if (wired || spec.battery) {
+            // #380/#428 — the accessory's own number is only known now. Best-effort: a cosmetic attribute is
+            // not worth taking a live accessory out of PartsList (on restore, one that vanishes).
             try {
-                await publishWiredEndpointList(endpoint);
+                await publishPowerSourceEndpointList(endpoint);
             } catch (error) {
                 this.#log(
-                    `endpoint ${spec.indigoDeviceId} (${spec.role}): could not set the wired PowerSource's ` +
+                    `endpoint ${spec.indigoDeviceId} (${spec.role}): could not set the PowerSource's ` +
                         `endpointList (${describeError(error)}); endpointList left empty: the source reads as ` +
                         "powering the whole node. The endpoint stays live.",
                 );

@@ -1041,14 +1041,27 @@ class ProcRunner(FakeRunner):
             # A healthy node: ensure_installed() now says so when it cannot read the version (#270).
             return subprocess.CompletedProcess(cmd, 0, stdout="v22.18.0\n", stderr="")
         if cmd and cmd[0] == "ps":
+            # Honour `-p N` like the real ps (#372): an unknown pid is rc 1, empty.
+            target = cmd[cmd.index("-p") + 1] if "-p" in cmd else None
             if "etime=" in cmd:
                 # `ps -o etime= -p N` — process age, for the #183 startup-grace gate.
-                # None models "ps could not tell us" (rc 1, no such process).
+                # None models "ps could not tell us" (rc 1, no such process). A dict is
+                # {pid: etime}; a pid it lacks is "no such process".
                 etime = self.proc_etime() if callable(self.proc_etime) else self.proc_etime
+                if isinstance(etime, dict):
+                    etime = etime.get(int(target)) if target is not None else None
                 if etime is None:
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
                 return subprocess.CompletedProcess(cmd, 0, stdout=f"  {etime}\n", stderr="")
-            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(self.ps_lines) + "\n", stderr="")
+            lines = self.ps_lines
+            if target is not None:
+                lines = [ln for ln in lines if ln.split() and ln.split()[0] == target]
+                if not lines:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+                if "command=" in cmd:
+                    # Real `ps -p N -o command=` prints the command only, no pid column.
+                    lines = [ln.split(None, 1)[1] if len(ln.split(None, 1)) > 1 else "" for ln in lines]
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines) + "\n", stderr="")
         # Basename, not equality: the port probe resolves lsof by absolute path
         # (/usr/sbin/lsof) and only falls back to the bare name (#182).
         if cmd and os.path.basename(cmd[0]) == "lsof":

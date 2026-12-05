@@ -3,10 +3,40 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
-## 2026.42.6 — Design record for lock commands (no behaviour change)
+## 2026.42.8 — Design record for lock commands (no behaviour change)
 
 - Docs only: ADR-0023 (proposed) sets out how a lock or unlock from a controller will be answered only after the
   plugin reports whether it handed the command to Indigo (#426). Nothing is built yet.
+
+## 2026.42.7 — Two small fixes for exported accessories, in bridge node 0.19.2 (not yet released)
+
+These two fixes are in bridge node 0.19.2. **They do not reach anyone with this release.** The bridge node ships as a
+separate package, and 0.19.2 has to be published and then pinned in a later plugin release before any install
+uses it. Until then exported accessories behave exactly as before.
+
+- An exported door lock no longer accepts "no remote lock or unlock" as its operating mode (#427). A controller could
+  set it and be told it worked, but the lock kept accepting remote lock and unlock. The lock now reports that only
+  Normal is supported and refuses any other mode. The Matter spec expects a lock to support "no remote lock or
+  unlock"; the bridge deliberately reports it as unsupported because it does not act on it. Vacation, Privacy and Passage were already refused. Locking and
+  unlocking are unchanged.
+- An exported accessory with a battery now says its battery powers that accessory, not the whole bridge (#428).
+  Nothing visible was known to go wrong, and the Apple Home battery display has not yet been checked against this
+  change.
+
+## 2026.42.5 — Docs corrections, a clearer sprinkler reason and one new log line
+
+- The reason shown for sprinklers in the export picker now reads "sprinkler export is v2 (matter.js valve control is
+  a stub)" instead of saying Matter has no irrigation type (it does; the valve support is what is missing).
+- New log warning: if the Matter server's launchd job is already loaded with settings that have not changed and it
+  reports a process id the plugin cannot read, the plugin still leaves it running untouched, but now says so instead
+  of staying silent.
+- The follow-up check after starting the Matter server no longer reports an unreadable process id as "did not
+  survive its own bootstrap"; it waits and checks again instead.
+- When `launchctl bootstrap` fails and the plugin falls back to `launchctl load`, the Matter server's or the bridge
+  node's launchd job now gets the same follow-up check that it holds its port as the normal start-up path does.
+- Docs: the commissioning `discriminator` is accepted but unused; the exported colour-temperature range and the
+  Alexa accessory-limit estimate are stated accurately.
+- Internal: tests for lsof exit codes, a protocol parity test and a more faithful `ps` test fake.
 
 ## 2026.42.4 — Thread mesh: a device of yours is no longer drawn twice under its router
 

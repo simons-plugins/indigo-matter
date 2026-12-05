@@ -1541,9 +1541,11 @@ class IndigoColorTemperatureControlServer extends ColorControlServer.with("Color
  * than on the invocation, because that is when the bolt actually moved.
  */
 class IndigoDoorLockServer extends DoorLockServer.with() {
-    // Audit note (#423 follow-up, unfixed): the controller-writable `OperatingMode` attribute (id 37) is
-    // exposed. A write stores a value the plugin never hears about, and the value gates nothing here,
-    // because our overrides skip matter.js's stock authorisation. It does not move `lockState`.
+    // #427: the controller-writable `OperatingMode` attribute (id 37) is exposed, but a write stores a value the
+    // plugin never hears about and that gates nothing here (our overrides skip matter.js's stock authorisation).
+    // So `doorLockDefaults()` seeds `supportedOperatingModes` with only Normal supported, and the stock
+    // `operatingMode$Changing` guard refuses everything else with ConstraintError. Nothing is overridden here.
+    // Advertising NoRemoteLockUnlock as unsupported deviates from the spec on purpose: see `doorLockDefaults()`.
 
     override lockDoor(): MaybePromise {
         emitCommand(this.endpoint.id, "lock", {}, true);
@@ -1923,21 +1925,20 @@ const BATTERY_INITIAL = { batPercentRemaining: null, batReplacementNeeded: false
  * listed is the one in use. Nothing here is ever updated: inventing
  * "Unavailable" on an unreachable device would be this bridge's opinion
  * standing in for a reading. `endpointList` is set separately, once the
- * endpoint has its number ({@link publishWiredEndpointList}).
+ * endpoint has its number ({@link publishPowerSourceEndpointList}).
  */
 const WIRED_INITIAL = { status: PowerSource.PowerSourceStatus.Active };
 
 /**
- * Point a wired PowerSource at its own endpoint (issue #380 review).
+ * Point an endpoint's PowerSource (wired, issue #380; battery, issue #428) at its own endpoint.
  *
  * `endpointList: []` means "powers the entire node" (Matter core 11.7.7.32),
- * which for a bridge would claim the whole bridge is this one alarm's supply;
+ * which for a bridge would claim the whole bridge is this one accessory's supply;
  * a non-empty list "shall include the endpoint upon which the cluster instance
  * resides". The number only exists after `aggregator.add()`, so this runs
- * after it, on create and on restore alike. Wired only: the battery path is
- * deliberately untouched here.
+ * after it, on create and on restore alike.
  */
-export async function publishWiredEndpointList(endpoint: Endpoint): Promise<void> {
+export async function publishPowerSourceEndpointList(endpoint: Endpoint): Promise<void> {
     await endpoint.set({ [POWER_SOURCE]: { endpointList: [endpoint.number] } } as never);
 }
 
@@ -2439,6 +2440,22 @@ function doorLockDefaults(): Record<string, unknown> {
     return {
         lockType: DoorLock.LockType.Other,
         operatingMode: DoorLock.OperatingMode.Normal,
+        // #427: only Normal is advertised as supported. The bits are INVERTED (set = NOT supported) and
+        // `alwaysSet` must be 2047. KNOWN SPEC DEVIATION: the Matter spec makes both Normal and
+        // NoRemoteLockUnlock mandatory to support (@matter/model: OperatingModeEnum and OperatingModesBitmap),
+        // which is why matter.js's default leaves it supported. This bridge reports it unsupported on purpose:
+        // it does not honour the mode, and honouring it would let any admin make the door stop answering
+        // remote lock/unlock with nothing visible to the Indigo user as to why. matter.js does not validate
+        // this (it checks only `alwaysSet` and that Normal is supported). The stock guard then rejects every
+        // other write, and a persisted non-Normal value is reset to Normal at start-up.
+        supportedOperatingModes: {
+            normal: false,
+            vacation: true,
+            privacy: true,
+            noRemoteLockUnlock: true,
+            passage: true,
+            alwaysSet: 2047,
+        },
         actuatorEnabled: true,
     };
 }
