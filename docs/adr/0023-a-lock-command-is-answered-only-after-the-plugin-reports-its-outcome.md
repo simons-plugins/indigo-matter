@@ -3,7 +3,7 @@ parent: Decisions
 nav_order: 23
 title: "ADR-0023: A lock command is answered only after the plugin reports its outcome"
 
-status: "proposed"
+status: "accepted"
 date: 2026-12-05
 decision-makers: solo (Simon)
 consulted: none
