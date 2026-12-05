@@ -3,6 +3,11 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.42.6 — Design record for lock commands (no behaviour change)
+
+- Docs only: ADR-0023 (proposed) sets out how a lock or unlock from a controller will be answered only after the
+  plugin reports whether it handed the command to Indigo (#426). Nothing is built yet.
+
 ## 2026.42.4 — Thread mesh: a device of yours is no longer drawn twice under its router
 
 The Thread mesh report and map could draw one of your sleepy devices twice: once as itself, and again as an
