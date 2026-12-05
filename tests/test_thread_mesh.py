@@ -1217,16 +1217,21 @@ class TestOwnedChildMatching386:
         assert not any("unattributed" in n.name for n in mesh.nodes)
 
     def test_real_fixture_children_are_not_silently_matched(self):
-        # Real data (2026-09-01): no node exposes its own RLOC16, so 0x3F's child row
-        # 0x5C04 must stay drawn and the report must say why it cannot be matched.
+        # Real data (2026-09-01): no node exposes its own RLOC16 or hardware address, so
+        # 0x3F's child row 0x5C04 can't be matched and must stay drawn. No warning is
+        # expected HERE, and that is right: the warning names an owned device whose
+        # current parent router has unclaimed rows, and no owned non-router in this
+        # fixture has 0x3F (router 23) as its parent (they sit under 0x27, 0x34 and
+        # foreign routers, none of which list child rows) — there is nobody to name.
         mesh = build_mesh(_all_diags())
         assert 0x5C04 in _anon_rlocs(mesh)
-        assert all(d.own_rloc16 is None for d in _all_diags())
+        assert all(d.own_rloc16 is None and d.own_ext_address is None for d in _all_diags())
+        assert not any("may also be drawn" in msg for _nid, msg in mesh.warnings)
 
     def test_owned_child_with_unreadable_own_address_stays_unmatched_and_is_reported(self):
         mesh = build_mesh([_router_386(52, [5 << 10 | 1]), _sed_386(60)])
         assert 5 << 10 | 1 in _anon_rlocs(mesh), "nothing dropped"
-        assert any("sed 60" in msg and "not readable" in msg for _nid, msg in mesh.warnings)
+        assert any("sed 60" in msg and "may also be drawn" in msg for _nid, msg in mesh.warnings)
 
     def test_two_owned_children_each_match_their_own_row_only(self):
         rows = [5 << 10 | 1, 5 << 10 | 2, 5 << 10 | 3]
@@ -1283,11 +1288,55 @@ class TestOwnedChildMatching386:
         assert 5 << 10 | 1 in _anon_rlocs(mesh)
         assert any("sed 60" in msg and "may also be drawn" in msg for _nid, msg in mesh.warnings)
 
-    def test_exact_row_ext_that_matches_nothing_is_not_warned_about(self):
-        # A readable ext against exact rows is positive evidence the device is not a row.
-        mesh = build_mesh([_router_with_ext(52, 5, [(999, 5 << 10 | 1)]), _sed_ext(60, 100)])
+    def test_lossy_int_row_ext_never_matches_and_both_are_drawn_with_a_warning(self):
+        # Real 2026-09-01 value: a JS-rounded ext is a JSON INT, so it looks exact.
+        lossy, own = 9974248584352594000, 9974248584352593827
+        mesh = build_mesh([_router_with_ext(52, 5, [(lossy, 5 << 10 | 1)]), _sed_ext(60, own)])
         assert 5 << 10 | 1 in _anon_rlocs(mesh)
-        assert not any("sed 60" in msg for _nid, msg in mesh.warnings)
+        assert any("sed 60" in msg and "may also be drawn" in msg for _nid, msg in mesh.warnings)
+
+    def test_moved_device_hides_stale_row_but_reports_unmatchable_current_row(self):
+        r1 = _router_with_ext(52, 5, [(100, 5 << 10 | 1)])             # stale row, matches by ext
+        r2 = _router_with_ext(53, 6, [(999, 6 << 10 | 2)])             # current parent: unmatchable
+        mesh = build_mesh([r1, r2, _sed_ext(60, 100, parent_router_id=6)])
+        assert _anon_rlocs(mesh) == {6 << 10 | 2}
+        assert any("sed 60" in msg and "may also be drawn" in msg for _nid, msg in mesh.warnings)
+
+    def test_no_warning_when_the_parent_router_has_no_unclaimed_rows(self):
+        mesh = build_mesh([_router_with_ext(52, 5, []), _sed_ext(60, 100)])
+        assert not any("may also be drawn" in msg for _nid, msg in mesh.warnings)
+
+    def test_claiming_a_row_does_not_hide_another_row_with_the_same_rloc16(self):
+        rows = [(100, 5 << 10 | 1), (999, 5 << 10 | 1)]
+        mesh = build_mesh([_router_with_ext(52, 5, rows), _sed_ext(60, 100)])
+        placeholder = [n for n in mesh.nodes if n.key.endswith("#unattributed")]
+        assert len(placeholder) == 1 and placeholder[0].name == "1 unattributed child(ren)"
+
+    def test_rloc_key_claims_at_most_one_row_per_router(self):
+        rows = [(100, 5 << 10 | 1), (101, 5 << 10 | 1)]
+        mesh = build_mesh([_router_with_ext(52, 5, rows), _sed_386(60, 5 << 10 | 1)])
+        assert not any(n.key.endswith("#unattributed") for n in mesh.nodes), "both rows drawn individually"
+        assert any("sed 60" in msg and "may also be drawn" in msg for _nid, msg in mesh.warnings)
+        assert sum(1 for n in mesh.nodes if n.key.startswith("child:")) == 2
+
+    @pytest.mark.parametrize("ext", [0, 2 ** 64 - 1])
+    def test_degenerate_hardware_address_is_no_key(self, ext):
+        diag = parse_node_diag(60, "x", True, {"0/53/1": 2, "0/51/0": [_iface(ext)]})
+        assert diag.own_ext_address is None
+
+    def test_zero_ext_rows_are_never_matched_and_both_stay_drawn(self):
+        router = _router_with_ext(52, 5, [(0, 5 << 10 | 1), (0, 5 << 10 | 2)])
+        mesh = build_mesh([router, _sed_ext(60, 0)])
+        assert _anon_rlocs(mesh) == {5 << 10 | 1, 5 << 10 | 2}
+
+    def test_all_ones_ext_rows_are_never_matched(self):
+        router = _router_with_ext(52, 5, [(2 ** 64 - 1, 5 << 10 | 1)])
+        mesh = build_mesh([router, _sed_ext(60, 2 ** 64 - 1)])
+        assert _anon_rlocs(mesh) == {5 << 10 | 1}
+
+    def test_bool_own_rloc16_is_rejected(self):
+        diag = parse_node_diag(60, "x", True, {"0/53/1": 2, "0/53/64": True, "0/53/65531": [64]})
+        assert diag.own_rloc16 is None
 
     def test_two_thread_interfaces_give_no_key(self):
         entry = {"4": base64.b64encode((100).to_bytes(8, "big")).decode(), "7": 4}

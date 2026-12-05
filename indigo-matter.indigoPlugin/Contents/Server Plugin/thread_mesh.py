@@ -13,15 +13,18 @@ nodes):
 1. **Nodes and routers are keyed by RLOC16 / router id, never by ExtAddress.**
    matter-server serialises a Thread ExtAddress (a uint64) as a JS ``Number``, which
    silently loses low bits above 2**53 — every real ext address in the 2026-09-01
-   fixture is above that limit. (Live data from 2026-12 carries them as exact
-   integers, and a node's General Diagnostics hardware address equals the ext
-   address other nodes' rows give for it, so :func:`build_mesh` uses exact integer
-   equality for child-row identity (#386); a lossy or float value simply never
-   matches.) Two independent readings of the *same* physical router can
-   still agree with each other (same lossy conversion, same source), which is enough
-   to *corroborate* an identity, but not enough to *establish* one. RLOC16 (and the
-   router id folded into it, ``rloc16 >> 10``) is a 16-bit field carried intact, and
-   is what every other node's tables reference it by, so it is the only reliable key.
+   fixture is above that limit. Live data from 2026-12 carried them as exact
+   integers, and a node's General Diagnostics hardware address equalled the ext
+   address other nodes' rows gave for it — but older data rounds them to JSON INTS
+   that look exact and are not, so a row's ext is never trusted to be intact.
+   :func:`build_mesh` uses it only as an exact-equality key for recognising an OWNED
+   device's child row (#386): rows are claimed by identity (never by RLOC16 value),
+   and a float, a rounded int or a degenerate value (0 / all ones) simply never
+   matches. An owned device that claims none of its current parent router's child
+   rows while that router still has unclaimed ones is named in a warning, because
+   both would then be drawn. RLOC16 (and the router id folded into it,
+   ``rloc16 >> 10``) is a 16-bit field carried intact, and is what every other
+   node's tables reference ROUTERS by, so it is the only reliable key for routers.
    ExtAddress is shown only as informational hex text, flagged "≈" past the
    precision limit (:func:`format_ext_address`).
 2. **A cached value is not a live one, and this module says so rather than concludes
@@ -150,6 +153,7 @@ PATH_COST_FAR = 3
 PARENT_CHANGES_HIGH = 5
 
 _EXT_ADDRESS_PRECISION_LIMIT = 2 ** 53
+_EXT_ALL_ONES = 2 ** 64 - 1
 
 #: MLECNT-gated counter attributes -> the NodeDiag.counters key each becomes.
 _COUNTER_ATTRS: dict[int, str] = {
@@ -303,8 +307,9 @@ class Neighbour:
     rx_on_when_idle: bool
     full_thread_device: bool
     is_child: bool
-    #: False when the row's ext address arrived as something other than an exact
-    #: JSON integer (a float): such a value is never compared for identity (#386).
+    #: False when the row's ext address arrived as a float: never compared for
+    #: identity (#386). (A rounded value that is still a JSON int cannot be told
+    #: from an exact one here; it simply fails to match.)
     ext_is_exact: bool = True
 
     @property
@@ -578,7 +583,10 @@ def _own_ext_address(attributes: Mapping) -> Optional[int]:
         decoded = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError):
         return None
-    return int.from_bytes(decoded, "big") if len(decoded) == 8 else None
+    if len(decoded) != 8:
+        return None
+    ext = int.from_bytes(decoded, "big")
+    return None if ext in (0, _EXT_ALL_ONES) else ext  # all-zero / all-0xFF: not an identity
 
 
 def parse_node_diag(  # pylint: disable=too-many-locals
@@ -618,7 +626,10 @@ def parse_node_diag(  # pylint: disable=too-many-locals
 
     own_rloc16: Optional[int] = None
     if isinstance(attribute_list, list) and ATTR_RLOC16 in attribute_list:
-        own_rloc16 = _opt_int(_attr(attributes, ATTR_RLOC16))
+        raw_rloc16 = _attr(attributes, ATTR_RLOC16)
+        # A real integer only: ``True`` must not become 1.
+        if isinstance(raw_rloc16, int) and not isinstance(raw_rloc16, bool):
+            own_rloc16 = raw_rloc16
 
     if role in (ROLE_ROUTER, ROLE_LEADER):
         self_candidates = _self_entry_router_ids(routes)
@@ -1028,37 +1039,48 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
     def target_key(router_id: int) -> str:
         return owned_key_by_router_id.get(router_id, _router_key(router_id))
 
-    # #386: an owned non-router is recognised among a router's child rows by its own
-    # Thread extended address (exact integer equality, on WHICHEVER router lists it —
-    # a stale row on an old parent is still that device). An ext shared by two owned
-    # devices identifies neither. Rows whose ext is not an exact int never match.
+    # #386: which of a router's child rows is an owned non-router? Rows are claimed by
+    # IDENTITY — (router key, index in that router's ``children``) — never by RLOC16
+    # value, so claiming one row can never hide a different row that happens to share
+    # its RLOC16. Two keys, strongest first:
+    #  1. its own Thread extended address == the row's ext address (exact int
+    #     equality; a float or a degenerate 0 / all-ones value never matches; an ext
+    #     two owned devices share identifies neither). Claims EVERY row carrying it,
+    #     on whichever router lists it — a stale row on an old parent is still it.
+    #  2. its own RLOC16 (only if no ext row matched), claiming the ONE row on its
+    #     parent router with that RLOC16; two such rows => claim neither.
+    # Nothing is claimed on a guess. Whatever stays unclaimed is drawn, and a device
+    # that claimed nothing on its CURRENT parent router while that router still has
+    # unclaimed rows is reported (see the anonymous-children block).
+    router_children = {_mesh_key(d): d.children for d in diags if d.is_router}
     ext_counts = Counter(d.own_ext_address for d in diags if not d.is_router and d.own_ext_address is not None)
-    ext_owner = {ext: d for d in diags if not d.is_router and (ext := d.own_ext_address) is not None
-                 and ext_counts[ext] == 1}
-    ext_claimed_rlocs: dict[str, set[int]] = {}
-    ext_matched_nodes: set[int] = set()
-    for diag in diags:
-        if not diag.is_router:
-            continue
-        for child in diag.children:
-            owner = ext_owner.get(child.ext_address) if child.ext_is_exact else None
+    ext_owner = {d.own_ext_address: d for d in diags
+                 if not d.is_router and d.own_ext_address is not None and ext_counts[d.own_ext_address] == 1}
+    claimed_rows: set[tuple[str, int]] = set()
+    node_claims: dict[int, set[tuple[str, int]]] = {}
+    for router_key, rows in router_children.items():
+        for index, row in enumerate(rows):
+            owner = ext_owner.get(row.ext_address) if row.ext_is_exact else None
             if owner is not None:
-                ext_claimed_rlocs.setdefault(_mesh_key(diag), set()).add(child.rloc16)
-                ext_matched_nodes.add(owner.node_id)
+                claimed_rows.add((router_key, index))
+                node_claims.setdefault(owner.node_id, set()).add((router_key, index))
+    for diag in diags:
+        parent = None if diag.is_router else diag.parent
+        if parent is None or diag.own_rloc16 is None or diag.node_id in node_claims:
+            continue
+        if diag.own_rloc16 >> 10 != parent.router_id:
+            continue  # stale own address from before a re-attach: claims nothing
+        parent_key = target_key(parent.router_id)
+        matches = [i for i, row in enumerate(router_children.get(parent_key, []))
+                   if row.rloc16 == diag.own_rloc16]
+        if len(matches) == 1:
+            claimed_rows.add((parent_key, matches[0]))
+            node_claims.setdefault(diag.node_id, set()).add((parent_key, matches[0]))
 
     links: list[MeshLink] = []
-    #: router mesh key -> the set of THAT router's own children's RLOC16s that
-    #: some owned SED/ED has actually claimed as its parent — identity-based
-    #: (not "however many owned children exist"), so which specific
-    #: NeighborTable entries count as "identified" cannot depend on iteration
-    #: order (#334 finding B5.2 — see the anonymous-children block below).
-    identified_child_rlocs: dict[str, set[int]] = {}
-    #: router mesh key -> owned non-router devices attached to it whose own address
-    #: could not be used to recognise their child row (#386); reported, never guessed.
+    #: router mesh key -> owned non-router devices attached to it that claimed none of
+    #: its rows (#386); reported when the router still has unclaimed rows.
     unmatched_owned: dict[str, list[str]] = {}
-    #: owned devices with a readable ext that matched no row; only reported when the
-    #: router has child rows whose ext was not an exact int (so a match was impossible).
-    unmatched_owned_ext: dict[str, list[str]] = {}
     for diag in diags:
         own_key = _mesh_key(diag)
         if diag.is_router:
@@ -1079,30 +1101,13 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
                     avg_rssi=parent.avg_rssi, last_rssi=parent.last_rssi,
                     lqi=parent.lqi, frame_error_pct=parent.frame_error_pct, seen_from=own_key,
                 ))
-                # The key is the child's OWN RLOC16 — never ``parent.rloc16``, which is
-                # the parent router's address and can't equal any of its child rows
-                # (#386). It must also sit under the router this device says is its
-                # parent: a stale own address from before a re-attach claims nothing.
-                # If its extended address already matched a row somewhere, that is the
-                # identity: the RLOC16 key claims nothing extra, so the two keys can
-                # never claim two different rows for one device.
-                rloc_usable = diag.own_rloc16 is not None and diag.own_rloc16 >> 10 == parent.router_id
-                if diag.node_id in ext_matched_nodes:
-                    pass
-                elif rloc_usable:
-                    identified_child_rlocs.setdefault(parent_key, set()).add(diag.own_rloc16)
-                elif diag.own_ext_address is None:
-                    # Neither key readable: the only case that is reported as "may be
-                    # drawn twice" (a readable ext that matched no row is positive
-                    # evidence the device is not among the rows).
+                if not any(key == parent_key for key, _index in node_claims.get(diag.node_id, ())):
                     unmatched_owned.setdefault(parent_key, []).append(diag.name)
-                else:
-                    unmatched_owned_ext.setdefault(parent_key, []).append(diag.name)
 
     # Children a router's own NeighborTable reports that no owned SED/ED claims as
     # its parent become anonymous nodes for the excess only — never phantom nodes
     # for children we can already attribute to a real owned device. Excess is
-    # computed by RLOC identity (identified_child_rlocs above), not by slicing
+    # computed by row identity (``claimed_rows`` above), not by slicing
     # the first N entries off the list: a positional slice would make "which
     # children count as identified" depend on NeighborTable iteration order,
     # exactly the coin flip this fix exists to remove. Which RLOC becomes which
@@ -1117,18 +1122,17 @@ def build_mesh(diags: Iterable[NodeDiag], now: Optional[datetime] = None) -> Mes
         if not diag.is_router or not diag.children:
             continue
         own_key = _mesh_key(diag)
-        claimed_rlocs = identified_child_rlocs.get(own_key, set()) | ext_claimed_rlocs.get(own_key, set())
-        identified = sum(1 for child in diag.children if child.rloc16 in claimed_rlocs)
-        excess = [child for child in diag.children if child.rloc16 not in claimed_rlocs]
+        claimed_idx = {index for key, index in claimed_rows if key == own_key}
+        identified = len(claimed_idx)
+        excess = [child for index, child in enumerate(router_children[own_key]) if index not in claimed_idx]
         if not excess:
             continue
-        unmatched_names = list(unmatched_owned.get(own_key, []))
-        if any(not child.ext_is_exact for child in excess):
-            unmatched_names += unmatched_owned_ext.get(own_key, [])
+        unmatched_names = unmatched_owned.get(own_key, [])
         if unmatched_names:
             mesh_warnings.append((diag.node_id, (
-                f"{', '.join(unmatched_names)} attach(es) to this router but own address is not readable "
-                "or not comparable, so may also be drawn once more as an anonymous child of it"
+                f"{', '.join(unmatched_names)} attach(es) to this router but could not be told apart from "
+                "its child entries by their own address, so may also be drawn once more as an anonymous "
+                f"child of {diag.name}"
             )))
         if identified == 0:
             for child in excess:
