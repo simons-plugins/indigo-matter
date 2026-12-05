@@ -2181,12 +2181,13 @@ class LaunchAgent:
 
         Returns one of:
 
-          * :data:`VERDICT_DEAD` — the managed job currently has no pid. A
+          * :data:`VERDICT_DEAD` — the managed job has no ``pid =`` line at all. A
             verdict: the caller should report this and clear the verification.
           * :data:`VERDICT_CONFLICT_FREE` — a pid is present and its age has
             passed :data:`STARTUP_GRACE_SECONDS`. A verdict: healthy, clear.
           * :data:`VERDICT_PENDING` — a pid is present but its age is still
-            inside the grace window, or unknowable. NOT a verdict — the caller
+            inside the grace window, or unknowable, or a ``pid =`` line exists
+            that cannot be parsed (the job may be alive). NOT a verdict — the caller
             must leave the verification armed and let the next tick retry.
           * :data:`VERDICT_RESPAWNING` — launchd keeps restarting a job that keeps
             failing (:meth:`respawn_state` is LOOPING). A verdict: waiting cannot end
@@ -2198,9 +2199,10 @@ class LaunchAgent:
             return VERDICT_RESPAWNING
         if state == RESPAWN_SUSPECTED or (state == RESPAWN_UNKNOWN and self._respawn_baseline is not None):
             return VERDICT_PENDING
-        pid = self._managed_job()["pid"]
+        job = self._managed_job()
+        pid = job["pid"]
         if pid is None:
-            return VERDICT_DEAD
+            return VERDICT_PENDING if job["pid_line"] else VERDICT_DEAD
         age = self._process_age_seconds(pid)
         if age is not None and age >= STARTUP_GRACE_SECONDS:
             return VERDICT_CONFLICT_FREE

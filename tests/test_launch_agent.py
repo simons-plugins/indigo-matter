@@ -792,6 +792,14 @@ def test_verdict_is_dead_when_the_managed_job_has_no_pid(tmp_path, mock_logger):
     assert agent.managed_job_has_pid() is False
 
 
+def test_verdict_is_pending_not_dead_when_the_pid_line_is_unparseable(tmp_path, mock_logger):
+    """An unreadable `pid =` line may belong to a live job, so "did not survive
+    its own bootstrap" would be a false report; wait for the next tick."""
+    agent = _portful(tmp_path, mock_logger, ProcRunner(print_pid=5423, garbled_pid=True))
+    assert agent._managed_job()["pid_line"] is True and agent._managed_job()["pid"] is None
+    assert agent.post_bootstrap_verdict() == VERDICT_PENDING
+
+
 def test_verdict_is_conflict_free_once_the_pid_is_past_the_grace_window(tmp_path, mock_logger):
     agent = _portful(tmp_path, mock_logger, ProcRunner(print_pid=5423, proc_etime="10:00"))
     assert agent.post_bootstrap_verdict() == VERDICT_CONFLICT_FREE
