@@ -118,7 +118,7 @@ Either way the plugin's join is identical: a setup code is a setup code, indisti
 | Param | Type | Required | Notes |
 |---|---|---|---|
 | `setupCode` | string | yes | Either `MT:...` QR payload or 11-digit numeric pairing code, as returned by Domio's `OpenCommissioningWindow`. |
-| `discriminator` | int | no | Matter discriminator. If absent, the plugin extracts it from the setup code. |
+| `discriminator` | int | no | Matter discriminator. Accepted and stored with the job, but not currently used: the plugin does not read it or extract one from the setup code. |
 | `suggestedName` | string | yes | User-chosen friendly name. Applied to all created Indigo devices (with " (endpoint N)" suffix for multi-endpoint nodes). |
 | `suggestedRoom` | string | no | Indigo room name. Devices are placed here on creation. If the room doesn't exist, the plugin creates it. |
 | `domioNodeId` | string | no | Domio's nodeId for this device on its own fabric. Logged for correlation only. |

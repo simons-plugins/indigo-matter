@@ -296,7 +296,8 @@ class LaunchAgent:
         self._listdir_warned = False
         self._ps_unusable_for_lock_warned = False
         self._live_pid_undecided_warned = False
-        # Set by _bootstrap_and_record() on a successful fresh bootstrap; cleared once
+        # Set by _bootstrap_and_record() on a successful fresh bootstrap, and by
+        # _apply_plist's `launchctl load` fallback; cleared once
         # due_for_bootstrap_verification() has been acted on (issue #187). See that
         # method's docstring for why this exists alongside port_conflict_report().
         self._bootstrap_verify_after: Optional[float] = None
@@ -305,8 +306,9 @@ class LaunchAgent:
         # like a loop, and by a bootstrap (launchd's `runs` restarts at 1).
         self._respawn_baseline: Optional[tuple] = None
         # Wall-clock time this instance last bootstrapped something itself (via
-        # _bootstrap_and_record's two callers, or the older-macOS `launchctl load`
-        # fallback in _apply_plist) — the freshness anchor for describe_fatal_cause().
+        # _bootstrap_and_record's two callers, or the `launchctl load` fallback in
+        # _apply_plist, taken whenever `launchctl bootstrap` fails) — the freshness
+        # anchor for describe_fatal_cause().
         # None until this instance has actually bootstrapped once.
         self._bootstrap_wall_time: Optional[float] = None
         self.home = home or os.path.expanduser("~")
@@ -919,7 +921,14 @@ class LaunchAgent:
             managed_pid = job["pid"]
             if managed_pid is None and job["pid_line"]:
                 # A pid line we couldn't parse: the job may well be alive, and we cannot
-                # tell it from an orphan — don't risk killing it.
+                # tell it from an orphan — don't risk killing it. Say so, though: a silent
+                # return reads as "healthy" in the log (#372).
+                self.logger.warning(
+                    "the %s LaunchAgent has a 'pid =' line in launchctl print that could not "
+                    "be read, so it cannot be told from a stray process; leaving it running "
+                    "untouched. Check it with: launchctl print gui/%s/%s",
+                    self.spec.package, os.getuid(), self.spec.label,
+                )
                 return False
             if managed_pid is None:
                 # Loaded with NO pid line. Version-dependent (issue #374): a server that
@@ -993,7 +1002,7 @@ class LaunchAgent:
         # exactly the post-reboot case. Must run before bootstrap: launchd would otherwise
         # start a process that immediately loses to a lock nobody living holds.
         self.clear_stale_storage_locks()
-        # bootstrap (modern) with a load fallback for older macOS. The marker records the
+        # bootstrap (modern), falling back to `launchctl load` whenever bootstrap fails. The marker records the
         # bytes we just wrote (== on disk), so it always reflects what launchd loaded.
         if self._bootstrap_and_record(desired):
             return True
@@ -1008,6 +1017,9 @@ class LaunchAgent:
             return False
         self._bootstrap_wall_time = self._now()  # another bootstrap path — see __init__
         self._record_applied_digest(digest)
+        # Same post-bootstrap port check a `launchctl bootstrap` arms (#187, #372).
+        self._bootstrap_verify_after = time.monotonic() + STARTUP_GRACE_SECONDS
+        self._respawn_baseline = None
         return True
 
     def _bootstrap_and_record(self, plist_bytes: Optional[bytes] = None) -> bool:
@@ -2169,12 +2181,13 @@ class LaunchAgent:
 
         Returns one of:
 
-          * :data:`VERDICT_DEAD` — the managed job currently has no pid. A
+          * :data:`VERDICT_DEAD` — the managed job has no ``pid =`` line at all. A
             verdict: the caller should report this and clear the verification.
           * :data:`VERDICT_CONFLICT_FREE` — a pid is present and its age has
             passed :data:`STARTUP_GRACE_SECONDS`. A verdict: healthy, clear.
           * :data:`VERDICT_PENDING` — a pid is present but its age is still
-            inside the grace window, or unknowable. NOT a verdict — the caller
+            inside the grace window, or unknowable, or a ``pid =`` line exists
+            that cannot be parsed (the job may be alive). NOT a verdict — the caller
             must leave the verification armed and let the next tick retry.
           * :data:`VERDICT_RESPAWNING` — launchd keeps restarting a job that keeps
             failing (:meth:`respawn_state` is LOOPING). A verdict: waiting cannot end
@@ -2186,9 +2199,10 @@ class LaunchAgent:
             return VERDICT_RESPAWNING
         if state == RESPAWN_SUSPECTED or (state == RESPAWN_UNKNOWN and self._respawn_baseline is not None):
             return VERDICT_PENDING
-        pid = self._managed_job()["pid"]
+        job = self._managed_job()
+        pid = job["pid"]
         if pid is None:
-            return VERDICT_DEAD
+            return VERDICT_PENDING if job["pid_line"] else VERDICT_DEAD
         age = self._process_age_seconds(pid)
         if age is not None and age >= STARTUP_GRACE_SECONDS:
             return VERDICT_CONFLICT_FREE

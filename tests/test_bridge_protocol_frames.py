@@ -721,6 +721,13 @@ class TestCoverage:
         for spec in BY_NAME["attach_all_roles"]["request"]["args"]["endpoints"]:
             assert EndpointSpec.from_wire(spec).to_wire() == spec
 
+    def test_attach_all_roles_covers_exactly_bridge_protocol_roles(self):
+        # Parity (#372): the "all roles" golden frame must name every role the
+        # protocol declares and none it does not, or a role could ship with
+        # no wire-format coverage at all.
+        roles = {s["role"] for s in BY_NAME["attach_all_roles"]["request"]["args"]["endpoints"]}
+        assert roles == set(bridge_protocol.ROLES)
+
     def test_endpoint_spec_round_trips_with_battery(self):
         # The contactSensor entry in `attach_all_roles` (added for issue #220)
         # is the one spec in the whole file that carries `"battery": true` —

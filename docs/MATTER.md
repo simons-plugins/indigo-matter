@@ -681,7 +681,7 @@ it says so and asks you to narrow the name filter.)
 | **Fans** — both dimmer-backed and speed-control devices | Same reason: matter.js's fan cluster only seeds a default mode, so all fan behaviour would be ours to implement. v2 candidate. This is also why the exported thermostat has no fan control. |
 | **Garage doors** (as a relay role) | Needs polarity data Indigo does not carry (`onState` true meaning *closed*, "on" meaning *close*), and getting it backwards is a physical-safety problem, not a cosmetic one. Blocked on the device-catalog work. |
 | **Heat alarms** | Matter's alarm device type senses smoke and carbon monoxide only. Exporting a heat zone as either would put a "smoke alarm" in your ecosystem that cannot detect smoke — and anything automating on smoke would then include it. The device stays exportable under any role you declare; there just is not an honest one in this family. |
-| **Sprinkler** devices | Matter has no irrigation-controller type. Per-zone water valves would be a lossy fit, and water valves are descoped anyway. |
+| **Sprinkler** devices | Matter defines an Irrigation System type, but matter.js's valve control behind it is unimplemented. Per-zone water valves would be a lossy fit, and water valves are descoped anyway. |
 | **MultiIO** devices | No coherent way to represent one as a single accessory. |
 | Sensors whose units aren't in the table above | No faithful Matter sensor type to map them to. |
 | Sensors that report neither an on/off state nor a value | Nothing to publish. |

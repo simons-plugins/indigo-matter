@@ -3,6 +3,21 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.42.5 — Docs corrections, a clearer sprinkler reason and one new log line
+
+- The reason shown for sprinklers in the export picker now reads "sprinkler export is v2 (matter.js valve control is
+  a stub)" instead of saying Matter has no irrigation type (it does; the valve support is what is missing).
+- New log warning: if the Matter server's launchd job is already loaded with settings that have not changed and it
+  reports a process id the plugin cannot read, the plugin still leaves it running untouched, but now says so instead
+  of staying silent.
+- The follow-up check after starting the Matter server no longer reports an unreadable process id as "did not
+  survive its own bootstrap"; it waits and checks again instead.
+- When `launchctl bootstrap` fails and the plugin falls back to `launchctl load`, the Matter server's or the bridge
+  node's launchd job now gets the same follow-up check that it holds its port as the normal start-up path does.
+- Docs: the commissioning `discriminator` is accepted but unused; the exported colour-temperature range and the
+  Alexa accessory-limit estimate are stated accurately.
+- Internal: tests for lsof exit codes, a protocol parity test and a more faithful `ps` test fake.
+
 ## 2026.42.4 — Thread mesh: a device of yours is no longer drawn twice under its router
 
 The Thread mesh report and map could draw one of your sleepy devices twice: once as itself, and again as an

@@ -449,7 +449,7 @@ class ThermostatDevice(FakeIndigoDevice):
 
 
 class SprinklerDevice(FakeIndigoDevice):
-    """indigo.SprinklerDevice — no Matter irrigation type; excluded in v1."""
+    """indigo.SprinklerDevice — excluded in v1 (matter.js valve control is a stub)."""
 
 
 class MultiIODevice(FakeIndigoDevice):
