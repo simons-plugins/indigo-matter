@@ -3,6 +3,23 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.42.4 — Thread mesh: a device of yours is no longer drawn twice under its router
+
+The Thread mesh report and map could draw one of your sleepy devices twice: once as itself, and again as an
+anonymous "Child 0x...." under its router (#386). The code compared the router's address with the device's
+own, and the two can never be equal.
+
+A device is now recognised among its router's child entries by its own Thread address. The match needs that
+address to arrive intact: older matter-server data can round it, and then it does not match. It also covers a
+stale entry still held by an old router after the device moved. Whenever a device cannot be told apart from
+its router's child entries, nothing is hidden: both are drawn and the report adds a line naming the device,
+instead of guessing which entry is it. A device that keeps its radio on and hears several routers is named
+under each router it could belong to.
+
+On the test mesh no router currently lists any children, so nothing was drawn twice there. The address match
+is confirmed on router entries and tested on a child entry built to match, but it has not yet been seen on a
+real child entry on a live mesh page.
+
 ## 2026.42.2 — A standing notice from the bridge node is no longer repeated in the log
 
 When the bridge node reports a notice that stays until it restarts (for example "Accessory X is now driven by
