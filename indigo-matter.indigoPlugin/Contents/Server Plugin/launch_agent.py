@@ -296,7 +296,8 @@ class LaunchAgent:
         self._listdir_warned = False
         self._ps_unusable_for_lock_warned = False
         self._live_pid_undecided_warned = False
-        # Set by _bootstrap_and_record() on a successful fresh bootstrap; cleared once
+        # Set by _bootstrap_and_record() on a successful fresh bootstrap, and by
+        # _apply_plist's `launchctl load` fallback; cleared once
         # due_for_bootstrap_verification() has been acted on (issue #187). See that
         # method's docstring for why this exists alongside port_conflict_report().
         self._bootstrap_verify_after: Optional[float] = None
@@ -305,8 +306,9 @@ class LaunchAgent:
         # like a loop, and by a bootstrap (launchd's `runs` restarts at 1).
         self._respawn_baseline: Optional[tuple] = None
         # Wall-clock time this instance last bootstrapped something itself (via
-        # _bootstrap_and_record's two callers, or the older-macOS `launchctl load`
-        # fallback in _apply_plist) — the freshness anchor for describe_fatal_cause().
+        # _bootstrap_and_record's two callers, or the `launchctl load` fallback in
+        # _apply_plist, taken whenever `launchctl bootstrap` fails) — the freshness
+        # anchor for describe_fatal_cause().
         # None until this instance has actually bootstrapped once.
         self._bootstrap_wall_time: Optional[float] = None
         self.home = home or os.path.expanduser("~")
@@ -1000,7 +1002,7 @@ class LaunchAgent:
         # exactly the post-reboot case. Must run before bootstrap: launchd would otherwise
         # start a process that immediately loses to a lock nobody living holds.
         self.clear_stale_storage_locks()
-        # bootstrap (modern) with a load fallback for older macOS. The marker records the
+        # bootstrap (modern), falling back to `launchctl load` whenever bootstrap fails. The marker records the
         # bytes we just wrote (== on disk), so it always reflects what launchd loaded.
         if self._bootstrap_and_record(desired):
             return True

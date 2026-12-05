@@ -25,7 +25,7 @@ import pytest
 
 from launch_agent import (
     EADDRINUSE_MARKER, FATAL_FRESHNESS_SLACK_SECONDS, INSTALL_NODE_STAMP, NO_BOOTSTRAP_RECENT_WINDOW_SECONDS,
-    VERDICT_CONFLICT_FREE, VERDICT_DEAD, VERDICT_PENDING, AgentSpec, FatalCause, LaunchAgent,
+    STARTUP_GRACE_SECONDS, VERDICT_CONFLICT_FREE, VERDICT_DEAD, VERDICT_PENDING, AgentSpec, FatalCause, LaunchAgent,
 )
 from server_process import APPLIED_PLIST_MARKER, DEFAULT_INSTALL_SPEC, LABEL, ServerProcess
 
@@ -2229,7 +2229,7 @@ def test_ps_fake_honours_dash_p(tmp_path, mock_logger):
     assert agent._process_age_seconds(222) == 7
     assert agent._process_age_seconds(111) is None            # not in the table: ps rc 1
     done = runner(["ps", "-ww", "-p", "111", "-o", "command="])
-    assert done.stdout.strip() == "111 node a"
+    assert done.stdout.strip() == "node a"                    # command only, like real ps
     gone = runner(["ps", "-ww", "-p", "999", "-o", "command="])
     assert gone.returncode == 1 and gone.stdout == ""
 
@@ -2258,6 +2258,12 @@ class LoadOnlyRunner(ProcRunner):
 def test_launchctl_load_fallback_arms_the_post_bootstrap_check(tmp_path, mock_logger):
     runner = LoadOnlyRunner()
     agent = _portful(tmp_path, mock_logger, runner)
+    agent._respawn_baseline = (3, 123.0)             # a stale baseline from an earlier job
+    before = time.monotonic()
     assert agent._apply_plist(agent.build_plist()) is True
+    after = time.monotonic()
     assert "load" in runner.subcommands()
-    assert agent._bootstrap_verify_after is not None
+    armed = agent._bootstrap_verify_after
+    assert armed is not None
+    assert before + STARTUP_GRACE_SECONDS <= armed <= after + STARTUP_GRACE_SECONDS
+    assert agent._respawn_baseline is None

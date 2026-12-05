@@ -9,8 +9,8 @@ current version is `Info.plist`'s `PluginVersion`.
   a stub)" instead of saying Matter has no irrigation type (it does; the valve support is what is missing).
 - New log warning: if the Matter server's launchd job reports a process id the plugin cannot read, the plugin still
   leaves it running untouched, but now says so instead of staying silent.
-- On older macOS where the plugin starts the server with `launchctl load`, it now runs the same follow-up check
-  that the server holds its port as the normal start-up path does.
+- When `launchctl bootstrap` fails and the plugin falls back to `launchctl load`, the Matter server's or the bridge
+  node's launchd job now gets the same follow-up check that it holds its port as the normal start-up path does.
 - Docs: the commissioning `discriminator` is accepted but unused; the exported colour-temperature range and the
   Alexa accessory-limit estimate are stated accurately.
 - Internal: tests for lsof exit codes, a protocol parity test and a more faithful `ps` test fake.

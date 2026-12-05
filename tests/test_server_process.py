@@ -1058,6 +1058,9 @@ class ProcRunner(FakeRunner):
                 lines = [ln for ln in lines if ln.split() and ln.split()[0] == target]
                 if not lines:
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+                if "command=" in cmd:
+                    # Real `ps -p N -o command=` prints the command only, no pid column.
+                    lines = [ln.split(None, 1)[1] if len(ln.split(None, 1)) > 1 else "" for ln in lines]
             return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines) + "\n", stderr="")
         # Basename, not equality: the port probe resolves lsof by absolute path
         # (/usr/sbin/lsof) and only falls back to the bare name (#182).
