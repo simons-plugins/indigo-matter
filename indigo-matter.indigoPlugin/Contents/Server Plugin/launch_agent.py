@@ -919,7 +919,14 @@ class LaunchAgent:
             managed_pid = job["pid"]
             if managed_pid is None and job["pid_line"]:
                 # A pid line we couldn't parse: the job may well be alive, and we cannot
-                # tell it from an orphan — don't risk killing it.
+                # tell it from an orphan — don't risk killing it. Say so, though: a silent
+                # return reads as "healthy" in the log (#372).
+                self.logger.warning(
+                    "the %s LaunchAgent has a 'pid =' line in launchctl print that could not "
+                    "be read, so it cannot be told from a stray process; leaving it running "
+                    "untouched. Check it with: launchctl print gui/%s/%s",
+                    self.spec.package, os.getuid(), self.spec.label,
+                )
                 return False
             if managed_pid is None:
                 # Loaded with NO pid line. Version-dependent (issue #374): a server that
@@ -1008,6 +1015,9 @@ class LaunchAgent:
             return False
         self._bootstrap_wall_time = self._now()  # another bootstrap path — see __init__
         self._record_applied_digest(digest)
+        # Same post-bootstrap port check a `launchctl bootstrap` arms (#187, #372).
+        self._bootstrap_verify_after = time.monotonic() + STARTUP_GRACE_SECONDS
+        self._respawn_baseline = None
         return True
 
     def _bootstrap_and_record(self, plist_bytes: Optional[bytes] = None) -> bool:

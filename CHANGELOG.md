@@ -3,6 +3,18 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.42.5 — Docs corrections, a clearer sprinkler reason and one new log line
+
+- The reason shown for sprinklers in the export picker now reads "sprinkler export is v2 (matter.js valve control is
+  a stub)" instead of saying Matter has no irrigation type (it does; the valve support is what is missing).
+- New log warning: if the Matter server's launchd job reports a process id the plugin cannot read, the plugin still
+  leaves it running untouched, but now says so instead of staying silent.
+- On older macOS where the plugin starts the server with `launchctl load`, it now runs the same follow-up check
+  that the server holds its port as the normal start-up path does.
+- Docs: the commissioning `discriminator` is accepted but unused; the exported colour-temperature range and the
+  Alexa accessory-limit estimate are stated accurately.
+- Internal: tests for lsof exit codes, a protocol parity test and a more faithful `ps` test fake.
+
 ## 2026.42.2 — A standing notice from the bridge node is no longer repeated in the log
 
 When the bridge node reports a notice that stays until it restarts (for example "Accessory X is now driven by

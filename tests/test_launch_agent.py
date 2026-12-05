@@ -2192,3 +2192,72 @@ def test_storage_lock_fatal_pid_differing_from_subfolder_pid_is_named(tmp_path, 
     message = agent.describe_fatal_cause().message
     assert "pid 606" in message
     assert "separately named pid 1621" in message
+
+
+# ---------------------------------------------------------------------------
+# #372 / #187 leftovers
+# ---------------------------------------------------------------------------
+
+class LsofExitRunner(ProcRunner):
+    """``lsof`` runs but exits with ``rc`` — anything other than 0 (found) or 1 (no match)."""
+
+    def __init__(self, rc, **kwargs):
+        super().__init__(**kwargs)
+        self.rc = rc
+
+    def __call__(self, cmd, **kwargs):
+        if cmd and os.path.basename(cmd[0]) == "lsof":
+            self.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, self.rc, stdout="", stderr="lsof: boom")
+        return super().__call__(cmd, **kwargs)
+
+
+@pytest.mark.parametrize("rc", [2, 127, -9])
+def test_lsof_exiting_with_an_unexpected_code_is_unknown_not_empty(tmp_path, mock_logger, rc):
+    # Only 0 (found) and 1 (nothing matched) are answers. Any other exit means the probe
+    # could not tell us, which must stay distinct from "nobody is listening" (#182).
+    runner = LsofExitRunner(rc, listen_pids=[321])
+    agent = _portful(tmp_path, mock_logger, runner)
+    assert agent._port_listener_pids() is None
+    assert [c for c in mock_logger.warning.call_args_list if "lsof" in str(c)]
+
+
+def test_ps_fake_honours_dash_p(tmp_path, mock_logger):
+    # The fake used to answer every `ps -p N` as though it were `ps -A`.
+    runner = ProcRunner(ps_lines=["111 node a", "222 node b"], proc_etime={222: "00:07"})
+    agent = _portful(tmp_path, mock_logger, runner)
+    assert agent._process_age_seconds(222) == 7
+    assert agent._process_age_seconds(111) is None            # not in the table: ps rc 1
+    done = runner(["ps", "-ww", "-p", "111", "-o", "command="])
+    assert done.stdout.strip() == "111 node a"
+    gone = runner(["ps", "-ww", "-p", "999", "-o", "command="])
+    assert gone.returncode == 1 and gone.stdout == ""
+
+
+def test_apply_plist_says_so_when_the_pid_line_cannot_be_parsed(tmp_path, mock_logger):
+    # Leaves the job alone (right: it may be alive) but must not do so silently.
+    runner = ProcRunner(print_pid=5423, garbled_pid=True)
+    agent = _portful(tmp_path, mock_logger, runner)
+    desired = agent.build_plist()
+    agent._record_applied_digest(agent._digest_of(desired))
+    assert agent._apply_plist(desired) is False
+    assert "bootout" not in runner.subcommands() and "bootstrap" not in runner.subcommands()
+    assert [c for c in mock_logger.warning.call_args_list if "pid" in str(c)]
+
+
+class LoadOnlyRunner(ProcRunner):
+    """An older macOS: `launchctl bootstrap` fails, `launchctl load` works, job not loaded."""
+
+    def __call__(self, cmd, **kwargs):
+        if len(cmd) >= 2 and cmd[0] == "launchctl" and cmd[1] == "bootstrap":
+            self.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unsupported")
+        return super().__call__(cmd, **kwargs)        # print_pid None -> print rc 1: not loaded
+
+
+def test_launchctl_load_fallback_arms_the_post_bootstrap_check(tmp_path, mock_logger):
+    runner = LoadOnlyRunner()
+    agent = _portful(tmp_path, mock_logger, runner)
+    assert agent._apply_plist(agent.build_plist()) is True
+    assert "load" in runner.subcommands()
+    assert agent._bootstrap_verify_after is not None
