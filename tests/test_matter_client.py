@@ -922,3 +922,74 @@ def test_get_fabric_label_unknown_command_surfaces_as_is_unknown_command(mock_lo
         await client.close()
         task.cancel()
     run(scenario())
+
+
+# --- #441 review: a read that returned NOTHING is not a device null ---------
+
+def test_a_lone_path_key_for_a_different_attribute_is_not_unwrapped():
+    """The single-key fallback is for a differently FORMATTED path of the SAME attribute only."""
+    other = {"0/53/8": 4}
+    assert MatterClient._unwrap_attribute(other, "0/53/7") == other
+    assert MatterClient._unwrap_attribute({"1/53/7": 4}, "0/53/7") == {"1/53/7": 4}
+    assert MatterClient._unwrap_attribute({"a/b/c": 4}, "0/53/7") == {"a/b/c": 4}
+
+
+def test_a_read_frame_with_no_result_raises_instead_of_returning_none(mock_logger):
+    async def scenario():
+        fake = FakeWebSocket(responder=scripted_responder({protocol.CMD_READ_ATTR: lambda frame: None}))
+        client = _client(mock_logger, fake)
+        task = asyncio.create_task(client.run())
+        await client.wait_connected(timeout=2)
+        with pytest.raises(Exception, match="read returned no value"):
+            await client.read(56, 1, 0x0008, 0x4000)
+        await client.close()
+        task.cancel()
+    run(scenario())
+
+
+def test_a_path_keyed_null_is_still_a_device_null(mock_logger):
+    async def scenario():
+        fake = FakeWebSocket(responder=scripted_responder(
+            {protocol.CMD_READ_ATTR: lambda frame: {"1/8/16384": None}}))
+        client = _client(mock_logger, fake)
+        task = asyncio.create_task(client.run())
+        await client.wait_connected(timeout=2)
+        assert await client.read(56, 1, 0x0008, 0x4000) is None
+        await client.close()
+        task.cancel()
+    run(scenario())
+
+
+def _null_write_through_the_real_client(mock_logger, read_result):
+    import device_settings
+    from matter_handlers.settings import settings_for_type
+
+    level = next(s for s in settings_for_type("matterDimmer") if s.key == "startUpCurrentLevel")
+
+    async def scenario():
+        fake = FakeWebSocket(responder=scripted_responder({
+            protocol.CMD_WRITE_ATTR: lambda frame: [{"Status": 0}],
+            protocol.CMD_READ_ATTR: read_result}))
+        client = _client(mock_logger, fake)
+        task = asyncio.create_task(client.run())
+        await client.wait_connected(timeout=2)
+
+        async def no_sleep(_delay):
+            return None
+
+        out = await device_settings.apply_setting(
+            client, 56, 1, device_settings.PlannedWrite(level, level.null_state, 50), sleep=no_sleep)
+        await client.close()
+        task.cancel()
+        return out
+    return run(scenario())
+
+
+def test_a_read_that_returned_nothing_does_not_confirm_a_null_write(mock_logger):
+    ok, message = _null_write_through_the_real_client(mock_logger, lambda frame: None)
+    assert ok is False and "could not be confirmed" in message and "read returned no value" in message
+
+
+def test_a_path_keyed_null_confirms_a_null_write(mock_logger):
+    ok, _message = _null_write_through_the_real_client(mock_logger, lambda frame: {"1/8/16384": None})
+    assert ok is True

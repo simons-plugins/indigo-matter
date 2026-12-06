@@ -59,6 +59,14 @@ SHARE_WINDOW_RPC_TIMEOUT = 45.0
 FABRIC_LABEL_TIMEOUT = 5.0
 
 
+def _same_path(key: str, path: str) -> bool:
+    """Do two ``endpoint/cluster/attribute`` strings name the same attribute (decimal or 0x)?"""
+    try:
+        return Protocol.parse_attr_key(key) == Protocol.parse_attr_key(path)
+    except (TypeError, ValueError):
+        return False
+
+
 class MatterClient(WsJsonClient):
     """A reconnecting matter-server WebSocket client."""
 
@@ -241,6 +249,12 @@ class MatterClient(WsJsonClient):
             {protocol.ARG_NODE_ID: node_id, "attribute_path": path},
             timeout=timeout,
         )
+        if result is None:
+            # A success frame with no ``result`` (or ``result: null``) is no answer at all. A DEVICE
+            # null arrives path-keyed (``{path: None}``) and unwraps to None below; a bare None must
+            # never reach a caller as if the device had said "null" (#441: verify_write reads a null
+            # read-back as proof that a null write landed).
+            raise RuntimeError(f"read returned no value for node {node_id} attribute {path}")
         return self._unwrap_attribute(result, path)
 
     @staticmethod
@@ -261,7 +275,9 @@ class MatterClient(WsJsonClient):
         coding against it shipped a hold-time field that never appeared.) So: the
         exact path wins; failing that, a lone key that looks like an attribute
         path (matter-server has formatted these differently across versions)
-        wins; anything else is returned untouched, on the grounds that a server
+        wins, but only if it names the SAME (endpoint, cluster, attribute) as the one
+        asked for (a lone key for some other attribute is data, not an answer);
+        anything else is returned untouched, on the grounds that a server
         which starts replying with the bare value should keep working here.
         """
         if not isinstance(result, dict):
@@ -270,7 +286,7 @@ class MatterClient(WsJsonClient):
             return result[path]
         if len(result) == 1:
             (only_key, only_value), = result.items()
-            if isinstance(only_key, str) and only_key.count("/") == 2:
+            if isinstance(only_key, str) and only_key.count("/") == 2 and _same_path(only_key, path):
                 return only_value
         return result
 

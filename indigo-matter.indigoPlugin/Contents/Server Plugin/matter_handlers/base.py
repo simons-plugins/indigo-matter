@@ -233,6 +233,13 @@ class ClusterHandler(ABC):
     #: ``flags_null_as_unknown``). Writable-setting states are never listed (ADR-0020).
     unknown_on_null: dict = {}
 
+    def unrepresentable_setting(self, indigo_dev: Any, attribute_id: int, value: Any) -> Any:
+        """The writable setting whose non-null report *value* cannot be shown as a state, else None.
+
+        Default: none. A handler that writes setting states overrides it (``LevelControlHandler``).
+        """
+        return None
+
     def null_scope_keys(self, attribute_id: int) -> tuple:
         """The state keys this handler declares for a null *attribute_id*, whether or not the
         device has them. Non-empty means "in scope for showing unknown"."""
