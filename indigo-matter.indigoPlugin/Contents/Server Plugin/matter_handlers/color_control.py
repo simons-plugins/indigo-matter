@@ -287,7 +287,10 @@ class ColorControlHandler(LevelControlHandler):
         # One single-key call per channel, clearErrorState=False BY KEYWORD: the batch
         # updateStatesOnServer always clears the device's error flag, and an echo of what
         # the user asked for is no evidence the device is reachable (issue #390).
+        held = getattr(indigo_dev, "states", None) or {}
         for key, value in states.items():
+            if key not in held:
+                continue  # a channel this lamp never claimed (#445): Indigo has no such state
             try:
                 updater(key, value=value, clearErrorState=False)
             except Exception as exc:  # pylint: disable=broad-except
@@ -333,9 +336,11 @@ class ColorControlHandler(LevelControlHandler):
         # Matter colour lights have no separate white channel — white mode IS
         # colour-temperature mode, and intensity is LevelControl — so the W
         # slider becomes CT(current/requested temperature) + MoveToLevelWithOnOff.
+        if (white_temp or white_level is not None and not rgb_requested) \
+                and not claimed.get("SupportsWhiteTemperature"):
+            # Checked before either white branch: a temperature sent WITH an RGB value takes the second.
+            return self._refuse_unclaimed(indigo_dev, "white temperature")
         if (white_temp or white_level is not None) and not rgb_requested:
-            if not claimed.get("SupportsWhiteTemperature"):
-                return self._refuse_unclaimed(indigo_dev, "white temperature")
             kelvin = float(white_temp) if white_temp else float(
                 states.get("whiteTemperature", 0) or 2700
             )

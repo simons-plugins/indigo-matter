@@ -322,7 +322,9 @@ def test_a_real_reachable_transition_still_writes_and_keeps_the_error(ds, indigo
 def _color(states=None):
     props = {"nodeId": "9", "endpointId": "1", "SupportsColor": True, "SupportsRGB": True,
              "SupportsWhite": True, "SupportsWhiteTemperature": True}   # as color_control creates it
-    return FakeDev(9, "RGB", "matterColorDimmer", props, states)
+    # a full-colour lamp holds every channel; the echo skips any it lacks (#445)
+    return FakeDev(9, "RGB", "matterColorDimmer", props,
+                   {"redLevel": 0, "greenLevel": 0, "blueLevel": 0, "whiteLevel": 0, **(states or {})})
 
 
 def _set_white(dev, mock_indigo_base):

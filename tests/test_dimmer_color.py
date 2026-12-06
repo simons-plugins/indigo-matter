@@ -322,7 +322,9 @@ def test_black_rgb_maps_to_white_point():
 def _color_dev(states=None):
     from unittest.mock import MagicMock
     dev = SimpleNamespace(pluginProps=dict(_FULL_COLOUR),
-                          states=states or {})
+                          # a full-colour lamp holds every channel; the echo skips any it lacks (#445)
+                          states={"redLevel": 0, "greenLevel": 0, "blueLevel": 0, "whiteLevel": 0,
+                                  **(states or {})})
     dev.updateStateOnServer = MagicMock()   # the single-key call: it can keep the error flag (#390)
     return dev
 

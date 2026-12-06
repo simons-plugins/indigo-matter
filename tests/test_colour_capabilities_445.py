@@ -240,3 +240,41 @@ def test_hue_report_on_a_lamp_without_rgb_states_writes_nothing():
     assert ColorControlHandler().on_attribute_update(plain, 0x0000, 85) == {}
     assert ColorControlHandler().on_attribute_update(
         SimpleNamespace(states={"colorX": 0, "colorY": 0}), 0x0003, 30000) == {"colorX": 30000, "colorY": 0}
+
+
+def test_white_temperature_sent_together_with_rgb_is_still_refused_without_ct(mock_indigo_base, caplog):
+    """The combined request takes a different branch from the white-only one (review of #446)."""
+    for dev in (dev_with(SupportsColor=True, SupportsRGB=True), dev_with()):
+        with caplog.at_level(logging.WARNING, logger="Plugin"):
+            result = set_colour(dev, mock_indigo_base, whiteTemperature=2700, redLevel=50)
+        assert isinstance(result, NothingSentLogged)
+    assert 'does not report white temperature' in caplog.text
+
+
+class _EchoDev(SimpleNamespace):
+    """A device that, like Indigo, rejects a write to a state it does not have."""
+
+    def updateStateOnServer(self, key, value=None, clearErrorState=True):  # noqa: N802,N803
+        if key not in self.states:
+            self.rejected.append(key)
+            raise ValueError(f"state {key} is not declared")
+        self.states[key] = value
+
+
+def _echo_dev(states, **props):
+    return _EchoDev(name="Lamp", id=1, rejected=[], states=dict(states),
+                    pluginProps={"nodeId": "9", "endpointId": "1", **props})
+
+
+def test_the_echo_never_writes_a_colour_channel_the_lamp_does_not_have(mock_indigo_base):
+    """A CT-only lamp has no RGB channels and a colour-only lamp no whiteLevel: the optimistic
+    echo must skip them rather than be refused by Indigo on every command."""
+    ct_only = _echo_dev({"whiteLevel": 0, "whiteTemperature": 2700},
+                        SupportsColor=True, SupportsWhite=True, SupportsWhiteTemperature=True)
+    assert not isinstance(set_colour(ct_only, mock_indigo_base, whiteTemperature=3000, whiteLevel=40),
+                          NothingSentLogged)
+    assert ct_only.rejected == [] and ct_only.states["whiteLevel"] == 40
+
+    colour_only = _echo_dev({"redLevel": 0, "greenLevel": 0, "blueLevel": 0}, SupportsColor=True, SupportsRGB=True)
+    assert not isinstance(set_colour(colour_only, mock_indigo_base, redLevel=100), NothingSentLogged)
+    assert colour_only.rejected == []
