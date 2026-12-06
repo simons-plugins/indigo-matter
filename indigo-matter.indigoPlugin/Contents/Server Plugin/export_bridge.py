@@ -2147,10 +2147,14 @@ class ExportBridge:
         try:
             outcome = handler.dispatch(command.command, command.args, dev, entry.options)
         except Exception as exc:  # pylint: disable=broad-except
+            # With a commandId the controller is answered "failed" (the result below), so it does
+            # not still show the state it asked for; without one it was told "done" already.
+            aftermath = ("The controller (for example Apple Home) is being told the command failed; "
+                         "nothing further is needed." if command.command_id else
+                         "The ecosystem still shows the state it asked for; pushing the real one back.")
             self._logger.error(
-                "Matter bridge: %r failed for device %s (%s) with args %r — %s. The ecosystem "
-                "still shows the state it asked for; pushing the real one back.",
-                command.command, device_id, entry.role, command.args, exc)
+                "Matter bridge: %r failed for device %s (%s) with args %r — %s. %s",
+                command.command, device_id, entry.role, command.args, exc, aftermath)
             self._logger.exception(exc)
             self._correct(handler, dev, device_id, entry.options)
             return False, REASON_DISPATCH_FAILED

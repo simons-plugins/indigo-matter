@@ -3,6 +3,30 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.44.0 — Bridge node 0.19.3: a lock or unlock Indigo could not carry out now shows as failed in the Home app (#426)
+
+**To get this, update the plugin and then run "Install/update the Matter bridge" (Plugins > Matter).** Updating the
+plugin alone does not change the bridge: the change is in bridge node 0.19.3, which this release now installs in
+place of 0.19.2. Until you run the menu item, the plugin logs that the running bridge node is older than this
+release expects, and lock commands behave as before.
+
+- Once both are updated, a lock or unlock from a controller such as Apple Home that Indigo could not carry out now
+  shows as failed in the controller instead of succeeded (#426, ADR-0023). The bridge waits up to 8 seconds for the
+  plugin's answer. The plugin asks the bridge for permission just before it calls Indigo; the bridge refuses if
+  more than 5 seconds have passed or it has already given up, and then the command is not run.
+- The limits: the 5-second check happens when permission is granted, so a command delayed after that, or one
+  already running in Indigo when the 8 seconds pass, can still start or complete after the controller shows a
+  failure. The lock's own state is the truth. "Carried out" means the call to Indigo returned; it does not confirm
+  the bolt moved.
+- Only locks are affected. Other device types answer as before.
+- Tested on a real gate lock from Apple Home on 2026-12-06: a normal lock and unlock worked; a forced failure showed
+  "No Response" in Home within a second and the gate did not move. Apple Home was seen to wait at least 10 seconds
+  for a lock command, longer than the bridge's 8. Not tested with Alexa or Google.
+- One log line is clearer: when a command fails and the controller has been told so, the Indigo log now says that,
+  instead of saying the controller still shows the state it asked for.
+
+The 2026.43.2 entry below said this was "not in use yet". That no longer applies from this release.
+
 ## 2026.43.2 — A lock or unlock Indigo could not carry out will show as failed in the Home app (#426), not in use yet
 
 - Once bridge node 0.19.3 is installed (see below), a lock or unlock from a controller such as Apple Home will no
