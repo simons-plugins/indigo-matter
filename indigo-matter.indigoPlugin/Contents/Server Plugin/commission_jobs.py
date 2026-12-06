@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable, Optional
 
-from matter_client import COMMISSION_TIMEOUT
+from matter_client import ATTRIBUTE_TIMEOUT, COMMISSION_TIMEOUT
 from matter_handlers.basic_information import ATTR_NODE_LABEL, CLUSTER_BASIC_INFORMATION
 from matter_handlers.settings import ATTR_ATTRIBUTE_LIST, implements
 from matter_model import node_id_to_str  # noqa: F401 - canonical home; re-exported for callers
@@ -745,6 +745,18 @@ class CommissionJobs:
         the device's own AttributeList lists NodeLabel (ADR-0003), and never overwrites a
         name another Matter app already set (NodeLabel is one value shared by every fabric).
         """
+        try:
+            await self._write_node_label_checked(job, node_id, raw_node)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: a fault in the checks themselves (a malformed node payload, say).
+            # This runs as its own task whose result nobody reads, so without this the
+            # fault would vanish; the commission has succeeded either way.
+            self.logger.warning(
+                'The name for "%s" (node %s) was not written to the device: the check before '
+                "the write failed (%s: %s). Indigo's own device name is unaffected.",
+                job.suggested_name, node_id_to_str(node_id), type(exc).__name__, _exc_message(exc))
+
+    async def _write_node_label_checked(self, job: Job, node_id: Any, raw_node: Any) -> None:
         who = f'"{job.suggested_name}" (node {node_id_to_str(node_id)})'
         node_int = _node_int(node_id)
         if node_int is None:
@@ -766,8 +778,15 @@ class CommissionJobs:
                 "commission job %s: NodeLabel write skipped, the device does not list NodeLabel "
                 "(or its AttributeList is unknown).", job.job_id)
             return
-        _, existing = _cached_attr(raw_node, 0, CLUSTER_BASIC_INFORMATION, ATTR_NODE_LABEL)
-        existing = existing.strip() if isinstance(existing, str) else ""
+        found, existing = _cached_attr(raw_node, 0, CLUSTER_BASIC_INFORMATION, ATTR_NODE_LABEL)
+        if not found or not isinstance(existing, str):
+            # Not knowing the current label is not the same as it being empty: NodeLabel is
+            # shared by every fabric, so writing blind could replace a name another app set.
+            self.logger.debug(
+                "commission job %s: NodeLabel write skipped, the device's current NodeLabel is "
+                "not in the interview data, so it is not known to be empty.", job.job_id)
+            return
+        existing = existing.strip()
         if existing == label:
             self.logger.debug("commission job %s: NodeLabel already %r, nothing to write.", job.job_id, label)
             return
@@ -777,9 +796,19 @@ class CommissionJobs:
                 "left it alone. Indigo's own device name is unaffected.", who, existing)
             return
         try:
+            # The attribute timeout, not write()'s 5 s default: a sleepy Thread device can
+            # take longer than that to wake, and this task holds nothing up by waiting.
             result = await self.matter.write(
-                MatterWrite(node_int, 0, CLUSTER_BASIC_INFORMATION, ATTR_NODE_LABEL, label))
+                MatterWrite(node_int, 0, CLUSTER_BASIC_INFORMATION, ATTR_NODE_LABEL, label),
+                timeout=ATTRIBUTE_TIMEOUT)
             outcome, detail = classify_write_result(result)
+        except (asyncio.TimeoutError, TimeoutError):
+            # No answer is not a refusal: the write may still land when the device wakes.
+            self.logger.warning(
+                "It is not known whether %s took the name (no answer within %d seconds). Other "
+                "Matter apps may show the device's model name; Indigo's own device name is "
+                "unaffected.", who, int(ATTRIBUTE_TIMEOUT))
+            return
         except Exception as exc:  # pylint: disable=broad-except
             # Absorbing: the commission already succeeded and the job is terminal. A timeout,
             # ProtocolError or anything else here only costs the name on the device, which

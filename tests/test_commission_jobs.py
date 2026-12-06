@@ -2009,7 +2009,14 @@ _ATTR_LIST_WITH_LABEL = [0, 1, 2, 3, 4, 5, 6, 7, 0xFFFB]
 _ATTR_LIST_NO_LABEL = [0, 1, 2, 3, 4, 6, 7, 0xFFFB]
 
 
-def _label_node(attribute_list=_ATTR_LIST_WITH_LABEL, label=None, with_list=True):
+def _with_label_value(value):
+    node = _label_node()
+    node["attributes"]["0/40/5"] = value
+    return node
+
+
+def _label_node(attribute_list=_ATTR_LIST_WITH_LABEL, label="", with_list=True):
+    """A node whose NodeLabel is empty by default (what a fresh device reports); None = absent."""
     attrs = {}
     if with_list:
         attrs["0/40/65531"] = attribute_list
@@ -2027,9 +2034,13 @@ class WritingMatter(FakeMatter):
         self._answer = [{"Path": {}, "Status": 0}] if answer is None else answer
         self._error = error
         self._forbid = forbid
+        # Set BEFORE raising: _write_node_label absorbs Exception, so the raise alone
+        # would only surface as a WARNING.
+        self.forbidden_hit = False
 
     async def write(self, write, timeout=5.0):
         if self._forbid:
+            self.forbidden_hit = True
             raise AssertionError(f"unexpected NodeLabel write: {write}")
         self.writes.append(write)
         if self._error is not None:
@@ -2080,6 +2091,40 @@ def test_node_label_written_on_late_join_reconcile(mock_logger):
         await asyncio.sleep(0.05)
         assert final["status"] == "success"
         assert [(w.node_id, w.cluster, w.attribute, w.value) for w in matter.writes] == [(7, 0x28, 5, "Late Plug")]
+    asyncio.run(scenario())
+
+
+def test_late_join_label_write_is_its_own_task_and_a_scheduler_fault_is_absorbed(mock_logger):
+    """The reconcile path, like _run_job: the write is scheduled, never awaited inline,
+    and a scheduler fault there cannot turn the recovered job back into a failure."""
+    async def scenario():
+        class TimeoutWriting(WritingMatter):
+            async def commission_with_code(self, code, **_kwargs):
+                raise TimeoutError
+
+        for fault in (None, ValueError("scheduler bug")):
+            mock_logger.reset_mock()
+            scheduled = []
+
+            def schedule(coro, fault=fault, scheduled=scheduled):
+                scheduled.append(coro.__name__)
+                if fault is not None and coro.__name__ == "_write_node_label":
+                    raise fault
+                return asyncio.ensure_future(coro)
+
+            matter = TimeoutWriting(node_id=7, node=_label_node(), forbid=fault is not None)
+            jobs = _jobs(matter, mock_logger, schedule=schedule)
+            _, body = jobs.create_job({"setupCode": "12345678901", "suggestedName": "Late Plug"})
+            await _await_terminal(jobs, body["jobId"])()
+            assert jobs.reconcile_node_added({"node_id": 7, **_label_node()}) == body["jobId"]
+            final = await _await_terminal(jobs, body["jobId"])()
+            await asyncio.sleep(0.05)
+            assert final["status"] == "success"
+            assert scheduled.count("_write_node_label") == 1
+            assert not matter.forbidden_hit
+            mock_logger.exception.assert_not_called()
+            for task in asyncio.all_tasks() - {asyncio.current_task()}:
+                task.cancel()
     asyncio.run(scenario())
 
 
@@ -2149,10 +2194,67 @@ def test_failed_write_warns_and_leaves_the_job_untouched(mock_logger):
         matter = WritingMatter(node=_label_node(), error=asyncio.TimeoutError())
         jobs, body, final = await _commission_and_settle(matter, mock_logger)
         assert final["status"] == "success"
-        assert final["result"]["primaryDeviceId"] == 111 and final["error"] if False else True
+        assert final["result"]["primaryDeviceId"] == 111
+        assert "not known" in str(mock_logger.warning.call_args)
         assert "error" not in final
         warned = str(mock_logger.warning.call_args)
         assert "Office Fan" in warned and "model name" in warned
+    asyncio.run(scenario())
+
+
+def test_write_uses_the_attribute_timeout_not_the_five_second_default(mock_logger):
+    """A sleepy Thread device can take ~10 s to wake; 5 s would warn about a healthy one."""
+    async def scenario():
+        matter = WritingMatter(node=_label_node(label=""))
+        seen = {}
+
+        async def write(w, timeout=5.0):
+            seen["timeout"] = timeout
+            return [{"Path": {}, "Status": 0}]
+        matter.write = write
+        await _commission_and_settle(matter, mock_logger)
+        assert seen["timeout"] == commission_jobs.ATTRIBUTE_TIMEOUT == 30.0
+    asyncio.run(scenario())
+
+
+def test_non_timeout_write_failure_says_could_not(mock_logger):
+    async def scenario():
+        matter = WritingMatter(node=_label_node(label=""), error=RuntimeError("socket closed"))
+        _, _, final = await _commission_and_settle(matter, mock_logger)
+        assert final["status"] == "success"
+        warned = str(mock_logger.warning.call_args)
+        assert "Could not write" in warned and "socket closed" in warned
+    asyncio.run(scenario())
+
+
+def test_unknown_current_label_is_not_treated_as_empty(mock_logger):
+    """AttributeList lists NodeLabel but its value is not in the interview data: writing
+    blind could replace a name another fabric set."""
+    async def scenario():
+        for node in (_label_node(label=None), _with_label_value(17), _with_label_value(None)):
+            matter = WritingMatter(node=node, forbid=True)
+            _, _, final = await _commission_and_settle(matter, mock_logger)
+            assert final["status"] == "success"
+            assert not matter.forbidden_hit
+            mock_logger.warning.assert_not_called()
+    asyncio.run(scenario())
+
+
+def test_trailing_space_left_by_truncation_is_stripped(mock_logger):
+    async def scenario():
+        matter = WritingMatter(node=_label_node(label=""))
+        await _commission_and_settle(matter, mock_logger, name="a" * 30 + " " + "€")
+        assert matter.writes[0].value == "a" * 30
+    asyncio.run(scenario())
+
+
+def test_malformed_node_payload_is_warned_not_lost(mock_logger):
+    async def scenario():
+        matter = WritingMatter(node={"endpoints": {}, "attributes": ["not", "a", "dict"]}, forbid=True)
+        _, _, final = await _commission_and_settle(matter, mock_logger)
+        assert final["status"] == "success" and matter.removed == []
+        assert not matter.forbidden_hit
+        assert "was not written" in str(mock_logger.warning.call_args)
     asyncio.run(scenario())
 
 

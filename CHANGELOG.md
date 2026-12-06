@@ -12,8 +12,8 @@ current version is `Info.plist`'s `PluginVersion`.
   not changed.
 - A name another Matter app has already set on the device is never overwritten; the plugin logs that it left it
   alone. Names longer than 32 bytes are shortened (the log line says so).
-- If the device does not support a name, or the write fails or is refused, the plugin logs a warning and the
-  commission still succeeds.
+- If the write fails or is refused, the plugin logs a warning and the commission still succeeds. A device that
+  does not list a name of its own, or whose current name could not be read, is skipped without a warning.
 - Not verified: whether iOS's Settings > General > Matter Accessories list reads this name.
 
 ## 2026.44.0 — Bridge node 0.19.3: a lock or unlock Indigo could not carry out now shows as failed in the Home app (#426)

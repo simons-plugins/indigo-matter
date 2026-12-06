@@ -119,7 +119,7 @@ Either way the plugin's join is identical: a setup code is a setup code, indisti
 |---|---|---|---|
 | `setupCode` | string | yes | Either `MT:...` QR payload or 11-digit numeric pairing code, as returned by Domio's `OpenCommissioningWindow`. |
 | `discriminator` | int | no | Matter discriminator. Accepted and stored with the job, but not currently used: the plugin does not read it or extract one from the setup code. |
-| `suggestedName` | string | yes | User-chosen friendly name. Applied to all created Indigo devices (with " (endpoint N)" suffix for multi-endpoint nodes). Also written once to the device's own NodeLabel after a successful commission, when the device allows it and carries no name yet (best-effort; a failed write never fails the job). |
+| `suggestedName` | string | yes | User-chosen friendly name. Applied to all created Indigo devices (with " (endpoint N)" suffix for multi-endpoint nodes). |
 | `suggestedRoom` | string | no | Indigo room name. Devices are placed here on creation. If the room doesn't exist, the plugin creates it. |
 | `domioNodeId` | string | no | Domio's nodeId for this device on its own fabric. Logged for correlation only. |
 | `expectedFabricSlots` | int | no | Hint from Domio (C3 only) that the device should still have at least N fabric slots free after this join. The plugin computes available slots as the interviewed node's Operational Credentials `SupportedFabrics − CommissionedFabrics` and logs a warning (job still succeeds) if that's fewer than N, or stays silent if the node's interview snapshot didn't expose those attributes. |
