@@ -1246,6 +1246,17 @@ def test_a_snapshot_with_an_implausible_value_flags_it_after_the_batch_never_mid
     assert dev.states[f"{TEMP_KEY}.ui"] == "unknown"
     assert not ds.setting_primed(dev.id, TEMP_KEY)
     assert (1, *TEMP_ATTR) not in ds._setting_readings[nid]
+    assert ds.setting_unrepresentable(dev.id, TEMP_KEY) == (0,)       # the restart path keeps what it said
+
+
+def test_a_write_that_got_no_answer_forgets_what_the_device_reported_before(ds, indigo_env):
+    """After such a write the lamp may hold the new value: "Device reports 0" would be a guess."""
+    nid, dev = _colour(ds, indigo_env)
+    _report(ds, nid, *TEMP_ATTR, 0)
+    assert ds.setting_unrepresentable(dev.id, TEMP_KEY) == (0,)
+    ds.mark_setting_unread(dev.id, TEMP_KEY)                          # what plugin.py does on no answer
+    assert ds.setting_unrepresentable(dev.id, TEMP_KEY) is None
+    assert not ds.setting_primed(dev.id, TEMP_KEY)
 
 
 def test_the_info_is_logged_once_per_device_and_attribute_and_repeats_go_to_debug(ds, indigo_env, mock_logger):

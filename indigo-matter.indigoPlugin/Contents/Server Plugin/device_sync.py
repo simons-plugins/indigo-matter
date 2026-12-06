@@ -2957,7 +2957,8 @@ class DeviceSync:
     def _drop_null(self, handler: Any, dev: Any, node_id: Any, endpoint: Any,
                    cluster: Any, attribute: Any, value: Any,
                    defer_flags: Optional[list] = None) -> bool:
-        """True when a null attribute value must not reach *handler* (#374).
+        """True when a null attribute value must not reach *handler* (#374), or a non-null one is a
+        writable setting's unrepresentable report (:meth:`_drop_unrepresentable`, #441).
 
         A null means "no value known": matter-server 1.5.0+ sends one when an
         attribute is removed from a node, and a nullable attribute can also be
@@ -3027,9 +3028,9 @@ class DeviceSync:
         """
         dev, setting = notice["dev"], notice["unrepresentable"]
         try:
-            with self._lock:
-                self._unrepresentable_raw[(int(dev.id), setting.key)] = notice["value"]
             self.mark_setting_unread(dev.id, setting.key)
+            with self._lock:           # after: mark_setting_unread forgets any earlier record
+                self._unrepresentable_raw[(int(dev.id), setting.key)] = notice["value"]
         except Exception as exc:  # pylint: disable=broad-except
             # Absorbing, like _flag_null_unknown: the drop stands, other states are untouched.
             self._warn_flag_failure(dev, exc)
@@ -4981,6 +4982,8 @@ class DeviceSync:
             dev = None
         with self._lock:
             self._settings_primed.discard((int(dev_id), key))
+            # What the device last reported is no longer what it may hold (a write went unanswered).
+            self._unrepresentable_raw.pop((int(dev_id), key), None)
             # And forget the cached reading: it is what a later deviceStartComm
             # would replay to re-vouch for the very value that was just doubted.
             if dev is not None:
