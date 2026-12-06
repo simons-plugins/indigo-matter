@@ -15,10 +15,13 @@ current version is `Info.plist`'s `PluginVersion`.
   you put a lamp back to "previous" after you have set a value.
 - White temperature is stored on the lamp in a different unit (mireds), so the value read back can differ from the
   one you typed by a few kelvin (for example 2700 K may show as 2703 K). That is rounding, not a failed change.
+- A lamp that reports a value the setting cannot hold (some ship with a white temperature of 0) now shows "unknown"
+  for that setting, keeps the stored value, and is treated as not read, so choosing "previous" afterwards really
+  writes it. One line in the Event Log says so per lamp and setting.
 - A change the device does not accept is reported as before: in the Event Log, and in the device's Settings Error
   state.
-- Not tested on a real lamp yet. It is also not verified that matter-server accepts a write of "no value". If it
-  does not, choosing "previous" will be reported as failed and the device is left unchanged.
+- Checked on an IKEA KAJPLATS through matter-server 1.6.1: a write of "no value" is accepted and reads back, for
+  both brightness and white temperature. The settings dialog itself has not been checked in Indigo yet.
 
 ## 2026.44.0 — Bridge node 0.19.3: a lock or unlock Indigo could not carry out now shows as failed in the Home app (#426)
 

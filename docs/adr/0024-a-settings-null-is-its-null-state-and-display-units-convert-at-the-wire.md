@@ -70,7 +70,9 @@ Chosen option: the first, because it extends the one mechanism #360 already buil
   A near or clamped number is a failure even when it displays the same (128 for 127 is 50% either way, and
   a level read-back of 300 must not clamp to a landed 100%), and the failure says the wire values when the
   displays coincide. A number outside the attribute's `wire_range` is not a value at all, and a report
-  outside it writes no state (a colour temperature of 0 mireds is not "0 K").
+  outside it writes no state (a colour temperature of 0 mireds is not "0 K"). Such a report also makes the setting
+  unread (`device_sync._drop_unrepresentable`): the state keeps its value and shows "unknown", and it is no longer
+  "read this run" nor held in the readings cache, so the dialog seeds "not read" and a later choice is a real write.
 * Bounds may come from a new strategy, `KelvinFromMiredLimits`, which reads the device's own
   `ColorTempPhysicalMinMireds` and `...MaxMireds` and converts them inward (ceil / floor) so every kelvin in
   range converts to a mired value inside the device's own range. Unlike `FromAttribute`, its limits are not

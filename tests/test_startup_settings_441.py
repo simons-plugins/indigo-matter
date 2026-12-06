@@ -1135,3 +1135,161 @@ def test_a_report_outside_the_attributes_wire_range_writes_no_state(handler, att
     for wire in junk:
         assert handler.on_attribute_update(dev, attribute, wire) == {}, wire
     assert handler.on_attribute_update(dev, attribute, 0 if attribute == 0x4000 else 1) != {}
+
+
+# ---------------------------------------------------------------------------
+# A report the state cannot hold: the setting stops counting as read (#441, ADR-0024)
+# ---------------------------------------------------------------------------
+
+TEMP_KEY, LEVEL_KEY = "startUpColorTemperature", "startUpCurrentLevel"
+TEMP_ATTR, LEVEL_ATTR = (0x0300, 0x4010), (0x0008, 0x4000)
+
+
+def _colour(ds, indigo_env, **node):
+    _i, devices = indigo_env
+    raw = _colour_node(**node)
+    ds.create_from_raw(raw, "Lamp")
+    dev = devices[ds.lookup(raw["node_id"], 1, COLOR)]
+    dev.pluginProps["createdTypeId"] = COLOR
+    return raw["node_id"], dev
+
+
+def _info(mock_logger):
+    return [c.args[0] % c.args[1:] for c in mock_logger.info.call_args_list
+            if "not a value this setting can hold" in c.args[0]]
+
+
+def _held(ds, dev, key):
+    """Everything the dialog and the planner would believe about *key* right now."""
+    return {"value": dev.states[key], "ui": dev.states.get(f"{key}.ui"), "primed": ds.setting_primed(dev.id, key)}
+
+
+def _assert_unread(ds, dev, nid, key, attr, was):
+    assert dev.states[key] == was                              # the stored value is kept
+    assert dev.states[f"{key}.ui"] == "unknown"
+    assert not ds.setting_primed(dev.id, key)
+    assert (1, *attr) not in ds._setting_readings[nid]
+
+
+def _next_dialog_plans_null(plugin_cls, ds, mock_logger, dev, mode_key, key):
+    """Open the dialog now, choose "previous", and return (seeded mode, planned writes)."""
+    stub = _stub(plugin_cls, ds, mock_logger)
+    values = _open(plugin_cls, stub, dev, COLOR)
+    seeded = values[mode_key]
+    seeds = seed_values(COLOR, values)
+    plans = planned_writes(COLOR, {**values, mode_key: MODE_PREVIOUS}, dict(dev.states), _limits(), _lists(), True,
+                           primed=lambda k: ds.setting_primed(dev.id, k), seeds=seeds)
+    return seeded, [(p.setting.key, p.value) for p in plans if p.setting.key == key]
+
+
+@pytest.mark.parametrize("junk", [0, 65280, 70000, -1])
+def test_an_implausible_temperature_after_a_good_reading_keeps_the_value_shows_unknown_and_unreads_it(
+        plugin_cls, ds, indigo_env, mock_logger, junk):
+    nid, dev = _colour(ds, indigo_env)
+    good = dev.states[TEMP_KEY]
+    assert ds.setting_primed(dev.id, TEMP_KEY)
+    _report(ds, nid, *TEMP_ATTR, junk)
+    _assert_unread(ds, dev, nid, TEMP_KEY, TEMP_ATTR, good)
+    seeded, plans = _next_dialog_plans_null(plugin_cls, ds, mock_logger, dev, "startUpColorTemperatureMode", TEMP_KEY)
+    assert seeded == MODE_UNREAD
+    assert plans == [(TEMP_KEY, 65535)]                        # "previous" is a real write, not "no change"
+
+
+@pytest.mark.parametrize("junk", ["abc", [1], {"0": 1}, float("inf")])
+def test_a_non_numeric_report_is_handled_the_same_way(plugin_cls, ds, indigo_env, mock_logger, junk):
+    nid, dev = _colour(ds, indigo_env)
+    good = dev.states[TEMP_KEY]
+    _report(ds, nid, *TEMP_ATTR, junk)
+    _assert_unread(ds, dev, nid, TEMP_KEY, TEMP_ATTR, good)
+    assert len(_info(mock_logger)) == 1
+    seeded, plans = _next_dialog_plans_null(plugin_cls, ds, mock_logger, dev, "startUpColorTemperatureMode", TEMP_KEY)
+    assert (seeded, plans) == (MODE_UNREAD, [(TEMP_KEY, 65535)])
+
+
+@pytest.mark.parametrize("junk", [255, 300, -5])
+def test_an_implausible_start_level_is_handled_the_same_way(plugin_cls, ds, indigo_env, mock_logger, junk):
+    nid, dev = _colour(ds, indigo_env)
+    good = dev.states[LEVEL_KEY]
+    _report(ds, nid, *LEVEL_ATTR, junk)
+    _assert_unread(ds, dev, nid, LEVEL_KEY, LEVEL_ATTR, good)
+    assert ds.setting_primed(dev.id, TEMP_KEY)                 # the sibling setting is untouched
+    seeded, plans = _next_dialog_plans_null(plugin_cls, ds, mock_logger, dev, "startUpCurrentLevelMode", LEVEL_KEY)
+    assert (seeded, plans) == (MODE_UNREAD, [(LEVEL_KEY, 255)])
+
+
+@pytest.mark.parametrize("recovery,expected,ui", [(250, 4000, "4000 K"), (None, 65535, "previous white temperature")])
+def test_a_later_plausible_or_null_report_restores_value_display_and_primed_status(
+        ds, indigo_env, recovery, expected, ui):
+    nid, dev = _colour(ds, indigo_env)
+    _report(ds, nid, *TEMP_ATTR, 0)
+    assert not ds.setting_primed(dev.id, TEMP_KEY)
+    _report(ds, nid, *TEMP_ATTR, recovery)
+    assert (dev.states[TEMP_KEY], dev.states[f"{TEMP_KEY}.ui"]) == (expected, ui)
+    assert ds.setting_primed(dev.id, TEMP_KEY)
+    assert (1, *TEMP_ATTR) in ds._setting_readings[nid]
+
+
+def test_a_snapshot_with_an_implausible_value_flags_it_after_the_batch_never_mid_loop(ds, indigo_env, monkeypatch):
+    calls = []
+    real = ds.apply_states
+
+    def spy(dev_id, kvlist, **kw):
+        calls.append([(kv["key"], kv.get("uiValue")) for kv in kvlist])
+        return real(dev_id, kvlist, **kw)
+
+    monkeypatch.setattr(ds, "apply_states", spy)
+    nid, dev = _colour(ds, indigo_env, level=127, temp=0)
+    flags = [i for i, c in enumerate(calls) if (TEMP_KEY, "unknown") in c]
+    batches = [i for i, c in enumerate(calls) if any(k == LEVEL_KEY for k, _ in c) and (TEMP_KEY, "unknown") not in c]
+    assert flags and batches and min(flags) > max(batches), calls
+    assert dev.states[LEVEL_KEY] == 50 and ds.setting_primed(dev.id, LEVEL_KEY)       # the batch still landed
+    assert dev.states[f"{TEMP_KEY}.ui"] == "unknown"
+    assert not ds.setting_primed(dev.id, TEMP_KEY)
+    assert (1, *TEMP_ATTR) not in ds._setting_readings[nid]
+
+
+def test_the_info_is_logged_once_per_device_and_attribute_and_repeats_go_to_debug(ds, indigo_env, mock_logger):
+    nid, dev = _colour(ds, indigo_env)
+    for _ in range(3):
+        _report(ds, nid, *TEMP_ATTR, 0)
+    info = _info(mock_logger)
+    assert len(info) == 1
+    assert all(word in info[0] for word in ("Lamp", "White temperature after a power cut", "reported 0"))
+    assert sum("not a value this setting can hold" in str(c) for c in mock_logger.debug.call_args_list) == 2
+    _report(ds, nid, *LEVEL_ATTR, 255)                          # a different attribute is its own first
+    assert len(_info(mock_logger)) == 2
+    assert "Brightness after a power cut" in _info(mock_logger)[1]
+
+
+def test_a_failure_to_mark_unknown_never_stops_a_sibling_states_write(ds, indigo_env, monkeypatch):
+    """Make it fatal: the temperature flag write raises. Neither the live report nor the snapshot
+    prime may lose the level (flagged, or with a real value) for it."""
+    real = ds.apply_states
+
+    def boom(dev_id, kvlist, **kw):
+        if any(kv["key"] == TEMP_KEY and kv.get("uiValue") == "unknown" for kv in kvlist):
+            raise RuntimeError("indigo refused")
+        return real(dev_id, kvlist, **kw)
+
+    monkeypatch.setattr(ds, "apply_states", boom)
+    nid, dev = _colour(ds, indigo_env, level=102, temp=0)      # snapshot: real level, bad temperature
+    assert dev.states[LEVEL_KEY] == 40 and ds.setting_primed(dev.id, LEVEL_KEY)
+    assert not ds.setting_primed(dev.id, TEMP_KEY)             # still un-read although the flag failed
+    _report(ds, nid, *LEVEL_ATTR, 255)                         # live: the sibling is flagged in spite of it
+    _report(ds, nid, *TEMP_ATTR, 0)
+    assert dev.states[f"{LEVEL_KEY}.ui"] == "unknown"
+    _report(ds, nid, *LEVEL_ATTR, 254)
+    assert dev.states[LEVEL_KEY] == 100
+
+
+def test_a_device_without_the_state_key_gets_no_write_and_no_log(ds, indigo_env, mock_logger, monkeypatch):
+    nid, dev = _colour(ds, indigo_env)
+    for key in (TEMP_KEY, f"{TEMP_KEY}.ui", LEVEL_KEY, f"{LEVEL_KEY}.ui"):
+        dev.states.pop(key, None)
+    monkeypatch.setattr(ds, "apply_states", _fatal)
+    primed_before = set(ds._settings_primed)
+    for attr, junk in ((TEMP_ATTR, 0), (LEVEL_ATTR, 255), (TEMP_ATTR, "abc")):
+        _report(ds, nid, *attr, junk)
+    assert _info(mock_logger) == []
+    assert not any("not a value this setting can hold" in str(c) for c in mock_logger.debug.call_args_list)
+    assert ds._settings_primed == primed_before

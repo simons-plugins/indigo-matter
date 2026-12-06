@@ -111,15 +111,39 @@ class LevelControlHandler(ClusterHandler):
         setting = self._SETTINGS_BY_ATTRIBUTE[attribute_id]
         if value is None:
             return {state_key: setting.null_state} if setting.null_state is not None else {}
+        number = self._wire_number(setting, value)
+        if number is None:
+            # Not a value this attribute can hold (a colour temperature of 0 mireds, a level of
+            # 255, or no number at all): converted, it would record a reading the device never
+            # made ("0 K", a clamped 100%). ``device_sync`` marks the setting unread (see
+            # ``unrepresentable_setting``), so the state is not left vouching for an older value.
+            return {}
+        return {state_key: setting.display_value(number)}
+
+    @staticmethod
+    def _wire_number(setting: Any, value: Any) -> Optional[int]:
+        """*value* as a wire integer the attribute can hold, else None."""
         try:
             number = int(value)
         except (TypeError, ValueError, OverflowError):
-            return {}
-        if not setting.wire_plausible(number):
-            # Not a value this attribute can hold (a colour temperature of 0 mireds, a level of
-            # 255): converted, it would record a reading the device never made ("0 K", a clamped 100%).
-            return {}
-        return {state_key: setting.display_value(number)}
+            return None
+        return number if setting.wire_plausible(number) else None
+
+    def unrepresentable_setting(self, indigo_dev: Any, attribute_id: int, value: Any) -> Any:
+        """The setting whose report *value* cannot be shown as a state, else None.
+
+        A non-null report that is no number, or a number outside the attribute's wire range
+        (a lamp that ships ``StartUpColorTemperatureMireds`` = 0). ``_setting_update`` writes
+        nothing for it, which alone would leave the OLD state and "read this run" status
+        vouching for a value the device no longer holds; ``device_sync`` uses this to
+        un-read the setting instead. None when the device lacks the state (nothing to mark).
+        """
+        if value is None or attribute_id not in self.SETTING_STATES:
+            return None
+        if self.SETTING_STATES[attribute_id] not in (getattr(indigo_dev, "states", {}) or {}):
+            return None
+        setting = self._SETTINGS_BY_ATTRIBUTE[attribute_id]
+        return setting if self._wire_number(setting, value) is None else None
 
     def format_kv(self, states: dict) -> list:
         """Attach the null state's display string ("previous brightness")."""
