@@ -611,17 +611,18 @@ describe("#426 late and duplicate results", () => {
             const client = await rig.attached(true);
             const wait = waitFor(rig.bridge);
             const commandId = await nextCommandId(client);
-            // In order on one socket: a slow request, the re-attach, and only then the plugin's result.
-            client.send({ message_id: mid(), command: "open_commissioning_window", args: { durationSeconds: 300 } });
+            // In order on one socket: the re-attach (handled while the wait is live), a slow request that holds
+            // everything behind it past the deadline, and only then the plugin's result.
             client.send(attachFrame(true));
+            client.send({ message_id: mid(), command: "open_commissioning_window", args: { durationSeconds: 300 } });
             client.send(result(commandId, true));
             const outcome = await wait.outcome;
             assert.equal(outcome.ok, false, "the wait should have ended at its deadline");
             // It is the deadline that failed it. Were the same-socket re-attach to fail waits, the reason would
             // be the re-attach's, and this test (which sends one) would catch it.
             assert.match((outcome as { message: string }).message, /did not answer in time/);
-            await client.next(); // open_commissioning_window
             await client.next(); // attach
+            await client.next(); // open_commissioning_window
             const late = (await client.next()) as { result?: unknown };
             assert.deepEqual(late.result, { accepted: false });
             assert.equal(rig.logged.filter(l => /reported success/.test(l)).length, 1, rig.logged.join("\n"));
