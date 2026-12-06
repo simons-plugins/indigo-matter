@@ -64,6 +64,13 @@ UNBUILDABLE = {
     # command. (It used to be `upsert_endpoint`, "unknown" only until the node
     # grew the handler, which made the fixture expire on its own.)
     "unknown_command": lambda request: request["command"] not in bridge_protocol.COMMANDS,
+    # #426 / ADR-0023, node half only: the plugin has no builder for these yet. The command_* lambdas are true
+    # only while that is so, so the plugin half fails here and drops them; the attach one does NOT expire on
+    # its own, so the plugin half must remove it by hand when build_attach grows `commandResults`.
+    "attach_command_results": lambda request: "commandResults" in request["args"],
+    **{name: (lambda request: request["command"] not in bridge_protocol.COMMANDS)
+       for name in ("command_begin_accepted", "command_begin_refused", "command_result_accepted",
+                    "command_result_failure_accepted", "command_result_refused")},
 }
 
 #: Endpoint specs that deliberately carry a role outside the §4.2 enum, to pin

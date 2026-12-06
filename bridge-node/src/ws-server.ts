@@ -7,10 +7,17 @@
  * live Matter stack.
  */
 
+import { randomBytes } from "node:crypto";
+
 import { WebSocketServer, type WebSocket } from "ws";
 
 import {
     type BridgeFacade,
+    COMMAND_BEGIN_WINDOW_MS,
+    COMMAND_RESULT_TIMEOUT_MS,
+    type CommandEventData,
+    type CommandOutcome,
+    type CommandWait,
     describeError,
     describeErrorWithStack,
     endpointMapInvalidDetails,
@@ -47,7 +54,51 @@ export interface BridgeWsServerOptions {
     log?: (message: string) => void;
     /** Overridable so the §2 timeout is testable without a 10s wait. */
     unattachedTimeoutMs?: number;
+    /** #426 — how long a lock invoke waits for `command_result`. Injectable so tests do not sleep 8 s. */
+    commandResultTimeoutMs?: number;
+    /** #426 — the `command_begin` permission window. Injectable for the same reason. */
+    commandBeginWindowMs?: number;
+    /** #426 — the node's clock for the permission window. Injectable so "handled late" is testable. */
+    now?: () => number;
 }
+
+/**
+ * #426 / ADR-0023 — mints the `commandId` of a lock `command` event: a value drawn at random when the generator
+ * is created (once per node process) followed by a counter, so an id one process issued is never issued again
+ * by a later one. A plugin holding a command queued before a node restart cannot then be granted the permission
+ * of a different command the new node happens to be waiting for.
+ */
+export class CommandIdGenerator {
+    readonly #prefix = randomBytes(8).toString("hex");
+    #counter = 0;
+
+    next(): string {
+        this.#counter += 1;
+        return `${this.#prefix}-${this.#counter}`;
+    }
+}
+
+/** One lock invoke the node is holding open on a socket (#426). */
+interface PendingCommand {
+    readonly commandId: string;
+    /** For log lines. */
+    readonly label: string;
+    /** On the node's clock, when the event was written. */
+    readonly writtenAt: number;
+    beginAccepted: boolean;
+    readonly timer: NodeJS.Timeout;
+    /** Idempotent: the first call wins. */
+    end(outcome: CommandOutcome): void;
+}
+
+/** What is remembered of a wait that ended, so a late `command_result` can be answered and, if it matters, logged. */
+interface EndedCommand {
+    readonly socket: WebSocket;
+    readonly failed: boolean;
+}
+
+/** Ended waits remembered; the oldest are forgotten past this. A late result is rare and arrives within seconds. */
+const ENDED_COMMANDS_KEPT = 256;
 
 interface ClientState {
     /**
@@ -57,6 +108,14 @@ interface ClientState {
      */
     afterResponse?: () => void;
     attached: boolean;
+    /**
+     * #426 — this socket's last `attach` said `commandResults: true`: it answers every `command` event that
+     * carries a `commandId`. Per socket, never per node: an old plugin attaching after a new one must not be
+     * made to wait for answers it cannot give.
+     */
+    commandResults: boolean;
+    /** #426 — lock invokes waiting on this socket, by `commandId`. */
+    waits: Map<string, PendingCommand>;
     unattachedTimer?: NodeJS.Timeout;
     /**
      * Tail of this socket's handler chain. §1 promises frames are processed in
@@ -80,6 +139,8 @@ export class BridgeWsServer {
     readonly #clients = new Map<WebSocket, ClientState>();
     readonly #handlers = new Map<string, CommandHandler>();
     readonly #log: (message: string) => void;
+    readonly #commandIds = new CommandIdGenerator();
+    readonly #ended = new Map<string, EndedCommand>();
 
     constructor(private readonly options: BridgeWsServerOptions) {
         this.#log = options.log ?? console.log;
@@ -110,8 +171,10 @@ export class BridgeWsServer {
             return {};
         });
         this.#handlers.set("rebuild_endpoint_map", async () => this.options.bridge.rebuildEndpointMap());
+        this.#handlers.set("command_begin", async (args, socket, state) => this.handleCommandBegin(args, socket, state));
+        this.#handlers.set("command_result", async (args, socket, state) => this.handleCommandResult(args, socket, state));
         options.bridge.onWindowClosed(reason => this.sendEvent(EventName.windowClosed, { reason }));
-        options.bridge.onCommand(data => this.sendEvent(EventName.command, data));
+        options.bridge.onCommand((data, awaitResult) => this.sendCommand(data, awaitResult === true));
         options.bridge.onDriftDetected(drift => this.sendEvent(EventName.driftDetected, { drift }));
         options.bridge.onFabricsChanged((fabrics, change) =>
             this.sendEvent(EventName.fabricsChanged, { fabrics, change }),
@@ -147,6 +210,123 @@ export class BridgeWsServer {
         return this.send(socket, frame);
     }
 
+    /**
+     * The `command` sink. Without `awaitResult`, or for a socket that did not attach with `commandResults`,
+     * this is exactly {@link sendEvent}: no `commandId`, no wait (ADR-0023). Otherwise the event carries a
+     * `commandId` and the wait starts when the frame is written, returned for the invoke to hold open.
+     * Whether to wait is decided from the socket the event is written to, in this one step.
+     */
+    private sendCommand(data: CommandEventData, awaitResult: boolean): boolean | CommandWait {
+        const socket = this.#attached;
+        const state = socket === undefined ? undefined : this.#clients.get(socket);
+        if (!awaitResult || socket === undefined || state === undefined || !state.commandResults) {
+            return this.sendEvent(EventName.command, data);
+        }
+        const commandId = this.#commandIds.next();
+        if (!this.send(socket, { event: EventName.command, data: { ...data, commandId } })) {
+            return false;
+        }
+        const timeoutMs = this.options.commandResultTimeoutMs ?? COMMAND_RESULT_TIMEOUT_MS;
+        const label = `${data.command} for device ${data.indigoDeviceId}`;
+        let settle: (outcome: CommandOutcome) => void = () => {};
+        const outcome = new Promise<CommandOutcome>(resolve => {
+            settle = resolve;
+        });
+        const pending: PendingCommand = {
+            commandId,
+            label,
+            writtenAt: this.now(),
+            beginAccepted: false,
+            timer: setTimeout(() => {
+                this.#log(`The plugin did not answer ${label} (command ${commandId}) within ${timeoutMs}ms; the controller is told it failed`);
+                pending.end({ ok: false, message: "the Indigo plugin did not answer in time" });
+            }, timeoutMs),
+            end: result => {
+                if (state.waits.get(commandId) !== pending) {
+                    return;
+                }
+                state.waits.delete(commandId);
+                clearTimeout(pending.timer);
+                this.#ended.set(commandId, { socket, failed: !result.ok });
+                if (this.#ended.size > ENDED_COMMANDS_KEPT) {
+                    const oldest = this.#ended.keys().next();
+                    if (oldest.done !== true) {
+                        this.#ended.delete(oldest.value);
+                    }
+                }
+                settle(result);
+            },
+        };
+        pending.timer.unref?.();
+        state.waits.set(commandId, pending);
+        return {
+            outcome,
+            cancel: reason => pending.end({ ok: false, message: reason }),
+        };
+    }
+
+    private now(): number {
+        return (this.options.now ?? Date.now)();
+    }
+
+    /** #426 — fail every wait held on a socket that is no longer the attached client, or is going away. */
+    private failWaits(state: ClientState, reason: string): void {
+        for (const pending of [...state.waits.values()]) {
+            this.#log(`Failing ${pending.label} (command ${pending.commandId}): ${reason}`);
+            pending.end({ ok: false, message: reason });
+        }
+    }
+
+    private async handleCommandBegin(
+        args: Record<string, unknown>,
+        _socket: WebSocket,
+        state: ClientState,
+    ): Promise<unknown> {
+        const commandId = parseCommandId(args.commandId);
+        const pending = state.waits.get(commandId);
+        // Judged now, when this frame's turn comes: a begin that queued behind slower frames is not excused.
+        const windowMs = this.options.commandBeginWindowMs ?? COMMAND_BEGIN_WINDOW_MS;
+        if (pending === undefined || pending.beginAccepted || this.now() - pending.writtenAt > windowMs) {
+            return { accepted: false };
+        }
+        pending.beginAccepted = true;
+        return { accepted: true };
+    }
+
+    private async handleCommandResult(
+        args: Record<string, unknown>,
+        socket: WebSocket,
+        state: ClientState,
+    ): Promise<unknown> {
+        const commandId = parseCommandId(args.commandId);
+        if (typeof args.ok !== "boolean") {
+            throw new ProtocolError(ErrorCode.malformedArgs, "ok must be a boolean");
+        }
+        if (args.reason !== undefined && typeof args.reason !== "string") {
+            throw new ProtocolError(ErrorCode.malformedArgs, "reason must be a string");
+        }
+        const pending = state.waits.get(commandId);
+        if (pending === undefined) {
+            // Not an error response: the wait ended (or never was this socket's) and the plugin is told so.
+            const ended = this.#ended.get(commandId);
+            if (ended !== undefined && ended.socket === socket && ended.failed && args.ok) {
+                // Deliberately says nothing about when the Indigo call completed: the node cannot know.
+                this.#log(
+                    `The plugin reported success for command ${commandId} after the controller had been told "failed"`,
+                );
+            }
+            return { accepted: false };
+        }
+        if (args.ok) {
+            pending.end({ ok: true });
+        } else {
+            const reason = typeof args.reason === "string" && args.reason !== "" ? args.reason : "no reason given";
+            this.#log(`The plugin could not carry out ${pending.label} (command ${commandId}): ${reason}`);
+            pending.end({ ok: false, message: `the Indigo plugin could not carry it out (${reason})` });
+        }
+        return { accepted: true };
+    }
+
     /** Bind and start accepting connections. Resolves once listening. */
     async listen(): Promise<void> {
         await new Promise<void>((resolve, reject) => {
@@ -177,6 +357,7 @@ export class BridgeWsServer {
         this.#wss = undefined;
         for (const [socket, state] of this.#clients) {
             clearTimeout(state.unattachedTimer);
+            this.failWaits(state, "the bridge node is shutting down");
             // `terminate`, not `close`: a graceful close waits for the peer's
             // close frame, and shutdown must not be held hostage by a plugin
             // that is itself mid-crash. `wss.close()` below then resolves.
@@ -190,7 +371,7 @@ export class BridgeWsServer {
     }
 
     private onConnection(socket: WebSocket): void {
-        const state: ClientState = { attached: false, pending: Promise.resolve() };
+        const state: ClientState = { attached: false, commandResults: false, waits: new Map(), pending: Promise.resolve() };
         this.#clients.set(socket, state);
 
         // Before the handshake send: `ws` throws an unhandled 'error' event if a
@@ -264,6 +445,7 @@ export class BridgeWsServer {
         });
         socket.on("close", () => {
             clearTimeout(state.unattachedTimer);
+            this.failWaits(state, "the plugin's connection closed");
             this.#clients.delete(socket);
             if (this.#attached === socket) {
                 this.#attached = undefined;
@@ -389,6 +571,9 @@ export class BridgeWsServer {
         // rejected.
         const endpoints = parseEndpointSpecs(args.endpoints);
         const replaceAll = parseReplaceAll(args.intent);
+        if (args.commandResults !== undefined && typeof args.commandResults !== "boolean") {
+            throw new ProtocolError(ErrorCode.malformedArgs, "commandResults must be a boolean");
+        }
 
         // §2: exactly one attached client; a new attach supersedes the incumbent,
         // which is how we recover from a half-open socket left by a plugin crash.
@@ -399,10 +584,15 @@ export class BridgeWsServer {
             const incumbentState = this.#clients.get(incumbent);
             if (incumbentState !== undefined) {
                 incumbentState.attached = false;
+                // #426: it is no longer the client a controller's lock command is waiting on.
+                this.failWaits(incumbentState, "another client attached and superseded the plugin's connection");
             }
         }
 
         state.attached = true;
+        // #426: stored with this socket's state BEFORE the reconcile below starts, so a lock command
+        // that arrives while the reconcile runs is already judged by what this client said.
+        state.commandResults = args.commandResults === true;
         clearTimeout(state.unattachedTimer);
         state.unattachedTimer = undefined;
         this.#attached = socket;
@@ -493,4 +683,12 @@ export class BridgeWsServer {
             return false;
         }
     }
+}
+
+/** #426 — a `commandId` argument: a non-empty string. */
+function parseCommandId(value: unknown): string {
+    if (typeof value !== "string" || value === "") {
+        throw new ProtocolError(ErrorCode.malformedArgs, "commandId must be a non-empty string");
+    }
+    return value;
 }

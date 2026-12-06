@@ -66,7 +66,7 @@ import {
 import { type BridgedIdentity, hasWiredPowerSource, isSupportedRole } from "./endpoints.js";
 import {
     type BridgeFacade,
-    type CommandEventData,
+    type CommandListener,
     type CommissioningWindowResult,
     describeError,
     describeErrorWithStack,
@@ -262,7 +262,7 @@ const COMMISSIONABLE_CHECK_MS = 60_000;
 export class BridgeNode implements BridgeFacade {
     #server?: ServerNode;
     #registry?: EndpointRegistry;
-    #command?: (data: CommandEventData) => void | boolean;
+    #command?: CommandListener;
     #driftListener?: (drift: DriftEntry[]) => void;
     #fabricsListener?: (fabrics: FabricInfo[], change: string) => void;
     #commissionedListener?: () => void;
@@ -494,12 +494,12 @@ export class BridgeNode implements BridgeFacade {
             log: message => this.log(message),
             // #423: with no listener registered the command reaches nobody. Say so (`false`) rather than
             // `undefined`, which `emitCommand` reads as "handed on" and answers a lock invoke with success.
-            emit: data => {
+            emit: (data, awaitResult) => {
                 if (this.#command === undefined) {
                     this.log(`Dropping command event for device ${data.indigoDeviceId} (${data.command}): no command listener is registered (protocol server not constructed)`);
                     return false;
                 }
-                return this.#command(data);
+                return this.#command(data, awaitResult);
             },
             // #203 — markers live in their own `countdowns.json`, deliberately NOT in the
             // endpoint map (the identity witness), and a failed recovery goes out through `warnings`.
@@ -1916,7 +1916,7 @@ export class BridgeNode implements BridgeFacade {
     }
 
     /** §5: the sink for `command`. One listener, last registration wins. */
-    onCommand(listener: (data: CommandEventData) => void | boolean): void {
+    onCommand(listener: CommandListener): void {
         this.#command = listener;
     }
 

@@ -29,7 +29,7 @@ import {
 } from "./endpoints.js";
 import {
     COUNTDOWN_LOST_REASON,
-    type CommandEventData,
+    type CommandListener,
     STATE_NOT_APPLIED_PHRASE,
     describeError,
     describeErrorWithStack,
@@ -164,7 +164,7 @@ export interface EndpointRegistryOptions {
     /** The aggregator every bridged child is added to. */
     aggregator: Endpoint;
     /** Sink for §5 `command` events. `false` = delivered to nobody (#423); see `endpoints.ts` `emitCommand`. */
-    emit: (data: CommandEventData) => void | boolean;
+    emit: CommandListener;
     log?: (message: string) => void;
     /**
      * The identity fields every child's Bridged Device Basic Information carries

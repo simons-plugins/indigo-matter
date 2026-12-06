@@ -304,9 +304,18 @@ Declares the client and delivers the desired endpoint set in one shot.
 {"command": "attach", "args": {
   "protocolVersion": 2,
   "pluginVersion": "2026.8.1",
-  "endpoints": [ <EndpointSpec>, … ]
+  "endpoints": [ <EndpointSpec>, … ],
+  "commandResults": true
 }}
 ```
+
+`commandResults` is optional (issue #426, ADR-0023; additive, `protocolVersion` stays 2). A client that
+sends `true` promises to answer every `command` event that carries a `commandId` (§5) with `command_begin`
+and `command_result` (§3.12, §3.13). The node stores the flag with that socket's state before it starts
+the reconcile, so a lock command that arrives while the reconcile runs is already judged by it. It belongs
+to the socket, not to the node: a client that omits it, or sends `false`, is never sent a `commandId` and
+is never waited on, even if another client attached with it earlier. A client sends it on every `attach`,
+including a re-attach on a live socket. Anything other than a boolean is `malformed_args`.
 
 Result: `<StatusReport>` (§4.3). The node reconciles its live endpoint set
 against `endpoints` — creating, updating and removing as needed — so a fresh
@@ -663,6 +672,56 @@ rather than refused (§7) and would otherwise be overwritten with no copy at all
 The name is timestamped for the same reason `identity.json.unreadable-<stamp>`
 is: a fixed name means the second quarantine silently destroys the first, and
 the first is the one nearest the original truth.
+
+### 3.12 `command_begin`
+
+Sent by a client that attached with `commandResults: true` (§3.1), immediately before it runs a lock
+command that carried a `commandId` (§5). It asks the node's permission to run it.
+
+```json
+{"command": "command_begin", "args": {"commandId": "<str>"}}
+```
+
+Result: `{"accepted": <bool>}`. `true` only when all of these hold:
+
+- the node is still waiting for that id on **this** socket;
+- no more than **5 seconds** have passed on the node's own clock between the moment it wrote the `command`
+  event and the moment it **handles** this `command_begin` (not the moment the frame was received: frames
+  are handled in receipt order, so a begin that queued behind slower requests is judged when its turn
+  comes);
+- the node has not already accepted a `command_begin` for that id.
+
+Anything else is `{"accepted": false}`: an ordinary result, not an error response. The client treats every
+answer other than `accepted: true` as a refusal, including an error response such as `not_attached` from a
+socket that has been superseded, and then does not run the command. A missing or empty `commandId` is
+`malformed_args`. The node is the only party that knows whether the controller is still being made to wait,
+so it alone decides whether the command may still run.
+
+### 3.13 `command_result`
+
+Sent by a client that attached with `commandResults: true` once it knows the outcome of a lock command that
+carried a `commandId`. A client answers every such command, including the ones it did not run.
+
+```json
+{"command": "command_result", "args": {"commandId": "<str>", "ok": <bool>, "reason": "<str, optional>"}}
+```
+
+Result: `{"accepted": <bool>}`. `true` when the node was still waiting for that id on this socket, `false`
+when it was not: the wait already ended (timed out, answered, the socket was superseded, the endpoint went),
+the id is unknown, or it was issued on another socket. `false` is not an error response. `commandId` must be a
+non-empty string, `ok` a boolean and `reason`, if present, a string; anything else is `malformed_args`.
+
+What the node does with an accepted result (the controller's `LockDoor`/`UnlockDoor` invoke is held open
+until then, §5):
+
+- `ok: true`: the invoke succeeds. `lockState` is **not** moved by this; only `set_state` (§3.4) moves it.
+- `ok: false`: the invoke fails with the Matter `Failure` status, and the node logs one line carrying
+  `reason`.
+
+A result that arrives after the wait ended is answered `accepted: false`. If the wait ended in failure and
+the late result says `ok: true`, the node logs one line saying the plugin reported success after the
+controller had been told "failed"; it does not say when the Indigo call completed, which it cannot know. A
+second result for an invoke that already succeeded is not logged that way.
 
 ## 4. Shapes
 
@@ -1379,7 +1438,7 @@ is present and unreadable is a different matter and still refuses (§1.1).
 
 | Event | `data` | Meaning |
 |---|---|---|
-| `command` | `{"indigoDeviceId", "command", "args"}` | Ecosystem-originated action; names and args exactly as enumerated per role in §4.2 |
+| `command` | `{"indigoDeviceId", "command", "args"}`, plus `"commandId"` on a lock `lock`/`unlock` (see below) | Ecosystem-originated action; names and args exactly as enumerated per role in §4.2 |
 | `fabrics_changed` | `{"fabrics": […], "change": "added"\|"deleted"\|"updated"}` | Pairing/unpairing activity, including the changes §3.9/§3.10 cause themselves. `fabrics` is the set *after* the change |
 | `commissioned` / `decommissioned` | `{}` | The fabric count went zero → non-zero / non-zero → zero. Transitions, not repeats: a second ecosystem pairing raises `fabrics_changed` only |
 | `window_closed` | `{"reason": "expired"\|"commissioned"}` | The enhanced commissioning window ended |
@@ -1398,9 +1457,36 @@ is not changed; for roles where the controller writes an attribute (thermostat s
 written value stays until the next `attach` pushes the truth back. For
 `doorLock` it also **fails the controller's `LockDoor`/`UnlockDoor`** (the controller receives a Matter
 `Failure` status); every other role is dropped and the controller is
-told success, and the next `attach` pushes the truth back. There is still no frame by which the node
-learns that an attached plugin failed to act on a command, so a lock command that reached the plugin is
-answered as success whatever the plugin then does; `lockState` moves only on the plugin's `set_state`.
+told success, and the next `attach` pushes the truth back.
+
+**A lock command is answered only after the plugin reports its outcome (issue #426, ADR-0023; additive,
+`protocolVersion` stays 2).** For a `doorLock` `lock` or `unlock`, and only when the socket the event is
+written to attached with `commandResults: true` (§3.1), the event's `data` also carries
+`"commandId": "<opaque string>"`. The id begins with a random value chosen when the node process starts,
+followed by a counter, so an id one node process issued is never issued again by a later one; a client must
+treat it as opaque. The node holds the controller's invoke open from the moment it writes the event and
+waits for the client's `command_result` (§3.13); the client first asks `command_begin` (§3.12). Two lock
+commands for one endpoint may be in flight at once, each with its own id. The wait ends:
+
+- on an accepted `command_result`: `ok: true` succeeds the invoke, `ok: false` fails it with the Matter
+  `Failure` status;
+- after **8 seconds** with no result: `Failure`, and one log line says the plugin did not answer;
+- at once, with `Failure`, when the socket the event went out on stops being the attached client (it closed,
+  or another client attached and superseded it), the endpoint is removed or recreated, or the node is shutting
+  down.
+
+The 8 seconds and the 5-second `command_begin` window (§3.12) are both measured on the node, and are named
+constants in the node (`COMMAND_RESULT_TIMEOUT_MS`, `COMMAND_BEGIN_WINDOW_MS`). A client that did not send
+`commandResults: true` gets exactly the behaviour described above and below: no `commandId`, no wait, and a
+`command` answered as soon as the frame is written. A new client with an old node gets no `commandId` and so
+sends no result; an old client with a new node is never waited on.
+
+`ok: true` means only that the client's Indigo call returned without raising. It says nothing about the
+owning plugin, the radio or the bolt, and `lockState` still moves only on the plugin's `set_state` (§3.4). The
+node does not wait for other roles: they keep the answer-as-soon-as-written behaviour, and a `command`
+that no client was attached for stays failed immediately for a lock, as the paragraph above says. For a
+client that did not ask for results, a lock command that reached the plugin is still answered as success
+whatever the plugin then does.
 
 **`UnlockWithTimeout` is refused.** The lock lists Matter command 3 (UnlockWithTimeout) as accepted, but the
 bridge cannot make the plugin relock the door after a timeout. The node therefore fails that invoke
@@ -1473,6 +1559,12 @@ files** under `tests/fixtures/bridge_protocol/`, consumed by both the Python
 suite and the TypeScript node's protocol tests — a deliberate departure from
 `test_golden_real.py`'s inline-dict pattern, which a TS suite cannot import.
 A frame change that only updates one side fails that side's suite.
+
+The lock-command-result frames (issue #426) are `attach_command_results` (an `attach` with
+`commandResults: true`), `command_lock_with_command_id` (the `command` event a node writes to such a socket;
+the id in the file is an example of the shape, not a value to match), and both answers of each new request:
+`command_begin_accepted`, `command_begin_refused`, `command_result_accepted`,
+`command_result_failure_accepted` (an `ok: false` with a `reason`) and `command_result_refused`.
 
 The `failedEndpoints` family (issue #379) is covered by `attach_with_failed_endpoint` (three
 specs, one `create` failure, with its prefixed `warnings` line) and `get_status_failed_endpoints`

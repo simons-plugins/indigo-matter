@@ -3,6 +3,14 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.43.2 — Bridge node side of "tell the controller when a lock command failed" (#426), not in use yet
+
+- Nothing changes for you with this release. The bridge node (0.19.3, in the source) can now hold a lock or unlock from
+  Apple Home open until the plugin says whether it handed the command to Indigo, and fail it if the plugin says no, says
+  nothing in 8 seconds, or goes away. It is not published, the plugin is not told to install it, and the plugin does not
+  yet send the answers the node would wait for, so a lock command is still answered the way it is today. The plugin half
+  and the release come later (ADR-0023).
+
 ## 2026.43.1 — Design record for lock commands (no behaviour change)
 
 - Docs only: ADR-0023 (accepted) sets out how a lock or unlock from a controller will be answered only after the
