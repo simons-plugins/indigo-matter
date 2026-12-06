@@ -3,6 +3,23 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.46.0 — Brightness and white temperature after a power cut, and "Previous" is now a real choice (#441, #360)
+
+- Two new settings in the Edit Device Settings dialog of a Matter dimmer or colour light: **Brightness after power
+  cut** (dimmers and colour lights) and **White temp after power cut** (colour lights). Each is a menu with two
+  choices: "Previous brightness" / "Previous white temperature", or "A set brightness" / "A set white temperature",
+  which shows a box to type the value in. Brightness is a percentage from 1 to 100. White temperature is in kelvin,
+  within the range the lamp itself reports. A lamp that does not offer the setting does not show it.
+- "Previous state" is now a real choice for **After a power cut** (on, off, toggle) on relays, dimmers and colour
+  lights. Until now it was shown when the device held it but could not be chosen (#360). All three settings now let
+  you put a lamp back to "previous" after you have set a value.
+- White temperature is stored on the lamp in a different unit (mireds), so the value read back can differ from the
+  one you typed by a few kelvin (for example 2700 K may show as 2703 K). That is rounding, not a failed change.
+- A change the device does not accept is reported as before: in the Event Log, and in the device's Settings Error
+  state.
+- Not tested on a real lamp yet. It is also not verified that matter-server accepts a write of "no value". If it
+  does not, choosing "previous" will be reported as failed and the device is left unchanged.
+
 ## 2026.44.0 — Bridge node 0.19.3: a lock or unlock Indigo could not carry out now shows as failed in the Home app (#426)
 
 **To get this, update the plugin and then run "Install/update the Matter bridge" (Plugins > Matter).** Updating the

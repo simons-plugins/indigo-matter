@@ -38,6 +38,7 @@ from matter_handlers.settings import (
     DeviceSetting,
     coerce_value,
     implements,
+    is_null_intent,
     settings_for_type,
     verify_write,
 )
@@ -50,6 +51,8 @@ __all__ = [
     "validate_settings", "planned_writes", "apply_setting",
     "RemovedStateLog", "PrimedLookup", "picker_rows", "edited_settings", "matches_seed", "candidate_edits", "NO_ATTRIBUTE_LIST_REASON",
     "UNREAD_OPTION_ID", "UNREAD_OPTION_LABEL",
+    "MODE_UNREAD", "MODE_PREVIOUS", "MODE_VALUE", "BLANK_VALUE", "TYPED_NULL",
+    "mode_field", "mode_rows", "with_logical_values", "seed_values",
 ]
 
 #: Marker values for the ``hasX`` hidden ConfigUI fields that drive
@@ -94,11 +97,13 @@ def picker_rows(offer: "OfferedSetting", primed: Optional[PrimedLookup],
       landed since - the field's own value must always be one of its rows): the
       "not read yet (leave unchanged)" row leads;
     * read and holding the setting's null state (#360, "previous state"): that row
-      leads, because it cannot be chosen but the seeded value must match a row;
+      leads, because the seeded value must match a row;
     * read and holding 0/1/2: neither.
 
-    Never both: a null is a device reading, so an unread setting is not "null". Both
-    special rows mean "leave alone". None for a setting that is not a picker.
+    For a ``null_writable`` picker (#441) the null row is a real choice and is ALWAYS
+    listed (``option_rows``), after the unread row when there is one. The unread row and a
+    held null never both lead: a null is a device reading, so an unread setting is not
+    "null". None for a setting that is not a picker.
     """
     seeded_unread = str(current or "").strip() == UNREAD_OPTION_ID
     unread = not _is_primed(primed, offer.setting) or seeded_unread
@@ -108,6 +113,93 @@ def picker_rows(offer: "OfferedSetting", primed: Optional[PrimedLookup],
     if unread:
         return [(UNREAD_OPTION_ID, UNREAD_OPTION_LABEL), *rows]
     return rows
+
+
+#: The three values of a numeric ``null_writable`` setting's ``<key>Mode`` menu (#441).
+#: ``visibleBindingValue`` is a CONTAINS match, and the typed field binds to "value": none
+#: of these is a substring of another, so a hidden/other mode can never show it.
+MODE_UNREAD = UNREAD_OPTION_ID
+MODE_PREVIOUS = "previous"
+MODE_VALUE = "value"
+
+#: What a submitted setting becomes when it cannot be a number at all (never a valid
+#: setting value, so :func:`coerce_value` refuses both). Seen only by validation, which
+#: names the real problem for each.
+BLANK_VALUE = "blank"        # mode "a set value" with nothing typed
+TYPED_NULL = "typed null"    # mode "a set value" with the null encoding typed (e.g. 255)
+
+
+def mode_field(setting: DeviceSetting) -> str:
+    """The ConfigUI id of a numeric ``null_writable`` setting's Mode menu (``<key>Mode``)."""
+    return f"{setting.key}Mode"
+
+
+def mode_rows(offer: "OfferedSetting", primed: Optional[PrimedLookup],
+              current: Any = None) -> list:
+    """The Mode menu's rows: [unread,] previous, a set value.
+
+    The unread row leads while the setting has not been read this run, or when the dialog
+    was seeded with it (the field's own value must always be one of its rows), as for a
+    picker (:func:`picker_rows`).
+    """
+    setting = offer.setting
+    rows = [(MODE_PREVIOUS, setting.null_label), (MODE_VALUE, setting.value_label)]
+    if not _is_primed(primed, setting) or str(current or "").strip() == MODE_UNREAD:
+        rows.insert(0, (MODE_UNREAD, UNREAD_OPTION_LABEL))
+    return rows
+
+
+def _logical(setting: DeviceSetting, values: dict) -> dict:
+    """*values* with a Mode-bearing setting's (mode, text) folded into ONE logical value.
+
+    The Mode menu and the typed field are a dialog artefact; everything downstream
+    (editing, seeds, validation, planning) sees a single string in ``values[key]``:
+
+    * mode unread / blank / unrecognised → ``"unread"`` (leave alone);
+    * mode previous → ``str(null_state)`` (the typed text is ignored: it is hidden);
+    * mode "a set value" → the typed text, or :data:`BLANK_VALUE` when nothing is typed,
+      or :data:`TYPED_NULL` when the null encoding was typed (a typed 255 is never "previous").
+
+    No Mode in *values* (a setting without one, or a caller that has none) → unchanged.
+    Idempotent. The caller's mapping is never modified.
+    """
+    key = mode_field(setting)
+    if not setting.has_mode or key not in values:
+        return values
+    mode = str(values.get(key) if values.get(key) is not None else "").strip()
+    text = str(values.get(setting.key) if values.get(setting.key) is not None else "").strip()
+    if mode == MODE_PREVIOUS:
+        logical = str(setting.null_state)
+    elif mode == MODE_VALUE:
+        if not text:
+            logical = BLANK_VALUE
+        elif _as_int(text) is not None and _as_int(text) == setting.null_state:
+            logical = TYPED_NULL
+        else:
+            logical = text
+    else:
+        logical = MODE_UNREAD
+    out = dict(values)
+    out[setting.key] = logical
+    return out
+
+
+def with_logical_values(device_type_id: str, values: dict) -> dict:
+    """:func:`_logical` for every setting of the type (a new dict when anything changed)."""
+    out = values
+    for setting in settings_for_type(device_type_id):
+        out = _logical(setting, out)
+    return out
+
+
+def seed_values(device_type_id: str, values: dict) -> dict:
+    """What the dialog was seeded with, as logical values: ``{key: submitted-equivalent}``.
+
+    The seeds are compared with :func:`_is_seed` against the same logical form of what
+    is submitted, so a Mode-bearing setting is judged on what it MEANS.
+    """
+    logical = with_logical_values(device_type_id, values)
+    return {setting.key: logical.get(setting.key, "") for setting in settings_for_type(device_type_id)}
 
 
 @dataclass(frozen=True)
@@ -184,7 +276,10 @@ def offered_settings(device_type_id: str, limits: LimitsLookup,
             # still have the limits attribute as evidence, but spec-fixed bounds
             # resolve unconditionally, so "unknown" would silently become
             # "offer it to everything" — including the plugs that demonstrably
-            # do not implement it.
+            # do not implement it. KelvinFromMiredLimits is deliberately on this
+            # side (#441): the physical mired limits exist on EVERY colour-
+            # temperature light, so they say nothing about whether this one has
+            # StartUpColorTemperatureMireds.
             skip(setting, f"{NO_ATTRIBUTE_LIST_REASON} for cluster "
                           f"0x{setting.cluster:04X}, so there is no evidence it "
                           "implements this")
@@ -288,12 +383,26 @@ def config_ui_values(device_type_id: str, states: dict, limits: LimitsLookup,
         # saved props, so a field left unset here would carry a value saved by an
         # earlier dialog session straight into this Save - and into a write.
         out[setting.key] = ""
+        if setting.has_mode:
+            # Seeded to a mode that HIDES the typed field (it binds to "value"): a setting
+            # that is not offered, or unread, must never show a stray text box.
+            out[mode_field(setting)] = MODE_UNREAD
     out["hasAnySetting"] = MARKER_YES if offered else MARKER_NO
 
     for offer in offered:
         setting = offer.setting
         current = states.get(setting.key)
-        if _is_primed(primed, setting):
+        if setting.has_mode:
+            # "previous" or "a set value", seeded from the state: null_state is the
+            # device holding null; an unread (or unreadable) state leads with "not read".
+            number = _as_int(current)
+            if not _is_primed(primed, setting) or number is None:
+                out[mode_field(setting)], out[setting.key] = MODE_UNREAD, ""
+            elif number == setting.null_state:
+                out[mode_field(setting)], out[setting.key] = MODE_PREVIOUS, ""
+            else:
+                out[mode_field(setting)], out[setting.key] = MODE_VALUE, _seed_value(current)
+        elif _is_primed(primed, setting):
             # A menu's value must be a string to match its option ids; a text field
             # is a string either way. An unknown current value leaves the field
             # blank rather than inventing a plausible one.
@@ -352,13 +461,16 @@ def _is_editing(setting, values: dict) -> bool:
     """
     if setting.key not in values:
         return False
+    values = _logical(setting, values)
     text = str(values.get(setting.key, "")).strip()
-    # Blank and the "not read yet" row mean "leave alone"; so does the null row
-    # ("previous state", #360): it can never be written, so it is neither validated
-    # nor planned. Choosing a real value from it is a different string and IS a change.
+    # Blank and the "not read yet" row mean "leave alone". So does the null row of a
+    # setting whose null can only be SHOWN (#360): it can never be written, so it is
+    # neither validated nor planned. For a ``null_writable`` setting (#441) null is a
+    # real choice and IS an edit - whether it is a CHANGE is the seed's question.
     if is_leave_alone(text):
         return False
-    return not (setting.null_state is not None and text == str(setting.null_state))
+    return not (setting.null_state is not None and not setting.null_writable
+                and text == str(setting.null_state))
 
 
 def is_leave_alone(raw: Any) -> bool:
@@ -388,6 +500,7 @@ def validate_settings(device_type_id: str, values: dict, limits: LimitsLookup,
     Without a remembered seed the comparison falls back to the current state.
     """
     errors: dict = {}
+    values = with_logical_values(device_type_id, values)
     for offer in offered_settings(device_type_id, limits, attribute_list, device_known):
         setting = offer.setting
         if not _is_editing(setting, values):
@@ -397,6 +510,13 @@ def validate_settings(device_type_id: str, values: dict, limits: LimitsLookup,
         if (seeds is None or setting.key not in seeds) and states is not None \
                 and _is_primed(primed, setting) and _unchanged(
                     setting, values.get(setting.key), states.get(setting.key)):
+            continue
+        if values.get(setting.key) == BLANK_VALUE:
+            errors[setting.key] = f"Enter a value for {setting.label}."
+            continue
+        if values.get(setting.key) == TYPED_NULL:
+            errors[setting.key] = (f"{setting.label} must be between "
+                                   f"{offer.bounds.minimum} and {offer.bounds.maximum}{setting.unit}.")
             continue
         value, reason = coerce_value(setting, values.get(setting.key), offer.bounds)
         if value is None:
@@ -418,6 +538,7 @@ def planned_writes(device_type_id: str, values: dict, states: dict,
     dialog opened to read a value into a write.
     """
     planned: list[PlannedWrite] = []
+    values = with_logical_values(device_type_id, values)
     for offer in offered_settings(device_type_id, limits, attribute_list, device_known):
         setting = offer.setting
         if not _is_editing(setting, values):
@@ -452,7 +573,7 @@ def _is_seed(seeds: Optional[dict], setting: DeviceSetting, values: dict) -> boo
 
 def matches_seed(setting: DeviceSetting, values: dict, seeds: dict) -> bool:
     """Is the submitted field equal to *seeds*' value for it (numerically for numbers)?"""
-    return _is_seed(seeds, setting, values)
+    return _is_seed(seeds, setting, _logical(setting, values))
 
 
 def candidate_edits(device_type_id: str, values: dict, limits: LimitsLookup,
@@ -460,6 +581,7 @@ def candidate_edits(device_type_id: str, values: dict, limits: LimitsLookup,
     """Offered settings whose submitted field is not blank/leave-alone AND differs from the
     device's CURRENT state value (numerically for numbers): what MIGHT be an edit when no
     seed says what the dialog opened with."""
+    values = with_logical_values(device_type_id, values)
     return [offer.setting
             for offer in offered_settings(device_type_id, limits, attribute_list, device_known)
             if _is_editing(offer.setting, values)
@@ -475,6 +597,7 @@ def edited_settings(device_type_id: str, values: dict, limits: LimitsLookup,
     be called an edit - the dialog's starting values are unknown."""
     if seeds is None:
         return []
+    values = with_logical_values(device_type_id, values)
     return [offer.setting
             for offer in offered_settings(device_type_id, limits, attribute_list, device_known)
             if _is_editing(offer.setting, values) and not _is_seed(seeds, offer.setting, values)]
@@ -526,10 +649,18 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
     wording that says the outcome is unknown, rather than as a success — an
     unproven write reported as applied is the one outcome that makes the whole
     verification pointless.
+
+    **This is the one place display units meet the wire (#441).** ``plan.value`` is
+    in display units; it is sent as ``setting.wire_value(plan.value)`` (``to_wire``,
+    or ``None`` for a ``null_writable`` setting's null). The read-back is compared in
+    WIRE units (:func:`_observed_display`): a read-back equal to what was sent counts as
+    exactly ``plan.value``, so a lossy round trip (2700 K → 370 mireds → 2703 K) can never
+    make a landed write look like a mismatch. Everything after that - verification,
+    wording, ``on_observed``, the recorded cause - works in display units.
     """
     setting = plan.setting
     write = MatterWrite(int(node_id), int(endpoint), setting.cluster,
-                        setting.attribute, plan.value)
+                        setting.attribute, setting.wire_value(plan.value))
 
     # BOTH legs get the attribute timeout. The write used to fall through to
     # MatterClient.write's 5s default while only the read-back got 30s — on the
@@ -592,10 +723,12 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
     # Hand the caller what the device ACTUALLY holds, when it said anything
     # readable. On a mismatch this is the authoritative value, and recording it
     # is what stops the dialog re-seeding a value the device never adopted.
+    # From here on the read-back is in DISPLAY units (NO_ANSWER, None and junk unchanged).
+    read_back = _observed_display(plan, read_back)
     if on_observed is not None and read_back is not NO_ANSWER:
         try:
             on_observed(None if read_back is None else int(read_back))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass  # unreadable: verify_write below reports it; nothing to record
 
     ok, reason = verify_write(setting, plan.value, read_back, bounds)
@@ -614,7 +747,7 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
         return True, reason or f"{setting.label} is now {setting.value_text(plan.value, bounds)}."
     if on_cause is not None:
         on_cause(_short_cause(setting, plan.value, read_back, last_error, bounds, refusal))
-    if refusal is not None and _is_plain_mismatch(read_back, plan.value):
+    if refusal is not None and _is_plain_mismatch(read_back, plan.value, setting):
         # The write was ANSWERED with a refusal and the device still holds its old value
         # (issue #401). The read-back stays the authority on success; this only says what
         # the device answered.
@@ -624,7 +757,7 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
     elif refusal is not None:
         reason = f"{reason} The write itself was refused ({refusal})."
     if last_error is not None:
-        if _is_plain_mismatch(read_back, plan.value) and not isinstance(
+        if _is_plain_mismatch(read_back, plan.value, setting) and not isinstance(
                 last_error, (TimeoutError, asyncio.TimeoutError)):
             # The send FAILED (not merely timed out) AND the device still holds its
             # old value: that is a refusal, not firmware that acknowledges a write and ignores it.
@@ -662,17 +795,37 @@ def _refusal_detail(result: Any) -> tuple[Optional[str], Optional[str]]:
     return (detail if outcome == protocol.WRITE_REFUSED else None), None
 
 
+def _observed_display(plan: PlannedWrite, read_back: Any) -> Any:
+    """The read-back in DISPLAY units, judged in WIRE units (#441).
+
+    ``NO_ANSWER``, ``None`` (a null) and anything that is not a whole number pass through
+    unchanged (``verify_write`` words the last as "not a value"). A number equal to what
+    was SENT counts as exactly ``plan.value``; any other number is ``from_wire(number)``,
+    which is what the device really holds, shown in the dialog's units.
+    """
+    if read_back is NO_ANSWER or read_back is None:
+        return read_back
+    try:
+        wire = int(read_back)
+    except (TypeError, ValueError, OverflowError):
+        return read_back
+    if wire == plan.setting.wire_value(plan.value):
+        return plan.value
+    return plan.setting.display_value(wire)
+
+
 def _short_cause(setting: DeviceSetting, intended: int, read_back: Any, send_error: Any,
                  bounds: Optional[Bounds] = None, refusal: Optional[str] = None) -> str:
     """One short phrase for why a write failed, for the ``settingsError`` state.
 
-    No ``;`` (the state joins several failures with it) and no newlines.
+    ``read_back`` is in display units (:func:`_observed_display`). No ``;`` (the state
+    joins several failures with it) and no newlines.
     """
     if read_back is NO_ANSWER:
         cause = f"the device did not confirm {setting.value_text(intended, bounds)}"
     elif read_back is None:
         cause = f"the device answered with no value after {setting.value_text(intended, bounds)}"
-    elif _is_plain_mismatch(read_back, intended):
+    elif _is_plain_mismatch(read_back, intended, setting):
         if refusal is not None:
             cause = f"the device rejected {setting.value_text(intended, bounds)} ({refusal})"
         elif send_error is not None and not isinstance(send_error, (TimeoutError, asyncio.TimeoutError)):
@@ -681,19 +834,26 @@ def _short_cause(setting: DeviceSetting, intended: int, read_back: Any, send_err
             cause = f"the device ignored the change (still {setting.value_text(int(read_back), bounds)})"
     else:
         cause = f"the device answered with something unreadable after {setting.value_text(intended, bounds)}"
-    if refusal is not None and not _is_plain_mismatch(read_back, intended):
+    if refusal is not None and not _is_plain_mismatch(read_back, intended, setting):
         cause = f"{cause} (the write was refused: {refusal})"
     return cause.replace(";", ",").replace("\n", " ")
 
 
-def _is_plain_mismatch(read_back: Any, intended: int) -> bool:
-    """A readable, numeric read-back that differs from what was asked for."""
+def _is_plain_mismatch(read_back: Any, intended: int, setting: Optional[DeviceSetting] = None) -> bool:
+    """A readable, numeric read-back that differs from what was asked for.
+
+    Against a ``null_writable`` setting's null intent (#441) ANY number differs, even one
+    that happens to equal the encoding of null: a device holding a value did not take null.
+    """
     if read_back is NO_ANSWER or read_back is None:
         return False
     try:
-        return int(read_back) != intended
-    except (TypeError, ValueError):
+        number = int(read_back)
+    except (TypeError, ValueError, OverflowError):
         return False
+    if setting is not None and is_null_intent(setting, intended):
+        return True
+    return number != intended
 
 
 class RemovedStateLog:

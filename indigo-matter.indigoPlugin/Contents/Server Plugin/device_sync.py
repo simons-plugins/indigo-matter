@@ -50,7 +50,8 @@ from matter_handlers.boolean_state_config import (
     ATTR_SUPPORTED_SENSITIVITY_LEVELS,
     CLUSTER_BOOLEAN_STATE_CONFIG,
 )
-from matter_handlers.settings import ATTR_ATTRIBUTE_LIST, SETTINGS, implements, settings_for_type
+from matter_handlers.settings import (
+    ATTR_ATTRIBUTE_LIST, SETTINGS, implements, limit_attributes, settings_for_type)
 from matter_handlers.electrical import (
     ATTR_ACTIVE_ENDPOINTS,
     ATTR_AVAILABLE_ENDPOINTS,
@@ -3272,9 +3273,8 @@ class DeviceSync:
         """
         wanted = set()
         for setting in SETTINGS:
-            attribute = getattr(setting.bounds, "attribute", None)
-            if attribute is not None:
-                wanted.add((setting.cluster, int(attribute)))
+            for attribute in limit_attributes(setting.bounds):
+                wanted.add((setting.cluster, attribute))
         clusters = {s.cluster for s in SETTINGS}
         setting_pairs = {(s.cluster, s.attribute) for s in SETTINGS}
         node_id = int(node.node_id)
@@ -4772,7 +4772,11 @@ class DeviceSync:
                 for kv in kvlist:
                     setting = settings.get(kv.get("key"))
                     if setting is not None:
-                        readings[(endpoint_id, setting.cluster, setting.attribute)] = kv["value"]
+                        # The cache holds what the DEVICE said (wire units, None for null),
+                        # because a re-prime replays it through the handler, which converts
+                        # it to a state again (#441). The state value is in display units.
+                        readings[(endpoint_id, setting.cluster, setting.attribute)] = \
+                            setting.reading_for_state(kv["value"])
                 self._setting_readings = {**self._setting_readings, node_id: readings}
 
     def _with_setting_display(self, dev: Any, kvlist: list) -> list:
@@ -4835,10 +4839,10 @@ class DeviceSync:
             return kvlist
 
     def _setting_display(self, dev: Any, setting: Any, value: Any) -> str:
-        if not setting.is_choice:
-            return f"{value}{setting.unit}"
         if setting.null_state is not None and value == setting.null_state:
             return setting.null_ui
+        if not setting.is_choice:
+            return f"{value}{setting.unit}"
         try:
             props = dev.pluginProps
             bounds = setting.resolve_bounds(

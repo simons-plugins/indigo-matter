@@ -17,7 +17,10 @@ the machinery is written once.
 Adding a setting is therefore three steps, not two hundred lines:
 
 1. Declare a :class:`DeviceSetting` in :data:`SETTINGS` below.
-2. Add its field(s) to the owning device type's ConfigUI in ``Devices.xml``.
+2. Add its field(s) to the owning device type's ConfigUI in ``Devices.xml``. A
+   numeric setting that can also be null ("previous", ``null_writable``, #441)
+   takes TWO fields, ``<key>Mode`` (a menu) and ``<key>`` (the typed value), plus
+   the usual ``<key>Range`` hint.
 3. Declare a ``<State id="…">`` in the same type's ``<States>`` whose id is the
    setting's ``key``. Since #190 that correspondence is load-bearing rather than
    conventional: ``getDeviceStateList`` withdraws states BY SETTING KEY, so a
@@ -57,16 +60,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+from mired_units import kelvin_to_mireds, mireds_to_kelvin
+
 __all__ = [
     "Bounds", "DeviceSetting", "SETTINGS",
     "FromAttribute", "StaticRange", "EnumValues",
     "parse_limits_struct", "parse_level_count",
-    "settings_for_type", "coerce_value", "verify_write", "implements", "NO_ANSWER",
+    "settings_for_type", "coerce_value", "verify_write", "is_null_intent", "implements", "NO_ANSWER",
     "CLUSTER_OCCUPANCY_SENSING", "ATTR_HOLD_TIME", "ATTR_HOLD_TIME_LIMITS",
     "CLUSTER_ON_OFF", "ATTR_START_UP_ON_OFF", "ATTR_ON_TIME", "ATTR_OFF_WAIT_TIME",
     "ATTR_ATTRIBUTE_LIST",
     "CLUSTER_DOOR_LOCK", "ATTR_AUTO_RELOCK_TIME", "ATTR_WRONG_CODE_ENTRY_LIMIT",
     "ATTR_USER_CODE_TEMPORARY_DISABLE_TIME",
+    "CLUSTER_LEVEL_CONTROL", "ATTR_START_UP_CURRENT_LEVEL",
+    "CLUSTER_COLOR_CONTROL", "ATTR_START_UP_COLOR_TEMPERATURE_MIREDS",
+    "ATTR_COLOR_TEMP_PHYSICAL_MIN_MIREDS", "ATTR_COLOR_TEMP_PHYSICAL_MAX_MIREDS",
+    "KelvinFromMiredLimits", "limit_attributes", "pct_to_wire_level", "wire_level_to_pct",
 ]
 
 # OccupancySensing (0x0406) — HoldTime and its limits. Matter 1.4 (cluster
@@ -129,6 +138,43 @@ CLUSTER_DOOR_LOCK = 0x0101
 ATTR_AUTO_RELOCK_TIME = 0x0023
 ATTR_WRONG_CODE_ENTRY_LIMIT = 0x0030
 ATTR_USER_CODE_TEMPORARY_DISABLE_TIME = 0x0031
+
+# LevelControl (0x0008) StartUpCurrentLevel and ColorControl (0x0300)
+# StartUpColorTemperatureMireds (#441) — the lamp's power-restore companions to
+# StartUpOnOff. Both are NULLABLE and null means "restore the previous value".
+# Imported by value, like the constants above, so this module stays free of
+# handler imports (level_control and color_control import THIS module).
+#
+#   StartUpCurrentLevel (0x4000)  uint8 nullable. Spec: 0 is the "minimum level",
+#                                 1..254 a level, null = previous. The setting is
+#                                 shown as a percentage (1..100), see below.
+#   StartUpColorTemperatureMireds (0x4010)  uint16 nullable, constrained to the
+#                                 device's own ColorTempPhysicalMin/MaxMireds
+#                                 (0x400B / 0x400C). Shown in kelvin.
+CLUSTER_LEVEL_CONTROL = 0x0008
+ATTR_START_UP_CURRENT_LEVEL = 0x4000
+CLUSTER_COLOR_CONTROL = 0x0300
+ATTR_START_UP_COLOR_TEMPERATURE_MIREDS = 0x4010
+ATTR_COLOR_TEMP_PHYSICAL_MIN_MIREDS = 0x400B
+ATTR_COLOR_TEMP_PHYSICAL_MAX_MIREDS = 0x400C
+
+
+def pct_to_wire_level(pct: float) -> int:
+    """Percent 1..100 → LevelControl wire level 1..254, never 0 and never above 254.
+
+    The same arithmetic as ``level_control.pct_to_level`` (a pinned-equal test holds
+    them together; this module cannot import the handler), with 0 excluded: on the
+    wire a StartUpCurrentLevel of 0 is the spec's "minimum level", not "off".
+    """
+    return max(1, min(254, round(pct * 254 / 100)))
+
+
+def wire_level_to_pct(level: int) -> int:
+    """LevelControl wire level → percent 1..100. Wire 0 (the spec's "minimum
+    level") and the wire levels that round to 0% all read as 1%, because the
+    setting has no 0%: a lamp cannot be configured to come back dark."""
+    return max(1, min(100, round(level * 100 / 254)))
+
 
 #: AttributeList (0xFFFB) — the device's own list of the attribute ids it
 #: implements on a cluster. THE capability check: it is what the device says it
@@ -225,6 +271,75 @@ class StaticRange:
     def resolve(self, cluster: int, limits: Callable) -> Optional[Bounds]:
         """The spec's range — same for every conformant device, so no read."""
         return Bounds(self.minimum, self.maximum)
+
+
+@dataclass(frozen=True)
+class KelvinFromMiredLimits:
+    """Kelvin bounds derived from a device's own physical MIRED limits (#441).
+
+    The device states ``ColorTempPhysicalMinMireds`` and ``...MaxMireds``; the
+    setting is shown in kelvin, so the range is converted, and converted INWARD:
+    the smallest kelvin is ``ceil(1e6 / maxMireds)`` and the largest
+    ``floor(1e6 / minMireds)``, which guarantees that EVERY kelvin in the range
+    converts (``kelvin_to_mireds``) to a mired value inside the device's own
+    ``[min, max]``. Rounding outward would offer a value the device must reject.
+
+    Either limit missing, not a whole number, zero or negative, or min > max
+    resolves to None, which means "do not offer the setting" (the same rule as
+    :class:`FromAttribute`).
+
+    **Unlike** :class:`FromAttribute`, these limits are NOT evidence that the
+    device implements the setting: ColorTempPhysicalMin/MaxMireds exist on every
+    colour-temperature light, whether or not it has StartUpColorTemperatureMireds.
+    So ``device_settings.offered_settings`` withholds this strategy while the
+    AttributeList is unknown, exactly like a spec-fixed one (ADR-0003).
+    """
+
+    min_attribute: int
+    max_attribute: int
+
+    @property
+    def attributes(self) -> tuple:
+        """Both limits attributes, for the limits cache to keep."""
+        return (self.min_attribute, self.max_attribute)
+
+    def resolve(self, cluster: int, limits: Callable) -> Optional[Bounds]:
+        """Read both limits and convert them to a kelvin range."""
+        low = _mired_limit(limits(cluster, self.min_attribute))
+        high = _mired_limit(limits(cluster, self.max_attribute))
+        if low is None or high is None or low > high:
+            return None
+        kelvin_min = -(-1_000_000 // high)      # ceil
+        kelvin_max = 1_000_000 // low           # floor
+        if kelvin_min > kelvin_max:
+            return None
+        return Bounds(kelvin_min, kelvin_max)
+
+
+def _mired_limit(raw: Any) -> Optional[int]:
+    """A device-reported mired limit as a positive int, else None."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        number = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(raw, float) and raw != number:
+        return None
+    return number if number > 0 else None
+
+
+def limit_attributes(bounds: Any) -> tuple:
+    """Every device attribute a bounds strategy reads: what the limits cache must keep.
+
+    ``FromAttribute`` names one (``attribute``), :class:`KelvinFromMiredLimits`
+    two (``attributes``), the spec-fixed strategies none.
+    """
+    many = getattr(bounds, "attributes", None)
+    if many is not None:
+        return tuple(int(a) for a in many)
+    one = getattr(bounds, "attribute", None)
+    return () if one is None else (int(one),)
 
 
 @dataclass(frozen=True)
@@ -378,24 +493,69 @@ class DeviceSetting:
     #: StartUpOnOff null = "restore the previous state"): the state value that
     #: records a null reading, the dialog row label shown while the device holds
     #: it, and the state's display string. The value MUST lie outside the
-    #: bounds, so it can never validate into a write — null cannot be written
-    #: yet (#360). None = this setting records no null (a null reading is
-    #: ignored, as before).
+    #: bounds. A null READING is recorded as this value. With ``null_writable``
+    #: (#441) it is also the one out-of-bounds value a PLANNED write may carry,
+    #: meaning "write null"; ``device_settings.apply_setting`` is the single place
+    #: that turns it into a wire ``None`` (and a read-back ``None`` back into it).
+    #: Without ``null_writable`` it can never validate into a write. None = this
+    #: setting records no null (a null reading is ignored, as before).
     null_state: Optional[int] = None
     null_label: str = ""
     null_ui: str = ""
+    #: Null can be CHOSEN and written (#441, extends ADR-0002; #360 could only show it).
+    null_writable: bool = False
+    #: A numeric ``null_writable`` setting is shown as a menu (``<key>Mode``) plus a
+    #: typed value; this is the menu row for "a typed value" (e.g. "A set brightness").
+    value_label: str = ""
+    #: Display units → wire units and back, for a setting shown in other units than the
+    #: device stores (percent for a level, kelvin for mireds). None = identity. Bounds,
+    #: dialog values, seeds, planned values, states and log text are ALL display units;
+    #: conversion happens at exactly two places: ``device_settings.apply_setting`` (the
+    #: write and its verification) and a handler turning an attribute report into a state.
+    to_wire: Optional[Callable[[int], int]] = None
+    from_wire: Optional[Callable[[int], int]] = None
 
     def resolve_bounds(self, limits: Callable) -> Optional[Bounds]:
         """The permitted values for this setting on one device, or None."""
         return self.bounds.resolve(self.cluster, limits)
 
+    @property
+    def has_mode(self) -> bool:
+        """True for a NUMERIC setting whose null can be chosen: the dialog gives it a
+        ``<key>Mode`` menu ("previous" / "a set value") beside the typed value."""
+        return self.null_writable and not self.is_choice
+
+    def wire_value(self, display: Optional[int]) -> Optional[int]:
+        """The value to put on the wire for a display value: None for the null
+        encoding of a ``null_writable`` setting, else ``to_wire`` (identity by default)."""
+        if display is None:
+            return None
+        if self.null_writable and self.null_state is not None and display == self.null_state:
+            return None
+        return self.to_wire(display) if self.to_wire is not None else display
+
+    def display_value(self, wire: int) -> int:
+        """A wire value in display units (``from_wire``; identity by default)."""
+        return self.from_wire(wire) if self.from_wire is not None else wire
+
+    def reading_for_state(self, value: Any) -> Any:
+        """What the DEVICE reported, for a state value of this setting: ``None`` for the
+        null encoding, else the value in wire units. The inverse of what a handler does
+        with a report, used where a state value must go back into the readings cache."""
+        if self.null_state is not None and _as_state_int(value) == self.null_state:
+            return None
+        number = _as_state_int(value)
+        if number is None or self.to_wire is None:
+            return value
+        return self.to_wire(number)
+
     def option_rows(self, bounds: Bounds, current: Any = None) -> Optional[list]:
         """Picker rows, or None when this renders as a numeric field.
 
-        While the device holds null (``current == null_state``) one extra row
-        stands for it, first, so the seeded value always matches a row. It is
-        offered ONLY then: it cannot be written, so listing it otherwise would
-        offer a choice that does nothing.
+        For a ``null_writable`` picker the null row is ALWAYS listed, first (#441):
+        choosing it writes null. Otherwise (null can only be shown, #360) one extra row
+        stands for it only while the device holds null (``current == null_state``), so
+        the seeded value always matches a row without offering a choice that does nothing.
         """
         if self.options is not None:
             rows = self.options(bounds)
@@ -403,7 +563,7 @@ class DeviceSetting:
             builder = getattr(self.bounds, "options", None)
             rows = builder(bounds) if builder is not None else None
         if (rows is not None and self.null_state is not None
-                and _as_state_int(current) == self.null_state):
+                and (self.null_writable or _as_state_int(current) == self.null_state)):
             rows = [(str(self.null_state), self.null_label), *rows]
         return rows
 
@@ -502,17 +662,62 @@ SETTINGS: tuple = (
         attribute=ATTR_START_UP_ON_OFF,
         # StartUpOnOffEnum: spec-fixed values, spec-fixed meanings. The spec
         # also allows null ("restore the previous state") — the usual factory
-        # default. Null cannot be WRITTEN (no write-null path yet, #360), so it
-        # is not an allowed value; but it is RECORDED, as 255 (the wire
-        # encoding of a null enum8), because Indigo's state default of 0 is
-        # itself a valid value ("Off") and would otherwise be shown for it.
+        # default. Null is RECORDED as 255 (the wire encoding of a null enum8),
+        # because Indigo's state default of 0 is itself a valid value ("Off") and
+        # would otherwise be shown for it. Since #441 it can also be WRITTEN:
+        # null_writable makes 255 a legal planned value, and apply_setting turns
+        # it into a wire null (#360 could only show it).
         bounds=EnumValues(((0, "Off"), (1, "On"), (2, "Toggle (opposite of before)"))),
         null_state=255,
-        null_label="Previous state (device default; cannot be chosen from Indigo)",
+        null_label="Previous state",
         null_ui="previous state",
+        null_writable=True,
         # Dimmers carry the same cluster with the same attribute (#360), so the
         # one declaration serves all three Lighting-capable types.
         device_types=frozenset({"matterRelay", "matterDimmer", "matterColorDimmer"}),
+    ),
+    # --- Lighting power-restore companions of StartUpOnOff (#441) -------------
+    # Both are nullable (null = "restore the previous value") and null is writable
+    # (null_writable). Their dialog is a Mode menu ("previous" / "a set value") plus a
+    # typed value; STATES, bounds and log text are in display units (percent, kelvin) and
+    # the conversion to the wire happens only in apply_setting and in the handler.
+    DeviceSetting(
+        key="startUpCurrentLevel",
+        label="Brightness after a power cut",
+        cluster=CLUSTER_LEVEL_CONTROL,
+        attribute=ATTR_START_UP_CURRENT_LEVEL,
+        # Spec: 1..254 (0 = "minimum level", which we never write and read as 1%).
+        bounds=StaticRange(1, 100),
+        device_types=frozenset({"matterDimmer", "matterColorDimmer"}),
+        unit="%",
+        # 255 is outside 1..100 and is the wire encoding of a null uint8.
+        null_state=255,
+        null_label="Previous brightness",
+        null_ui="previous brightness",
+        null_writable=True,
+        value_label="A set brightness",
+        to_wire=pct_to_wire_level,
+        from_wire=wire_level_to_pct,
+    ),
+    DeviceSetting(
+        key="startUpColorTemperature",
+        label="White temperature after a power cut",
+        cluster=CLUSTER_COLOR_CONTROL,
+        attribute=ATTR_START_UP_COLOR_TEMPERATURE_MIREDS,
+        # The DEVICE's own physical mired limits, converted inward to kelvin. Not the
+        # learned export-side bounds (ct_bounds): this is the inbound setting.
+        bounds=KelvinFromMiredLimits(ATTR_COLOR_TEMP_PHYSICAL_MIN_MIREDS,
+                                     ATTR_COLOR_TEMP_PHYSICAL_MAX_MIREDS),
+        device_types=frozenset({"matterColorDimmer"}),
+        unit=" K",
+        # 65535 is the wire encoding of a null uint16 and lies above any kelvin range.
+        null_state=65535,
+        null_label="Previous white temperature",
+        null_ui="previous white temperature",
+        null_writable=True,
+        value_label="A set white temperature",
+        to_wire=kelvin_to_mireds,
+        from_wire=mireds_to_kelvin,
     ),
     # --- DoorLock settings (issue #368) --------------------------------------
     # Ranges: see the DoorLock block above.
@@ -616,15 +821,29 @@ def coerce_value(setting: DeviceSetting, raw: Any, bounds: Bounds) -> tuple[Opti
         value = int(text)
     except (TypeError, ValueError):
         return None, f"{setting.label} must be a whole number."
+    if setting.null_writable and setting.null_state is not None and value == setting.null_state:
+        return value, ""  # the one out-of-bounds value allowed: "write null" (#441)
     if not bounds.contains(value):
         return None, (f"{setting.label} must be between "
                       f"{bounds.minimum} and {bounds.maximum}{setting.unit}.")
     return value, ""
 
 
+def is_null_intent(setting: DeviceSetting, intended: Any) -> bool:
+    """Is *intended* the "write null" value of a ``null_writable`` setting (#441)?"""
+    # getattr: a duck-typed setting (a test double with only a label) has no null at all.
+    null_state = getattr(setting, "null_state", None)
+    return (bool(getattr(setting, "null_writable", False)) and null_state is not None
+            and not isinstance(intended, bool) and intended == null_state)
+
+
 def verify_write(setting: DeviceSetting, intended: int, read_back: Any,
                  bounds: Optional[Bounds] = None) -> tuple[bool, str]:
     """Did the write actually land? The single implementation of rule 1.
+
+    Everything here is in DISPLAY units: ``device_settings.apply_setting`` converts
+    the wire read-back first (see there), so a lossy round trip such as
+    kelvin → mireds → kelvin cannot make a landed write look like a mismatch.
 
     A device that ACKs a write and silently ignores it is not a hypothetical:
     Aqara firmware does exactly this. So the ACK is worth nothing on its own and
@@ -636,28 +855,41 @@ def verify_write(setting: DeviceSetting, intended: int, read_back: Any,
     unproven write as success is the one outcome that makes the check pointless,
     and the wording says which case the user is in.
 
-    A read-back of ``None`` is NOT that case: it is the device answering with a
-    null, which for a nullable attribute means it holds no value. That is a
-    definite failure, not an unproven one.
+    A read-back of ``None`` is the device answering with a null, which for a
+    nullable attribute means it holds no value. Against a numeric intent that is
+    a definite failure, not an unproven one. Against the NULL intent of a
+    ``null_writable`` setting (``intended == null_state``, #441) it is the one
+    and only SUCCESS, and a numeric read-back is the failure.
     """
     if read_back is NO_ANSWER:
         return False, (f"{setting.label} could not be confirmed — the device did not answer "
                        f"the read-back. The setting may or may not have been applied.")
-    if read_back is None and setting.null_state is not None:
-        # For a setting whose null is a real answer, null is what the device holds.
-        return False, (f"{setting.label} was NOT applied — the device still reports "
-                       f"{setting.null_ui} after being asked for {setting.value_text(intended, bounds)}.")
+    null_intent = is_null_intent(setting, intended)
     if read_back is None:
-        return False, (f"{setting.label} was NOT applied — the device answered the read-back "
-                       f"with no value (null) after being asked for {setting.value_text(intended, bounds)}.")
+        return (True, "") if null_intent else (False, _null_read_back_text(setting, intended, bounds))
     try:
         actual = int(read_back)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False, (f"{setting.label} could not be confirmed — the device answered the "
                        f"read-back with {read_back!r}, which is not a value.")
+    if null_intent:
+        return False, (f"{setting.label} was NOT applied — the device still reports "
+                       f"{setting.value_text(actual, bounds)} after being asked for "
+                       f"{setting.null_ui}. Not every device (or matter-server version) accepts "
+                       f"a write of no value.")
     if actual != intended:
         return False, (f"{setting.label} was NOT applied — the device still reports "
                        f"{setting.value_text(actual, bounds)} after being asked for "
                        f"{setting.value_text(intended, bounds)}. "
                        f"Some firmware acknowledges a write and ignores it.")
     return True, ""
+
+
+def _null_read_back_text(setting: DeviceSetting, intended: int, bounds: Optional[Bounds]) -> str:
+    """Why a NUMERIC write whose read-back is null (``None``) failed."""
+    if setting.null_state is not None:
+        # For a setting whose null is a real answer, null is what the device holds.
+        return (f"{setting.label} was NOT applied — the device still reports "
+                f"{setting.null_ui} after being asked for {setting.value_text(intended, bounds)}.")
+    return (f"{setting.label} was NOT applied — the device answered the read-back "
+            f"with no value (null) after being asked for {setting.value_text(intended, bounds)}.")

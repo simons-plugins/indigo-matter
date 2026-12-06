@@ -3347,7 +3347,11 @@ def _dialog_values(ds, raw, type_id, dev):
     nid = raw["node_id"]
     return device_settings.config_ui_values(
         type_id, dict(dev.states), lambda c, a: None,
-        attribute_list=lambda cluster: ds.attribute_list(nid, 1, cluster))
+        attribute_list=lambda cluster: ds.attribute_list(nid, 1, cluster),
+        # As the plugin always does (#441): a setting this fixture's snapshot never reported
+        # (the dimmers' StartUpCurrentLevel is in the AttributeList but has no value) holds
+        # Indigo's default 0, which is NOT a reading and must seed as "not read".
+        primed=lambda key: ds.setting_primed(dev.id, key))
 
 
 @pytest.mark.parametrize("raw,type_id", _LIGHTING_CASES)
@@ -3398,7 +3402,7 @@ def test_a_live_change_to_null_replaces_the_old_value(ds, indigo_env, raw, type_
 
 
 @pytest.mark.parametrize("raw,type_id", _LIGHTING_CASES)
-def test_a_live_value_after_null_replaces_it_and_the_row_goes_away(ds, indigo_env, raw, type_id):
+def test_a_live_value_after_null_replaces_it_and_the_dialog_stops_seeding_it(ds, indigo_env, raw, type_id):
     _indigo, devices = indigo_env
     null_raw = _null_variant(raw)
     ds.create_from_raw(null_raw, "Lamp")
@@ -3412,13 +3416,16 @@ def test_a_live_value_after_null_replaces_it_and_the_row_goes_away(ds, indigo_en
     setting = settings_for_type(type_id)[0]
     rows = setting.option_rows(setting.resolve_bounds(lambda c, a: None),
                                dev.states["startUpOnOff"])
-    assert [v for v, _ in rows] == ["0", "1", "2"]
+    # #441: the "Previous state" row is always listed now (it is a real choice); what goes
+    # away with the null is the dialog SEEDING it, asserted above (seed "1", not "255").
+    assert [v for v, _ in rows] == ["255", "0", "1", "2"]
 
 
 def test_other_nullable_settings_are_unaffected_by_the_null_value_mechanism(ds, indigo_env):
     """Only a setting that declares a null state records one."""
     from matter_handlers.settings import SETTINGS
-    assert [s.key for s in SETTINGS if s.null_state is not None] == ["startUpOnOff"]
+    assert [s.key for s in SETTINGS if s.null_state is not None] == [
+        "startUpOnOff", "startUpCurrentLevel", "startUpColorTemperature"]
 
 
 def _unoffered(survey):
@@ -3427,14 +3434,15 @@ def _unoffered(survey):
 
 def test_the_report_no_longer_lists_startuponoff_for_a_dimmer_but_keeps_the_rest(
         ds, indigo_env):
-    """Issue #360's own list. StartUpOnOff is now offered; the other five are not, and still must be named so
-    the follow-up work stays visible."""
+    """Issue #360's own list. StartUpOnOff is offered, and since #441 so is StartUpCurrentLevel
+    (0x4000); the other four are not, and still must be named so the follow-up work stays visible."""
     ds.create_from_raw(LIGHTING_DIMMER_NODE, "Lamp")
     survey = ds.survey_node(_parsed(LIGHTING_DIMMER_NODE))
     pairs = _unoffered(survey)
     assert (0x0006, 0x4003) not in pairs
+    assert (0x0008, 0x4000) not in pairs
     assert sorted(pairs) == [(0x0008, 0x000F), (0x0008, 0x0011), (0x0008, 0x0012),
-                             (0x0008, 0x0013), (0x0008, 0x4000)]
+                             (0x0008, 0x0013)]
 
 
 def test_a_dimmer_without_the_attribute_is_not_reported_as_missing_it(ds, indigo_env):

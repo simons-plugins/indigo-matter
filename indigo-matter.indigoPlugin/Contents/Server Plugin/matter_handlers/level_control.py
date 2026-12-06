@@ -21,6 +21,7 @@ from .base import (
     toggle_command_name,
 )
 from .electrical import meter_props
+from .settings import ATTR_START_UP_CURRENT_LEVEL, SETTINGS
 
 CLUSTER_ON_OFF = 0x0006
 CLUSTER_LEVEL_CONTROL = 0x0008
@@ -41,6 +42,23 @@ class LevelControlHandler(ClusterHandler):
     device_type_id = "matterDimmer"
 
     ATTR_CURRENT_LEVEL = 0x0000
+
+    #: Attribute id → Indigo state, for the writable settings on THIS cluster (#441):
+    #: StartUpCurrentLevel. Served on a colour dimmer too - its LevelControl updates reach
+    #: its one device through ``device_sync._lookup_for_cluster``'s single-device fallback,
+    #: the same way CurrentLevel's do. ``ColorControlHandler`` inherits this class and
+    #: overrides all three tables below for ITS cluster (0x4000 means something else there).
+    SETTING_STATES = {
+        ATTR_START_UP_CURRENT_LEVEL: "startUpCurrentLevel",
+    }
+
+    #: Settings on this cluster, by attribute id - for their null and unit handling.
+    _SETTINGS_BY_ATTRIBUTE = {s.attribute: s for s in SETTINGS if s.cluster == CLUSTER_LEVEL_CONTROL}
+
+    #: A null on these is an answer (the setting declares what it means: "previous"), so
+    #: ``device_sync`` lets it through; a null CurrentLevel is still dropped (#374).
+    accepts_null_attributes = frozenset(
+        a for a, s in _SETTINGS_BY_ATTRIBUTE.items() if s.null_state is not None)
 
     def is_primary_for(self, node: Any, endpoint: Any) -> bool:
         # ColorControl present → the color handler owns this endpoint. A rich
@@ -68,12 +86,42 @@ class LevelControlHandler(ClusterHandler):
         ]
 
     def attributes_to_subscribe(self) -> list[int]:
-        return [self.ATTR_CURRENT_LEVEL]
+        return [self.ATTR_CURRENT_LEVEL, *self.SETTING_STATES]
 
     def on_attribute_update(self, indigo_dev: Any, attribute_id: int, value: Any) -> dict:
         if attribute_id == self.ATTR_CURRENT_LEVEL and value is not None:
             return {"brightnessLevel": level_to_pct(int(value))}
+        if attribute_id in self.SETTING_STATES:
+            return self._setting_update(indigo_dev, attribute_id, value)
         return {}
+
+    def _setting_update(self, indigo_dev: Any, attribute_id: int, value: Any) -> dict:
+        """A writable setting's report as a state, in DISPLAY units (#441).
+
+        The one place a report becomes a setting state (the write path's counterpart is
+        ``device_settings.apply_setting``): ``from_wire`` converts, and a null is recorded
+        as the setting's ``null_state``. Writes nothing for a device fielded before the
+        state existed (no such key in ``dev.states`` until ``deviceStartComm`` rebuilds the
+        state list - same reason as ``holdTime``) and nothing for a value that is no number:
+        there is no state value that means it.
+        """
+        state_key = self.SETTING_STATES[attribute_id]
+        if state_key not in (getattr(indigo_dev, "states", {}) or {}):
+            return {}
+        setting = self._SETTINGS_BY_ATTRIBUTE[attribute_id]
+        if value is None:
+            return {state_key: setting.null_state} if setting.null_state is not None else {}
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return {}
+        return {state_key: setting.display_value(number)}
+
+    def format_kv(self, states: dict) -> list:
+        """Attach the null state's display string ("previous brightness")."""
+        by_key = {s.key: s for s in self._SETTINGS_BY_ATTRIBUTE.values()}
+        return [by_key[key].state_entry(value) if key in by_key
+                else {"key": key, "value": value} for key, value in states.items()]
 
     def handle_indigo_action(self, indigo_dev: Any, action: Any) -> Optional[MatterCommand]:
         import indigo  # provided by the Indigo runtime (and the test mock)

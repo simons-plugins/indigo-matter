@@ -2095,7 +2095,8 @@ def test_a_dimmers_picker_offers_the_three_spec_values(plugin_cls, mock_indigo_b
     rows = plugin_cls.getSettingOptions(
         stub, filter="startUpOnOff", valuesDict={"nodeId": "6", "endpointId": "1"},
         typeId=type_id, targetId=7)
-    assert [value for value, _label in rows] == ["0", "1", "2"]
+    # the three spec values, behind #441's always-listed "Previous state" row
+    assert [value for value, _label in rows] == ["255", "0", "1", "2"]
 
 
 @pytest.mark.parametrize("type_id", _DIMMER_TYPES)
@@ -2209,11 +2210,11 @@ def test_the_test_fake_agrees_with_devices_xml_on_declared_states():
 
 # --- null ("previous state") at the callback level --------------------------
 
-_NULL_ROW = ("255", "Previous state (device default; cannot be chosen from Indigo)")
+_NULL_ROW = ("255", "Previous state")
 
 
 @pytest.mark.parametrize("type_id", _DIMMER_TYPES)
-def test_the_picker_adds_the_previous_state_row_only_while_the_device_holds_null(
+def test_the_picker_always_offers_the_previous_state_row_first(
         plugin_cls, mock_indigo_base, mock_logger, type_id):
     def rows_for(state):
         mock_indigo_base.devices = {7: _dimmer_dev(type_id, {"startUpOnOff": state})}
@@ -2222,9 +2223,11 @@ def test_the_picker_adds_the_previous_state_row_only_while_the_device_holds_null
             stub, filter="startUpOnOff", valuesDict={"nodeId": "6", "endpointId": "1"},
             typeId=type_id, targetId=7)
 
+    # #441: previous is a real choice, so the row is listed whatever the device holds
     assert rows_for(255)[0] == _NULL_ROW and len(rows_for(255)) == 4
     for state in (0, 1, 2):
-        assert [v for v, _ in rows_for(state)] == ["0", "1", "2"]
+        assert rows_for(state)[0] == _NULL_ROW
+        assert [v for v, _ in rows_for(state)] == ["255", "0", "1", "2"]
 
 
 @pytest.mark.parametrize("type_id", _DIMMER_TYPES)
@@ -2408,7 +2411,7 @@ def _declared_settings():
 
 
 def test_every_declared_setting_has_its_configui_field(plugin_cls):
-    from device_settings import marker_field
+    from device_settings import marker_field, mode_field, MODE_VALUE
     for setting in _declared_settings():
         for type_id in sorted(setting.device_types):
             fields = _device_config_fields(type_id)
@@ -2417,6 +2420,23 @@ def test_every_declared_setting_has_its_configui_field(plugin_cls):
             marker = marker_field(setting)
             assert marker in fields, \
                 f"{type_id}: setting {setting.key!r} needs its hidden marker <Field id={marker!r}>"
+            if setting.has_mode:
+                # #441: marker -> Mode menu -> typed field (Indigo binds a field to ONE other).
+                mode = mode_field(setting)
+                assert mode in fields and fields[mode].get("type") == "menu", \
+                    f"{type_id}: {setting.key!r} needs a <Field id={mode!r} type=menu>"
+                assert fields[mode].get("visibleBindingId") == marker, \
+                    f"{type_id}: {mode!r} must be gated on {marker!r}"
+                assert fields[setting.key].get("visibleBindingId") == mode and \
+                    fields[setting.key].get("visibleBindingValue") == MODE_VALUE, \
+                    f"{type_id}: {setting.key!r} must be shown only for Mode {MODE_VALUE!r}"
+                rng = fields[f"{setting.key}Range"]
+                assert rng.get("visibleBindingId") == mode and rng.get("visibleBindingValue") == MODE_VALUE, \
+                    f"{type_id}: {setting.key}Range must follow the Mode menu too"
+                lst = fields[mode].find("List")
+                assert lst is not None and lst.get("filter") == mode, \
+                    f"{mode}'s <List> must carry filter={mode!r}"
+                continue
             assert fields[setting.key].get("visibleBindingId") == marker, \
                 f"{type_id}: {setting.key!r} must be gated on {marker!r}"
 
@@ -2448,7 +2468,7 @@ def test_numeric_settings_have_a_range_field_and_choices_have_a_picker(plugin_cl
 def test_no_orphan_setting_fields_in_the_xml(plugin_cls):
     """The other direction: an XML field with no declaration behind it renders
     as a control that does nothing."""
-    from device_settings import marker_field
+    from device_settings import marker_field, mode_field
     declared = {}
     for setting in _declared_settings():
         for type_id in setting.device_types:
@@ -2456,10 +2476,13 @@ def test_no_orphan_setting_fields_in_the_xml(plugin_cls):
                 {setting.key, marker_field(setting)})
             if not setting.is_choice:
                 declared[type_id].add(f"{setting.key}Range")
+            if setting.has_mode:
+                declared[type_id].add(mode_field(setting))
     for type_id, keys in declared.items():
         fields = set(_device_config_fields(type_id))
         settings_fields = {f for f in fields
-                           if f.startswith("has") or f in keys or f.endswith("Range")}
+                           if f.startswith("has") or f in keys or f.endswith("Range")
+                           or f.endswith("Mode")}
         orphans = settings_fields - keys - {"hasAnySetting"}
         assert not orphans, f"{type_id} has settings fields with no declaration: {orphans}"
 
