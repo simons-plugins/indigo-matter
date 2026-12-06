@@ -1722,6 +1722,7 @@ def _settings_stub(plugin_cls, mock_logger, limits=None, runtime=None, matter=_U
     stub._has_matter_node = plugin_cls._has_matter_node
     stub._log_setting_skips = lambda dev_id: plugin_cls._log_setting_skips(stub, dev_id)
     stub._setting_primed_lookup = lambda dev_id: plugin_cls._setting_primed_lookup(stub, dev_id)
+    stub._setting_unread_label_lookup = lambda dev_id: plugin_cls._setting_unread_label_lookup(stub, dev_id)
     stub._apply_setting = lambda *args: plugin_cls._apply_setting(stub, *args)
     return stub
 
@@ -1791,6 +1792,7 @@ def _node_dev_stub(plugin_cls, mock_logger, device_sync=None):
     stub._log_setting_skips = lambda dev_id: plugin_cls._log_setting_skips(stub, dev_id)
     stub._survey_summary_for = lambda props: plugin_cls._survey_summary_for(stub, props)
     stub._setting_primed_lookup = lambda dev_id: plugin_cls._setting_primed_lookup(stub, dev_id)
+    stub._setting_unread_label_lookup = lambda dev_id: plugin_cls._setting_unread_label_lookup(stub, dev_id)
     return stub
 
 

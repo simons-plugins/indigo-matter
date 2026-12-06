@@ -18,6 +18,8 @@ current version is `Info.plist`'s `PluginVersion`.
 - A lamp that reports a value the setting cannot hold (some ship with a white temperature of 0) now shows "unknown"
   for that setting, keeps the stored value, and is treated as not read, so choosing "previous" afterwards really
   writes it. One line in the Event Log says so per lamp and setting.
+- In that case the menu's first choice now says what the lamp reported, for example "Device reports 0, which is not
+  a valid value (leave unchanged)", instead of claiming the setting was not read from the lamp.
 - A change the device does not accept is reported as before: in the Event Log, and in the device's Settings Error
   state.
 - Checked on an IKEA KAJPLATS through matter-server 1.6.1: a write of "no value" is accepted and reads back, for

@@ -89,9 +89,27 @@ NO_ATTRIBUTE_LIST_REASON = "the device has not reported an AttributeList"
 UNREAD_OPTION_ID = "unread"
 UNREAD_OPTION_LABEL = "Not read from the device yet (leave unchanged)"
 
+#: ``key -> the unread row's label when the device DID answer but with a value the setting cannot
+#: hold (#441, ADR-0024), else None`` - the ordinary label then. ``None`` (no caller) = ordinary.
+UnreadLabelLookup = Callable[[str], Optional[str]]
+
+
+def unrepresentable_label(raw: Any) -> str:
+    """The unread row's label for a setting whose device reported *raw*, a value it cannot hold."""
+    text = str(raw) if isinstance(raw, int) and not isinstance(raw, bool) else repr(raw)
+    if len(text) > 20:
+        text = text[:17] + "..."
+    return "Device reports " + text + ", which is not a valid value (leave unchanged)"
+
+
+def _unread_label(unread_label: Optional[UnreadLabelLookup], setting: DeviceSetting) -> str:
+    """The unread row's label: the "device reported junk" one when the caller has it, else the usual."""
+    return (unread_label(setting.key) if unread_label is not None else None) or UNREAD_OPTION_LABEL
+
 
 def picker_rows(offer: "OfferedSetting", primed: Optional[PrimedLookup],
-                current: Any = None, state: Any = None) -> Optional[list]:
+                current: Any = None, state: Any = None,
+                unread_label: Optional[UnreadLabelLookup] = None) -> Optional[list]:
     """A choice setting's picker rows, with at most ONE special leading row.
 
     * unread (or the dialog was seeded with the unread row, even if a reading has
@@ -112,7 +130,7 @@ def picker_rows(offer: "OfferedSetting", primed: Optional[PrimedLookup],
     if rows is None:
         return None
     if unread:
-        return [(UNREAD_OPTION_ID, UNREAD_OPTION_LABEL), *rows]
+        return [(UNREAD_OPTION_ID, _unread_label(unread_label, offer.setting)), *rows]
     return rows
 
 
@@ -136,7 +154,7 @@ def mode_field(setting: DeviceSetting) -> str:
 
 
 def mode_rows(offer: "OfferedSetting", primed: Optional[PrimedLookup],
-              current: Any = None) -> list:
+              current: Any = None, unread_label: Optional[UnreadLabelLookup] = None) -> list:
     """The Mode menu's rows: [unread,] previous, a set value.
 
     The unread row leads while the setting has not been read this run, or when the dialog
@@ -146,7 +164,7 @@ def mode_rows(offer: "OfferedSetting", primed: Optional[PrimedLookup],
     setting = offer.setting
     rows = [(MODE_PREVIOUS, setting.null_label), (MODE_VALUE, setting.value_label)]
     if not _is_primed(primed, setting) or str(current or "").strip() == MODE_UNREAD:
-        rows.insert(0, (MODE_UNREAD, UNREAD_OPTION_LABEL))
+        rows.insert(0, (MODE_UNREAD, _unread_label(unread_label, setting)))
     return rows
 
 

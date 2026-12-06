@@ -513,6 +513,10 @@ class DeviceSync:
         # (ADR-0003, #190) - the Edit Device dialog must not show or trust it.
         # In memory on purpose: it asks "has this run heard from the device?".
         self._settings_primed: set[tuple[int, str]] = set()
+        # The raw value a device reported for a setting it cannot hold (#441, ADR-0024), by (device id,
+        # setting key): lets the dialog say "the device reported 0" rather than "not read". Dropped the
+        # moment the setting is read again or the device leaves its node, so it never outlives that.
+        self._unrepresentable_raw: dict[tuple[int, str], Any] = {}
         # The last reported value of every SETTING attribute, per node, so a device
         # whose state list was rebuilt AFTER the reconcile that read it (the
         # deviceStartComm ordering hole) can be re-primed without a round trip. Same
@@ -3023,6 +3027,8 @@ class DeviceSync:
         """
         dev, setting = notice["dev"], notice["unrepresentable"]
         try:
+            with self._lock:
+                self._unrepresentable_raw[(int(dev.id), setting.key)] = notice["value"]
             self.mark_setting_unread(dev.id, setting.key)
         except Exception as exc:  # pylint: disable=broad-except
             # Absorbing, like _flag_null_unknown: the drop stands, other states are untouched.
@@ -4822,6 +4828,8 @@ class DeviceSync:
         props = dev.pluginProps
         with self._lock:
             self._settings_primed |= written
+            for ident in written:
+                self._unrepresentable_raw.pop(ident, None)
             if self._prop_present(props.get("nodeId")) and self._prop_present(props.get("endpointId")):
                 node_id, endpoint_id = int(props["nodeId"]), int(props["endpointId"])
                 readings = dict(self._setting_readings.get(node_id, {}))
@@ -4930,6 +4938,8 @@ class DeviceSync:
         keys = self._setting_keys(dev)
         with self._lock:
             self._settings_primed -= {(int(dev.id), key) for key in keys}
+            for key in keys:
+                self._unrepresentable_raw.pop((int(dev.id), key), None)
         # The text names a failure on the node the device is leaving; nothing would ever
         # clear it on the new one. The remembered requests are NOT dropped here:
         # clear_setting_failure drops each one only once its text is cleared, so a clear
@@ -4946,6 +4956,15 @@ class DeviceSync:
         """Has a real device reading of this setting been written this run?"""
         with self._lock:
             return (int(dev_id), key) in self._settings_primed
+
+    def setting_unrepresentable(self, dev_id: Any, key: str) -> Optional[tuple]:
+        """``(raw,)`` - the value the device reported for this setting that it cannot hold - else None.
+
+        Wrapped because the raw value itself can be None, 0 or "": "no record" is None, never a falsy raw.
+        """
+        with self._lock:
+            ident = (int(dev_id), key)
+            return (self._unrepresentable_raw[ident],) if ident in self._unrepresentable_raw else None
 
     def mark_setting_unread(self, dev_id: Any, key: str) -> None:
         """Make a setting not-primed again and flag its display as unknown.

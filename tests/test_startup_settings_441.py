@@ -1293,3 +1293,99 @@ def test_a_device_without_the_state_key_gets_no_write_and_no_log(ds, indigo_env,
     assert _info(mock_logger) == []
     assert not any("not a value this setting can hold" in str(c) for c in mock_logger.debug.call_args_list)
     assert ds._settings_primed == primed_before
+
+
+# ---------------------------------------------------------------------------
+# The unread row says what the device reported, when it DID answer (#441, ADR-0024)
+# ---------------------------------------------------------------------------
+
+TEMP_MODE = "startUpColorTemperatureMode"
+READ_LABEL = device_settings.UNREAD_OPTION_LABEL
+
+
+def _mode_rows(plugin_cls, ds, mock_logger, dev, key=TEMP_MODE):
+    return _rows(plugin_cls, _stub(plugin_cls, ds, mock_logger), dev, COLOR, key)
+
+
+def test_a_zero_report_leads_the_mode_menu_with_what_the_device_said(plugin_cls, ds, indigo_env, mock_logger):
+    nid, dev = _colour(ds, indigo_env)
+    _report(ds, nid, *TEMP_ATTR, 0)
+    rows = _mode_rows(plugin_cls, ds, mock_logger, dev)
+    assert rows[0] == (MODE_UNREAD, "Device reports 0, which is not a valid value (leave unchanged)")
+    assert [r[0] for r in rows[1:]] == [MODE_PREVIOUS, MODE_VALUE]
+    assert ds.setting_unrepresentable(dev.id, TEMP_KEY) == (0,)
+
+
+def test_a_never_read_setting_keeps_the_ordinary_label(plugin_cls, ds, indigo_env, mock_logger):
+    _nid, dev = _colour(ds, indigo_env)
+    ds.mark_setting_unread(dev.id, TEMP_KEY)
+    assert ds.setting_unrepresentable(dev.id, TEMP_KEY) is None
+    assert _mode_rows(plugin_cls, ds, mock_logger, dev)[0] == (MODE_UNREAD, READ_LABEL)
+
+
+@pytest.mark.parametrize("later", [250, None])
+def test_a_later_plausible_or_null_report_drops_the_record_and_the_special_label(
+        plugin_cls, ds, indigo_env, mock_logger, later):
+    nid, dev = _colour(ds, indigo_env)
+    _report(ds, nid, *TEMP_ATTR, 0)
+    _report(ds, nid, *TEMP_ATTR, later)
+    assert ds.setting_unrepresentable(dev.id, TEMP_KEY) is None
+    assert [r[0] for r in _mode_rows(plugin_cls, ds, mock_logger, dev)] == [MODE_PREVIOUS, MODE_VALUE]
+    ds.mark_setting_unread(dev.id, TEMP_KEY)                   # unread again for another reason
+    assert _mode_rows(plugin_cls, ds, mock_logger, dev)[0] == (MODE_UNREAD, READ_LABEL)
+
+
+def test_forgetting_a_devices_readings_forgets_what_it_reported(ds, indigo_env):
+    nid, dev = _colour(ds, indigo_env)
+    _report(ds, nid, *TEMP_ATTR, 0)
+    assert ds.setting_unrepresentable(dev.id, TEMP_KEY) == (0,)
+    ds._forget_settings_read(dev)
+    assert ds.setting_unrepresentable(dev.id, TEMP_KEY) is None
+
+
+def test_the_label_shows_a_raw_value_briefly_and_a_falsy_one_faithfully(plugin_cls, ds, indigo_env, mock_logger):
+    nid, dev = _colour(ds, indigo_env)
+    _report(ds, nid, *TEMP_ATTR, "x" * 80)
+    label = _mode_rows(plugin_cls, ds, mock_logger, dev)[0][1]
+    assert label.startswith("Device reports '") and len(label) < 90 and "x" * 21 not in label
+    assert device_settings.unrepresentable_label("100%s") == (
+        "Device reports '100%s', which is not a valid value (leave unchanged)")
+    # a recorded None / "" is a record (the sentinel is not None), so it cannot be mistaken for "nothing"
+    ds._unrepresentable_raw[(dev.id, TEMP_KEY)] = None
+    assert _mode_rows(plugin_cls, ds, mock_logger, dev)[0][1] == (
+        "Device reports None, which is not a valid value (leave unchanged)")
+    del ds._unrepresentable_raw[(dev.id, TEMP_KEY)]
+    assert _mode_rows(plugin_cls, ds, mock_logger, dev)[0] == (MODE_UNREAD, READ_LABEL)
+
+
+def test_an_accessor_that_raises_leaves_the_ordinary_label_and_the_dialog_working(
+        plugin_cls, ds, indigo_env, mock_logger, monkeypatch):
+    nid, dev = _colour(ds, indigo_env)
+    _report(ds, nid, *TEMP_ATTR, 0)
+
+    def boom(*_a):
+        raise RuntimeError("lookup failed")
+    monkeypatch.setattr(ds, "setting_unrepresentable", boom)
+    assert _mode_rows(plugin_cls, ds, mock_logger, dev)[0] == (MODE_UNREAD, READ_LABEL)
+
+
+def test_the_special_label_also_leads_a_plain_picker(plugin_cls, ds, indigo_env, mock_logger):
+    _nid, dev = _colour(ds, indigo_env)
+    offer = next(o for o in device_settings.offered_settings(COLOR, _limits(), _lists(), True)
+                 if o.setting.option_rows(o.bounds, None) is not None)
+    ds._unrepresentable_raw[(dev.id, offer.setting.key)] = 7
+    rows = device_settings.picker_rows(
+        offer, lambda _k: False, unread_label=lambda k: device_settings.unrepresentable_label(7))
+    assert rows[0] == (device_settings.UNREAD_OPTION_ID,
+                       "Device reports 7, which is not a valid value (leave unchanged)")
+    assert device_settings.picker_rows(offer, lambda _k: False)[0] == (device_settings.UNREAD_OPTION_ID, READ_LABEL)
+
+
+def test_choosing_the_special_row_and_saving_plans_no_write(plugin_cls, ds, indigo_env, mock_logger):
+    nid, dev = _colour(ds, indigo_env)
+    _report(ds, nid, *TEMP_ATTR, 0)
+    values = _open(plugin_cls, _stub(plugin_cls, ds, mock_logger), dev, COLOR)
+    assert values[TEMP_MODE] == MODE_UNREAD
+    plans = planned_writes(COLOR, values, dict(dev.states), _limits(), _lists(), True,
+                           primed=lambda k: ds.setting_primed(dev.id, k), seeds=seed_values(COLOR, values))
+    assert [p for p in plans if p.setting.key == TEMP_KEY] == []

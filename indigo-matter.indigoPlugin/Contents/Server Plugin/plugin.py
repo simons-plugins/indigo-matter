@@ -1742,6 +1742,18 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 return False
         return primed
 
+    def _setting_unread_label_lookup(self, dev_id):
+        """``key -> label of the unread row when the device reported a value the setting cannot
+        hold (#441), else None``. Fails SAFE: any failure is the ordinary label (UI thread)."""
+        def label(key):
+            try:
+                record = self.device_sync.setting_unrepresentable(dev_id, key)
+                return None if record is None else device_settings.unrepresentable_label(record[0])
+            except Exception as exc:  # pylint: disable=broad-except
+                self.logger.debug("could not tell what %s of device %s reported: %s", key, dev_id, exc)
+                return None
+        return label
+
     @staticmethod
     def _has_matter_node(props) -> bool:
         """Is there a Matter node behind this Indigo device yet?
@@ -2192,13 +2204,15 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 # The Mode menu of a numeric setting whose null can be chosen (#441).
                 return device_settings.mode_rows(
                     offer, self._setting_primed_lookup(targetId),
-                    current=(valuesDict or {}).get(wanted))
+                    current=(valuesDict or {}).get(wanted),
+                    unread_label=self._setting_unread_label_lookup(targetId))
             if wanted and offer.setting.key != wanted:
                 continue
             rows = device_settings.picker_rows(
                 offer, self._setting_primed_lookup(targetId),
                 current=(valuesDict or {}).get(offer.setting.key),
-                state=self._device_states(targetId).get(offer.setting.key))
+                state=self._device_states(targetId).get(offer.setting.key),
+                unread_label=self._setting_unread_label_lookup(targetId))
             if rows is not None:
                 return rows
         return []

@@ -6410,6 +6410,7 @@ def test_after_a_write_whose_read_back_got_no_answer_the_next_open_is_blank(
     stub._setting_limits_lookup = lambda p: plugin_cls._setting_limits_lookup(stub, p)
     stub._setting_attribute_list_lookup = lambda p: plugin_cls._setting_attribute_list_lookup(stub, p)
     stub._setting_primed_lookup = lambda d: plugin_cls._setting_primed_lookup(stub, d)
+    stub._setting_unread_label_lookup = lambda d: plugin_cls._setting_unread_label_lookup(stub, d)
     stub._device_states = lambda d: plugin_cls._device_states(stub, d)
     stub._has_matter_node = plugin_cls._has_matter_node
     stub._log_setting_skips = lambda d: plugin_cls._log_setting_skips(stub, d)
