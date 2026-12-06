@@ -716,7 +716,11 @@ until then, §5):
 
 - `ok: true`: the invoke succeeds. `lockState` is **not** moved by this; only `set_state` (§3.4) moves it.
 - `ok: false`: the invoke fails with the Matter `Failure` status, and the node logs one line carrying
-  `reason`.
+  `reason`. This needs no earlier `command_begin`: a refusal is decided before a begin is sent.
+
+An `ok: true` for a wait whose `command_begin` the node never accepted is a protocol violation (a client runs
+a command only after an accepted begin). The node logs it, fails the invoke ("result without permission"),
+and answers `accepted: false`.
 
 A result that arrives after the wait ended is answered `accepted: false`. If the wait ended in failure and
 the late result says `ok: true`, the node logs one line saying the plugin reported success after the
@@ -1462,9 +1466,9 @@ told success, and the next `attach` pushes the truth back.
 **A lock command is answered only after the plugin reports its outcome (issue #426, ADR-0023; additive,
 `protocolVersion` stays 2).** For a `doorLock` `lock` or `unlock`, and only when the socket the event is
 written to attached with `commandResults: true` (§3.1), the event's `data` also carries
-`"commandId": "<opaque string>"`. The id begins with a random value chosen when the node process starts,
-followed by a counter, so an id one node process issued is never issued again by a later one; a client must
-treat it as opaque. The node holds the controller's invoke open from the moment it writes the event and
+`"commandId": "<opaque string>"`. The id begins with a random value chosen when the WebSocket server is
+constructed (once per node process), followed by a counter, so an id one node process issued is not reused by
+a later one in practice (64 random bits); a client must treat it as opaque. The node holds the controller's invoke open from the moment it writes the event and
 waits for the client's `command_result` (§3.13); the client first asks `command_begin` (§3.12). Two lock
 commands for one endpoint may be in flight at once, each with its own id. The wait ends:
 
@@ -1474,6 +1478,11 @@ commands for one endpoint may be in flight at once, each with its own id. The wa
 - at once, with `Failure`, when the socket the event went out on stops being the attached client (it closed,
   or another client attached and superseded it), the endpoint is removed or recreated, or the node is shutting
   down.
+
+One window remains open, by design: once a `command_begin` has been accepted, anything that ends the wait
+early (the 8 seconds, the socket closing or being superseded, the endpoint being removed or recreated, the
+node shutting down) reports `Failure` to the controller while the client's Indigo call may still complete.
+The lock's own state is the truth.
 
 The 8 seconds and the 5-second `command_begin` window (§3.12) are both measured on the node, and are named
 constants in the node (`COMMAND_RESULT_TIMEOUT_MS`, `COMMAND_BEGIN_WINDOW_MS`). A client that did not send

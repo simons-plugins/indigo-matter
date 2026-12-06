@@ -20,7 +20,7 @@ import { LocalActorContext } from "@matter/main";
 import { DoorLockServer } from "@matter/main/behaviors/door-lock";
 import { FabricIndex, Status, StatusResponseError } from "@matter/main/types";
 
-import { uniqueIdFor } from "../src/endpoints.js";
+import { uniqueIdFor, watchCommands } from "../src/endpoints.js";
 import { BridgeNode, matterJsVersion } from "../src/node.js";
 import {
     COMMAND_BEGIN_WINDOW_MS,
@@ -218,6 +218,10 @@ describe("#426 the frames", () => {
                 const commandId = await nextCommandId(client);
                 const exchange = golden[name];
                 const request = { ...exchange.request, args: { ...(exchange.request.args as object), commandId } };
+                if (name === "command_result_accepted") {
+                    // An ok:true is only valid after an accepted begin.
+                    assert.deepEqual(resultOf(await client.request(begin(commandId))), { accepted: true });
+                }
                 assert.deepEqual(await client.request(request), exchange.response, name);
                 wait.cancel("next");
             }
@@ -258,6 +262,7 @@ describe("#426 the wait", () => {
             const wait = waitFor(rig.bridge);
             const commandId = await nextCommandId(client);
             assert.equal(await settledWithin(wait.outcome, 50), undefined, "settled before the plugin answered");
+            assert.deepEqual(resultOf(await client.request(begin(commandId))), { accepted: true });
             assert.deepEqual(resultOf(await client.request(result(commandId, true))), { accepted: true });
             assert.deepEqual(await wait.outcome, { ok: true });
         } finally {
@@ -290,6 +295,9 @@ describe("#426 the wait", () => {
             const outcome = await wait.outcome;
             assert.equal(outcome.ok, false);
             assert.equal(rig.logged.filter(l => /did not answer/.test(l)).length, 1, rig.logged.join("\n"));
+            const line = rig.logged.find(l => /did not answer/.test(l)) ?? "";
+            assert.match(line, /within 0\.08 seconds/, "the timeout is reported in seconds");
+            assert.ok(!/\dms/.test(line), line);
         } finally {
             await rig.close();
         }
@@ -413,6 +421,87 @@ describe("#426 the wait", () => {
         }
     });
 
+    it("a cancelled wait (endpoint removed or recreated) logs one line, and only once", async () => {
+        const rig = await newRig();
+        try {
+            const client = await rig.attached(true);
+            const wait = waitFor(rig.bridge);
+            const commandId = await nextCommandId(client);
+            wait.cancel("the endpoint was recreated");
+            wait.cancel("the endpoint was recreated");
+            await wait.outcome;
+            const lines = rig.logged.filter(l => /the endpoint was recreated/.test(l));
+            assert.equal(lines.length, 1, rig.logged.join("\n"));
+            assert.match(lines[0] ?? "", new RegExp(`lock for device ${FRONT_DOOR} \\(command ${commandId}\\)`));
+        } finally {
+            await rig.close();
+        }
+    });
+
+    it("a re-attach on the SAME socket while a wait is live does not fail it", async () => {
+        const rig = await newRig();
+        try {
+            const client = await rig.attached(true);
+            const wait = waitFor(rig.bridge);
+            const commandId = await nextCommandId(client);
+            const reattach = await client.request(attachFrame(true));
+            assert.equal(reattach.error_code, undefined, JSON.stringify(reattach));
+            assert.equal(await settledWithin(wait.outcome, 100), undefined, "the re-attach failed the wait");
+            assert.deepEqual(resultOf(await client.request(begin(commandId))), { accepted: true });
+            assert.deepEqual(resultOf(await client.request(result(commandId, true))), { accepted: true });
+            assert.deepEqual(await wait.outcome, { ok: true });
+        } finally {
+            await rig.close();
+        }
+    });
+
+    it("an ok:true with no accepted begin is a protocol violation: logged, the wait fails, accepted:false", async () => {
+        const rig = await newRig();
+        try {
+            const client = await rig.attached(true);
+            const wait = waitFor(rig.bridge);
+            const commandId = await nextCommandId(client);
+            assert.deepEqual(resultOf(await client.request(result(commandId, true))), { accepted: false });
+            const outcome = await wait.outcome;
+            assert.equal(outcome.ok, false);
+            assert.match((outcome as { message: string }).message, /without permission/);
+            assert.equal(rig.logged.filter(l => /without having been given permission/.test(l)).length, 1, rig.logged.join("\n"));
+        } finally {
+            await rig.close();
+        }
+    });
+
+    it("an ok:true after a REFUSED begin is the same violation", async () => {
+        const rig = await newRig();
+        try {
+            const client = await rig.attached(true);
+            const wait = waitFor(rig.bridge);
+            const commandId = await nextCommandId(client);
+            rig.clock.now += COMMAND_BEGIN_WINDOW_MS + 1; // the begin comes too late
+            assert.deepEqual(resultOf(await client.request(begin(commandId))), { accepted: false });
+            assert.deepEqual(resultOf(await client.request(result(commandId, true))), { accepted: false });
+            assert.equal((await wait.outcome).ok, false);
+        } finally {
+            await rig.close();
+        }
+    });
+
+    it("an ok:false with no begin stays valid: accepted, and it fails the wait with the reason", async () => {
+        const rig = await newRig();
+        try {
+            const client = await rig.attached(true);
+            const wait = waitFor(rig.bridge);
+            const commandId = await nextCommandId(client);
+            assert.deepEqual(resultOf(await client.request(result(commandId, false, "device not found"))), { accepted: true });
+            const outcome = await wait.outcome;
+            assert.equal(outcome.ok, false);
+            assert.match((outcome as { message: string }).message, /device not found/);
+            assert.equal(rig.logged.filter(l => /without having been given permission/.test(l)).length, 0);
+        } finally {
+            await rig.close();
+        }
+    });
+
     it("the node shutting down fails the wait", async () => {
         const rig = await newRig();
         const client = await rig.attached(true);
@@ -437,6 +526,7 @@ describe("#426 the wait", () => {
             await client.request(result(secondId, false, "no"));
             assert.equal((await second.outcome).ok, false);
             assert.equal(await settledWithin(first.outcome, 50), undefined, "the first wait ended with the second's answer");
+            await client.request(begin(firstId));
             await client.request(result(firstId, true));
             assert.deepEqual(await first.outcome, { ok: true });
         } finally {
@@ -457,6 +547,7 @@ describe("#426 late and duplicate results", () => {
             const lines = rig.logged.filter(l => /reported success/.test(l) && /told "failed"/.test(l));
             assert.equal(lines.length, 1, rig.logged.join("\n"));
             assert.ok(!/completed/.test(lines[0] ?? ""), "the line claims when the Indigo call completed");
+            assert.match(lines[0] ?? "", new RegExp(`lock for device ${FRONT_DOOR} \\(command ${commandId}\\)`));
         } finally {
             await rig.close();
         }
@@ -476,17 +567,37 @@ describe("#426 late and duplicate results", () => {
         }
     });
 
+    it("the late-success log is per socket: a result on another socket for an id that ended elsewhere says nothing", async () => {
+        const rig = await newRig({ commandResultTimeoutMs: 60 });
+        try {
+            const old = await rig.attached(true);
+            const wait = waitFor(rig.bridge);
+            const commandId = await nextCommandId(old);
+            assert.equal((await wait.outcome).ok, false);
+            const fresh = await rig.attached(true);
+            assert.deepEqual(resultOf(await fresh.request(result(commandId, true))), { accepted: false });
+            assert.equal(rig.logged.filter(l => /reported success/.test(l)).length, 0, rig.logged.join("\n"));
+        } finally {
+            await rig.close();
+        }
+    });
+
     it("a duplicate result after a SUCCESS is refused and not logged as a failure", async () => {
         const rig = await newRig();
         try {
             const client = await rig.attached(true);
             const wait = waitFor(rig.bridge);
             const commandId = await nextCommandId(client);
+            assert.deepEqual(resultOf(await client.request(begin(commandId))), { accepted: true });
             assert.deepEqual(resultOf(await client.request(result(commandId, true))), { accepted: true });
             assert.deepEqual(await wait.outcome, { ok: true });
             assert.deepEqual(resultOf(await client.request(result(commandId, true))), { accepted: false });
             assert.deepEqual(resultOf(await client.request(result(commandId, false, "x"))), { accepted: false });
-            assert.equal(rig.logged.filter(l => /reported success|told "failed"/.test(l)).length, 0, rig.logged.join("\n"));
+            assert.equal(
+                rig.logged.filter(l => /reported success|told "failed"|could not carry out/.test(l)).length,
+                0,
+                rig.logged.join("\n"),
+            );
         } finally {
             await rig.close();
         }
@@ -504,7 +615,11 @@ describe("#426 late and duplicate results", () => {
             client.send({ message_id: mid(), command: "open_commissioning_window", args: { durationSeconds: 300 } });
             client.send(attachFrame(true));
             client.send(result(commandId, true));
-            assert.equal((await wait.outcome).ok, false, "the wait should have ended at its deadline");
+            const outcome = await wait.outcome;
+            assert.equal(outcome.ok, false, "the wait should have ended at its deadline");
+            // It is the deadline that failed it. Were the same-socket re-attach to fail waits, the reason would
+            // be the re-attach's, and this test (which sends one) would catch it.
+            assert.match((outcome as { message: string }).message, /did not answer in time/);
             await client.next(); // open_commissioning_window
             await client.next(); // attach
             const late = (await client.next()) as { result?: unknown };
@@ -588,10 +703,14 @@ describe("#426 command_begin", () => {
             const client = await rig.attached(true);
             const wait = waitFor(rig.bridge);
             const commandId = await nextCommandId(client);
-            // Both frames are on the wire inside the window; the begin only gets its turn once the slow request is done.
+            // The clock moves inside the slow request's handler, i.e. after the begin has certainly ARRIVED (it was
+            // sent right behind the request, and the handler runs for 200 ms) but before it is HANDLED. A begin
+            // judged at arrival would pass this test; one judged when handled must refuse.
+            slow.afterOpenWindowDelay = () => {
+                rig.clock.now += COMMAND_BEGIN_WINDOW_MS + 1_000;
+            };
             client.send({ message_id: mid(), command: "open_commissioning_window", args: { durationSeconds: 300 } });
             client.send(begin(commandId));
-            rig.clock.now += COMMAND_BEGIN_WINDOW_MS + 1_000; // the node's clock passes the window while the begin waits
             await client.next(); // open_commissioning_window
             const reply = (await client.next()) as { result?: unknown };
             assert.deepEqual(reply.result, { accepted: false });
@@ -859,6 +978,68 @@ describe("#426 a real lock invoke", () => {
         }
     });
 
+    it("a role-change recreate during the wait fails the invoke (through the old watcher's teardown); the late result is refused", async () => {
+        const rig = await newNodeRig();
+        try {
+            const invoke = startInvoke(rig.door(), "lockDoor");
+            const commandId = await nextEventCommandId(rig.client);
+            // A role change is a remove-and-create inside one reconcile (a plain upsert refuses it).
+            const reattach = await rig.client.request({
+                message_id: mid(),
+                command: "attach",
+                args: {
+                    protocolVersion: PROTOCOL_VERSION,
+                    pluginVersion: "t",
+                    commandResults: true,
+                    endpoints: [{ ...DOOR_SPEC, role: "onOffLight", states: { onOff: true } }],
+                },
+            });
+            assert.equal(reattach.error_code, undefined, JSON.stringify(reattach));
+            assertFailure(await invoke, /endpoint was removed/);
+            assert.ok(rig.logged.some(l => /Failing .*endpoint was removed/.test(l)), rig.logged.join("\n"));
+            assert.deepEqual(resultOf(await rig.client.request(result(commandId, true))), { accepted: false });
+        } finally {
+            await rig.close();
+        }
+    });
+
+    it("a command watcher registered over a live sink for the same endpoint fails the old sink's waiting invokes as recreated", async () => {
+        // Every real recreate unwatches first (the teardown reports "removed"), so this is the one way to reach the
+        // `watchCommands` safety net: a second registration while the first sink is still in place.
+        const rig = await newNodeRig();
+        let unwatch: (() => void) | undefined;
+        try {
+            const invoke = startInvoke(rig.door(), "lockDoor");
+            const commandId = await nextEventCommandId(rig.client);
+            unwatch = watchCommands(
+                rig.door(),
+                { indigoDeviceId: FRONT_DOOR, role: "doorLock", publishedAs: uniqueIdFor(FRONT_DOOR) },
+                () => true,
+            );
+            assertFailure(await invoke, /endpoint was recreated/);
+            assert.deepEqual(resultOf(await rig.client.request(result(commandId, true))), { accepted: false });
+        } finally {
+            unwatch?.();
+            await rig.close();
+        }
+    });
+
+    it("a send that fails for a socket that asked for results fails the invoke at once and leaves no wait behind", async () => {
+        const rig = await newNodeRig({ commandResultTimeoutMs: 150 });
+        try {
+            const server = rig.server as unknown as { send: (socket: unknown, frame: { event?: string }) => boolean };
+            const realSend = server.send.bind(rig.server);
+            server.send = (socket, frame) => (frame.event === "command" ? false : realSend(socket, frame));
+            const outcome = await pendingFor(startInvoke(rig.door(), "lockDoor"), 100);
+            assert.ok(outcome !== undefined, "the invoke waited for a result that could never come");
+            assertFailure(outcome, /not connected/);
+            await new Promise(resolve => setTimeout(resolve, 300)); // past the 150 ms wait deadline
+            assert.equal(rig.logged.filter(l => /did not answer/.test(l)).length, 0, rig.logged.join("\n"));
+        } finally {
+            await rig.close();
+        }
+    });
+
     it("two lock commands for one endpoint in flight: each invoke gets its own answer", async () => {
         const rig = await newNodeRig();
         try {
@@ -871,6 +1052,7 @@ describe("#426 a real lock invoke", () => {
             await rig.client.request(result(secondId, false, "second refused"));
             assertFailure(await second, /second refused/);
             assert.equal(await pendingFor(first, 100), undefined, "the first invoke ended with the second's answer");
+            await rig.client.request(begin(firstId));
             await rig.client.request(result(firstId, true));
             assert.equal((await first).error, undefined);
         } finally {
@@ -898,6 +1080,7 @@ describe("#426 a real lock invoke", () => {
             const door = rig.door();
             const invoke = startInvoke(door, "unlockDoor");
             const commandId = await nextEventCommandId(rig.client);
+            assert.deepEqual(resultOf(await rig.client.request(begin(commandId))), { accepted: true });
             const started = Date.now();
             rig.client.send({
                 message_id: mid(),

@@ -289,6 +289,8 @@ export class StubBridge implements BridgeFacade {
      * arrives and the out-of-order bug never shows.
      */
     delayOpenWindowMs = 0;
+    /** Runs once the `delayOpenWindowMs` delay is over, still inside the handler: lets a test move a clock then. */
+    afterOpenWindowDelay?: () => void;
     readonly openWindowCalls: number[] = [];
     #windowClosed?: (reason: WindowClosedReason) => void;
     #command?: CommandListener;
@@ -515,6 +517,7 @@ export class StubBridge implements BridgeFacade {
         if (this.delayOpenWindowMs > 0) {
             await new Promise(resolve => setTimeout(resolve, this.delayOpenWindowMs));
         }
+        this.afterOpenWindowDelay?.();
         if (this.openWindowError !== undefined) {
             throw this.openWindowError;
         }

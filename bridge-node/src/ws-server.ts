@@ -64,8 +64,8 @@ export interface BridgeWsServerOptions {
 
 /**
  * #426 / ADR-0023 — mints the `commandId` of a lock `command` event: a value drawn at random when the generator
- * is created (once per node process) followed by a counter, so an id one process issued is never issued again
- * by a later one. A plugin holding a command queued before a node restart cannot then be granted the permission
+ * is created (the WS server constructs one, so once per process) followed by a counter, so an id one process
+ * issued is not reused by a later one in practice (64 random bits). A plugin holding a command queued before a node restart cannot then be granted the permission
  * of a different command the new node happens to be waiting for.
  */
 export class CommandIdGenerator {
@@ -94,6 +94,8 @@ interface PendingCommand {
 /** What is remembered of a wait that ended, so a late `command_result` can be answered and, if it matters, logged. */
 interface EndedCommand {
     readonly socket: WebSocket;
+    /** For log lines: the same words the wait's own lines used. */
+    readonly label: string;
     readonly failed: boolean;
 }
 
@@ -238,7 +240,7 @@ export class BridgeWsServer {
             writtenAt: this.now(),
             beginAccepted: false,
             timer: setTimeout(() => {
-                this.#log(`The plugin did not answer ${label} (command ${commandId}) within ${timeoutMs}ms; the controller is told it failed`);
+                this.#log(`The plugin did not answer ${label} (command ${commandId}) within ${timeoutMs / 1000} seconds; the controller is told it failed`);
                 pending.end({ ok: false, message: "the Indigo plugin did not answer in time" });
             }, timeoutMs),
             end: result => {
@@ -247,7 +249,7 @@ export class BridgeWsServer {
                 }
                 state.waits.delete(commandId);
                 clearTimeout(pending.timer);
-                this.#ended.set(commandId, { socket, failed: !result.ok });
+                this.#ended.set(commandId, { socket, label, failed: !result.ok });
                 if (this.#ended.size > ENDED_COMMANDS_KEPT) {
                     const oldest = this.#ended.keys().next();
                     if (oldest.done !== true) {
@@ -261,7 +263,13 @@ export class BridgeWsServer {
         state.waits.set(commandId, pending);
         return {
             outcome,
-            cancel: reason => pending.end({ ok: false, message: reason }),
+            cancel: reason => {
+                // Only a wait that is still open is worth a line (the end is idempotent).
+                if (state.waits.get(commandId) === pending) {
+                    this.#log(`Failing ${label} (command ${commandId}): ${reason}`);
+                }
+                pending.end({ ok: false, message: reason });
+            },
         };
     }
 
@@ -313,9 +321,19 @@ export class BridgeWsServer {
             if (ended !== undefined && ended.socket === socket && ended.failed && args.ok) {
                 // Deliberately says nothing about when the Indigo call completed: the node cannot know.
                 this.#log(
-                    `The plugin reported success for command ${commandId} after the controller had been told "failed"`,
+                    `The plugin reported success for ${ended.label} (command ${commandId}) after the controller had been told "failed"`,
                 );
             }
+            return { accepted: false };
+        }
+        if (args.ok && !pending.beginAccepted) {
+            // A protocol violation: the plugin runs a command only after an accepted begin. Whatever it did, the
+            // node never gave permission, so the controller is told it failed. (`ok: false` needs no begin: a
+            // refusal is decided before one is sent.)
+            this.#log(
+                `The plugin reported success for ${pending.label} (command ${commandId}) without having been given permission to run it; the controller is told it failed`,
+            );
+            pending.end({ ok: false, message: "the Indigo plugin reported a result without permission" });
             return { accepted: false };
         }
         if (args.ok) {
