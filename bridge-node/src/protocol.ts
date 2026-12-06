@@ -22,6 +22,19 @@ export const PROTOCOL_VERSION = 2;
 export const UNATTACHED_TIMEOUT_MS = 10_000;
 
 /**
+ * #426 / ADR-0023 — how long a lock invoke waits for the plugin's `command_result` before it fails.
+ * Measured from the moment the `command` event is written. Kept at least 3 s above
+ * {@link COMMAND_BEGIN_WINDOW_MS}: those seconds are the plugin's time to act after it is given permission.
+ */
+export const COMMAND_RESULT_TIMEOUT_MS = 8_000;
+
+/**
+ * #426 / ADR-0023 — how long after the `command` event was written the node will still grant a
+ * `command_begin`. Judged when the node HANDLES the begin, not when the frame arrived.
+ */
+export const COMMAND_BEGIN_WINDOW_MS = 5_000;
+
+/**
  * Enhanced commissioning window bounds, in seconds (§3.8).
  *
  * Matter caps `CommissioningTimeout` at 900s and floors it at 180s. The cap is
@@ -420,6 +433,25 @@ export interface CommandEventData extends Record<string, unknown> {
     args: Record<string, unknown>;
 }
 
+/** #426 — how a lock invoke that waited for the plugin ended. */
+export type CommandOutcome = { ok: true } | { ok: false; message: string };
+
+/**
+ * #426 / ADR-0023 — what a command listener returns when it has put a `command` event on the wire and the
+ * invoke must now WAIT for the plugin's answer. `outcome` never rejects. `cancel` ends the wait in failure
+ * (the endpoint was removed or recreated); it is a no-op once the wait has ended.
+ */
+export interface CommandWait {
+    outcome: Promise<CommandOutcome>;
+    cancel(reason: string): void;
+}
+
+/**
+ * The §5 `command` sink. `false` = delivered to nobody (#423). A {@link CommandWait} is returned only when
+ * `awaitResult` was true AND the attached socket asked for results; otherwise the command was just handed on.
+ */
+export type CommandListener = (data: CommandEventData, awaitResult?: boolean) => void | boolean | CommandWait;
+
 /** §4.3 */
 export interface FabricInfo {
     fabricIndex: number;
@@ -697,7 +729,7 @@ export interface BridgeFacade {
      */
     onWindowClosed(listener: (reason: WindowClosedReason) => void): void;
     /** The same seam for §5 `command`, emitted when an ecosystem acts. */
-    onCommand(listener: (data: CommandEventData) => void | boolean): void;
+    onCommand(listener: CommandListener): void;
     /** The same seam for §5 `drift_detected` (§4.3). */
     onDriftDetected(listener: (drift: DriftEntry[]) => void): void;
     /**

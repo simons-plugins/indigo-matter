@@ -41,7 +41,13 @@
     "",
     "'command_unexported_device' targets an indigoDeviceId in no endpoint set, for",
     "the path where the allow-list no longer contains the device an ecosystem just",
-    "acted on (§5 / PRD §7 race row): no action, one warning."
+    "acted on (§5 / PRD §7 race row): no action, one warning.",
+    "",
+    "#426 / ADR-0023 (lock command results): 'attach_command_results' is 'attach' with the optional",
+    "`commandResults: true`; 'command_lock_with_command_id' is the `command` event a node writes to a socket",
+    "that attached with it (the id is opaque — a random per-process prefix, a dash, a counter); the",
+    "'command_begin_*' and 'command_result_*' exchanges are the two new plugin-to-node requests, each with both",
+    "answers. `accepted: false` is an ordinary result, never an error response."
   ],
   "handshake": {
     "protocolVersion": 2,
@@ -1004,6 +1010,133 @@
       "indigoDeviceId": 900007,
       "command": "lock",
       "args": {}
+    }
+  },
+  "attach_command_results": {
+    "request": {
+      "message_id": "m1",
+      "command": "attach",
+      "args": {
+        "protocolVersion": 2,
+        "pluginVersion": "2026.8.1",
+        "endpoints": [],
+        "commandResults": true
+      }
+    },
+    "response": {
+      "message_id": "m1",
+      "result": {
+        "commissioned": false,
+        "fabrics": [],
+        "endpointCount": 0,
+        "endpoints": [],
+        "drift": [],
+        "driftChecked": false,
+        "warnings": [],
+        "subscriptionChurn": {
+          "checked": true,
+          "active": false,
+          "peers": []
+        },
+        "sessionHygiene": {
+          "checked": true,
+          "peers": [],
+          "closed": {
+            "superseded": 0,
+            "dead": 0,
+            "rotated": 0
+          }
+        },
+        "failedEndpoints": []
+      }
+    }
+  },
+  "command_lock_with_command_id": {
+    "event": "command",
+    "data": {
+      "indigoDeviceId": 900007,
+      "command": "lock",
+      "args": {},
+      "commandId": "3f9a1c2b7d4e5a60-1"
+    }
+  },
+  "command_begin_accepted": {
+    "request": {
+      "message_id": "m80",
+      "command": "command_begin",
+      "args": {
+        "commandId": "3f9a1c2b7d4e5a60-1"
+      }
+    },
+    "response": {
+      "message_id": "m80",
+      "result": {
+        "accepted": true
+      }
+    }
+  },
+  "command_begin_refused": {
+    "request": {
+      "message_id": "m81",
+      "command": "command_begin",
+      "args": {
+        "commandId": "3f9a1c2b7d4e5a60-1"
+      }
+    },
+    "response": {
+      "message_id": "m81",
+      "result": {
+        "accepted": false
+      }
+    }
+  },
+  "command_result_accepted": {
+    "request": {
+      "message_id": "m82",
+      "command": "command_result",
+      "args": {
+        "commandId": "3f9a1c2b7d4e5a60-1",
+        "ok": true
+      }
+    },
+    "response": {
+      "message_id": "m82",
+      "result": {
+        "accepted": true
+      }
+    }
+  },
+  "command_result_failure_accepted": {
+    "request": {
+      "message_id": "m83",
+      "command": "command_result",
+      "args": {
+        "commandId": "3f9a1c2b7d4e5a60-1",
+        "ok": false,
+        "reason": "device not found"
+      }
+    },
+    "response": {
+      "message_id": "m83",
+      "result": {
+        "accepted": true
+      }
+    }
+  },
+  "command_result_refused": {
+    "request": {
+      "message_id": "m84",
+      "command": "command_result",
+      "args": {
+        "commandId": "3f9a1c2b7d4e5a60-1",
+        "ok": true
+      }
+    },
+    "response": {
+      "message_id": "m84",
+      "result": {
+        "accepted": false
+      }
     }
   },
   "fabrics_changed_added": {

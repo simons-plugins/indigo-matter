@@ -58,6 +58,8 @@ RESPONSES = {
     bridge_protocol.CMD_REMOVE_FABRIC: EXCHANGES["remove_fabric"]["response"],
     bridge_protocol.CMD_FACTORY_RESET: EXCHANGES["factory_reset"]["response"],
     bridge_protocol.CMD_REBUILD_ENDPOINT_MAP: EXCHANGES["rebuild_endpoint_map"]["response"],
+    bridge_protocol.CMD_COMMAND_BEGIN: EXCHANGES["command_begin_accepted"]["response"],
+    bridge_protocol.CMD_COMMAND_RESULT: EXCHANGES["command_result_accepted"]["response"],
 }
 
 KITCHEN_LAMP = EndpointSpec(
@@ -1564,3 +1566,241 @@ class TestAttachDeadlineSizing:
     def test_the_larger_of_the_two_counts_wins(self, mock_logger, monkeypatch):
         counts = self._sizes(mock_logger, monkeypatch, [KITCHEN_LAMP], 0)
         assert counts == [1]
+
+
+class TestLockCommandResults:
+    """#426 / ADR-0023, plugin side of the wire: the attach flag, the connection identity, and the
+    two requests that answer a lock command. Golden frames: BRIDGE_PROTOCOL §3.1, §3.12, §3.13."""
+
+    def test_the_handshake_attach_carries_command_results(self, mock_logger):
+        async def scenario():
+            fake = _fake()
+            client = _client(mock_logger, fake)
+            task = asyncio.create_task(client.run())
+            await client.wait_attached(timeout=2)
+            assert sent(fake, bridge_protocol.CMD_ATTACH)["args"]["commandResults"] is True
+            await client.close()
+            task.cancel()
+        run(scenario())
+
+    def test_a_re_attach_on_a_live_socket_carries_it_too(self, mock_logger):
+        """The flag belongs to the socket, so every attach must restate it."""
+        async def scenario():
+            fake = _fake()
+            client = _client(mock_logger, fake)
+            task = asyncio.create_task(client.run())
+            await client.wait_attached(timeout=2)
+            await client.attach([KITCHEN_LAMP])
+            attaches = [f for f in fake.sent if f.get("command") == bridge_protocol.CMD_ATTACH]
+            assert len(attaches) == 2
+            assert all(f["args"]["commandResults"] is True for f in attaches)
+            await client.close()
+            task.cancel()
+        run(scenario())
+
+    def test_the_attach_after_a_reconnect_carries_it(self, mock_logger):
+        async def scenario():
+            fakes = [_fake(), _fake()]
+            index = {"i": 0}
+
+            def connect(_uri):
+                i = index["i"]
+                index["i"] += 1
+                return returns(fakes[min(i, 1)])
+
+            async def fake_sleep(_delay):
+                await asyncio.sleep(0)
+
+            client = _client(mock_logger, fakes[0], connect=connect, sleep=fake_sleep)
+            task = asyncio.create_task(client.run())
+            await client.wait_connected(timeout=2)
+            await fakes[0].close()
+            await settle(lambda: bridge_protocol.CMD_ATTACH in fakes[1].sent_commands())
+            assert sent(fakes[1], bridge_protocol.CMD_ATTACH)["args"]["commandResults"] is True
+            await client.close()
+            task.cancel()
+        run(scenario())
+
+    def test_a_command_id_is_parsed_and_absent_means_none(self):
+        with_id = bridge_protocol.parse_command(FRAMES["command_lock_with_command_id"]["data"])
+        without = bridge_protocol.parse_command(FRAMES["command_lock"]["data"])
+        assert with_id.command_id == "3f9a1c2b7d4e5a60-1"
+        assert without.command_id is None
+
+    @pytest.mark.parametrize("bad", ["", 7, ["x"], {"a": 1}])
+    def test_an_unusable_command_id_is_not_read_as_absent(self, bad):
+        """Absent would dispatch a command the node is waiting on, with no permission asked."""
+        data = {**FRAMES["command_lock"]["data"], "commandId": bad}
+        with pytest.raises(ValueError):
+            bridge_protocol.parse_command(data)
+
+    def test_a_null_command_id_is_absent(self):
+        data = {**FRAMES["command_lock"]["data"], "commandId": None}
+        assert bridge_protocol.parse_command(data).command_id is None
+
+    def test_an_unparseable_command_is_logged_and_not_delivered(self, mock_logger):
+        received = []
+
+        async def scenario():
+            fake = _fake()
+            client = _client(mock_logger, fake, on_command=received.append)
+            task = asyncio.create_task(client.run())
+            await client.wait_connected(timeout=2)
+            await fake.push_event("command", {**FRAMES["command_lock"]["data"], "commandId": 5})
+            await settle(lambda: mock_logger.exception.called)
+            assert client.connected
+            await client.close()
+            task.cancel()
+        run(scenario())
+        assert received == []
+        assert mock_logger.exception.called
+
+    def test_each_connection_gets_a_new_identity_and_commands_are_stamped_with_it(self, mock_logger):
+        received = []
+
+        async def scenario():
+            fakes = [_fake(), _fake()]
+            index = {"i": 0}
+
+            def connect(_uri):
+                i = index["i"]
+                index["i"] += 1
+                return returns(fakes[min(i, 1)])
+
+            async def fake_sleep(_delay):
+                await asyncio.sleep(0)
+
+            client = _client(mock_logger, fakes[0], connect=connect, sleep=fake_sleep,
+                             on_command=received.append)
+            assert client.connection_id == 0
+            task = asyncio.create_task(client.run())
+            await client.wait_connected(timeout=2)
+            first = client.connection_id
+            await fakes[0].push_event("command", FRAMES["command_lock_with_command_id"]["data"])
+            await settle(lambda: received)
+            await fakes[0].close()
+            await settle(lambda: client.connection_id != first)
+            await client.wait_connected(timeout=2)
+            await fakes[1].push_event("command", FRAMES["command_lock_with_command_id"]["data"])
+            await settle(lambda: len(received) == 2)
+            assert first >= 1 and client.connection_id == first + 1
+            assert [c.connection_id for c in received] == [first, first + 1]
+            await client.close()
+            task.cancel()
+        run(scenario())
+
+    def test_connection_ids_are_unique_across_client_objects(self, mock_logger):
+        """A command stamped by a replaced client must never match the new client's id."""
+        async def scenario():
+            ids = []
+            for _ in range(2):
+                fake = _fake()
+                client = _client(mock_logger, fake)
+                assert client.connection_id == 0
+                task = asyncio.create_task(client.run())
+                await client.wait_connected(timeout=2)
+                ids.append(client.connection_id)
+                await client.close()
+                task.cancel()
+            assert ids[0] >= 1 and ids[1] >= 1 and ids[0] != ids[1]
+        run(scenario())
+
+    def test_command_begin_sends_the_golden_frame_and_reads_accepted(self, mock_logger):
+        async def scenario():
+            fake = _fake()
+            client = _client(mock_logger, fake)
+            task = asyncio.create_task(client.run())
+            await client.wait_attached(timeout=2)
+            assert await client.command_begin("3f9a1c2b7d4e5a60-1", client.connection_id) is True
+            frame = sent(fake, bridge_protocol.CMD_COMMAND_BEGIN)
+            assert frame["args"] == EXCHANGES["command_begin_accepted"]["request"]["args"]
+            await client.close()
+            task.cancel()
+        run(scenario())
+
+    def test_only_accepted_true_is_a_yes(self, mock_logger):
+        """`false`, a missing key, a truthy non-bool and no result at all are all refusals."""
+        async def scenario():
+            for body, expected in ((EXCHANGES["command_begin_refused"]["response"], False),
+                                   ({"message_id": "x", "result": {}}, False),
+                                   ({"message_id": "x", "result": {"accepted": "yes"}}, False),
+                                   ({"message_id": "x", "result": None}, False)):
+                fake = _fake(responder=golden_responder({bridge_protocol.CMD_COMMAND_BEGIN: body}))
+                client = _client(mock_logger, fake)
+                task = asyncio.create_task(client.run())
+                await client.wait_attached(timeout=2)
+                assert await client.command_begin("id-1", client.connection_id) is expected
+                await client.close()
+                task.cancel()
+        run(scenario())
+
+    def test_an_error_response_to_command_begin_raises(self, mock_logger):
+        async def scenario():
+            error = {"message_id": "x", "error_code": bridge_protocol.ERR_NOT_ATTACHED,
+                     "details": "superseded"}
+            fake = _fake(responder=golden_responder({bridge_protocol.CMD_COMMAND_BEGIN: error}))
+            client = _client(mock_logger, fake)
+            task = asyncio.create_task(client.run())
+            await client.wait_attached(timeout=2)
+            with pytest.raises(bridge_protocol.BridgeProtocolError):
+                await client.command_begin("id-1", client.connection_id)
+            await client.close()
+            task.cancel()
+        run(scenario())
+
+    def test_a_command_from_an_earlier_connection_sends_no_command_begin(self, mock_logger):
+        async def scenario():
+            fake = _fake()
+            client = _client(mock_logger, fake)
+            task = asyncio.create_task(client.run())
+            await client.wait_attached(timeout=2)
+            with pytest.raises(bridge_client.StaleConnection):
+                await client.command_begin("id-1", client.connection_id - 1)
+            assert bridge_protocol.CMD_COMMAND_BEGIN not in fake.sent_commands()
+            await client.close()
+            task.cancel()
+        run(scenario())
+
+    def test_command_begin_on_a_closed_client_is_stale_not_sent(self, mock_logger):
+        async def scenario():
+            fake = _fake()
+            client = _client(mock_logger, fake)
+            task = asyncio.create_task(client.run())
+            await client.wait_attached(timeout=2)
+            connection = client.connection_id
+            await client.close()
+            with pytest.raises(bridge_client.StaleConnection):
+                await client.command_begin("id-1", connection)
+            assert bridge_protocol.CMD_COMMAND_BEGIN not in fake.sent_commands()
+            task.cancel()
+        run(scenario())
+
+    def test_command_result_sends_the_golden_frames(self, mock_logger):
+        async def scenario():
+            fake = _fake()
+            client = _client(mock_logger, fake)
+            task = asyncio.create_task(client.run())
+            await client.wait_attached(timeout=2)
+            assert await client.command_result("3f9a1c2b7d4e5a60-1", True) is True
+            assert sent(fake, bridge_protocol.CMD_COMMAND_RESULT)["args"] == \
+                EXCHANGES["command_result_accepted"]["request"]["args"]
+            await client.command_result("3f9a1c2b7d4e5a60-1", False, "device not found")
+            assert sent(fake, bridge_protocol.CMD_COMMAND_RESULT)["args"] == \
+                EXCHANGES["command_result_failure_accepted"]["request"]["args"]
+            await client.close()
+            task.cancel()
+        run(scenario())
+
+    def test_command_result_never_raises_and_says_false_when_not_wanted(self, mock_logger):
+        async def scenario():
+            refused = EXCHANGES["command_result_refused"]["response"]
+            fake = _fake(responder=golden_responder({bridge_protocol.CMD_COMMAND_RESULT: refused}))
+            client = _client(mock_logger, fake)
+            task = asyncio.create_task(client.run())
+            await client.wait_attached(timeout=2)
+            assert await client.command_result("id-1", True) is False       # node: not wanted
+            await fake.close()                                              # socket gone
+            assert await client.command_result("id-1", True) is False       # must not raise
+            await client.close()
+            task.cancel()
+        run(scenario())

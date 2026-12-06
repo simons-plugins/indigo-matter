@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import {
     type BridgeFacade,
     type CommandEventData,
+    type CommandListener,
     type CommissioningWindowResult,
     type DriftEntry,
     type EndpointSpec,
@@ -70,6 +71,14 @@ export interface GoldenFrames {
     command_set_level: GoldenEvent;
     command_set_color_temp: GoldenEvent;
     command_set_color: GoldenEvent;
+    /** #426 / ADR-0023 — the lock-command-result frames. */
+    attach_command_results: GoldenExchange;
+    command_lock_with_command_id: GoldenEvent;
+    command_begin_accepted: GoldenExchange;
+    command_begin_refused: GoldenExchange;
+    command_result_accepted: GoldenExchange;
+    command_result_failure_accepted: GoldenExchange;
+    command_result_refused: GoldenExchange;
     attach_with_endpoints: GoldenExchange;
     /** #379 — an attach that succeeds while one of three devices failed. */
     attach_with_failed_endpoint: GoldenExchange;
@@ -280,9 +289,11 @@ export class StubBridge implements BridgeFacade {
      * arrives and the out-of-order bug never shows.
      */
     delayOpenWindowMs = 0;
+    /** Runs once the `delayOpenWindowMs` delay is over, still inside the handler: lets a test move a clock then. */
+    afterOpenWindowDelay?: () => void;
     readonly openWindowCalls: number[] = [];
     #windowClosed?: (reason: WindowClosedReason) => void;
-    #command?: (data: CommandEventData) => void | boolean;
+    #command?: CommandListener;
 
     /**
      * Makes `get_status` answer something `JSON.stringify` cannot encode, so
@@ -472,14 +483,14 @@ export class StubBridge implements BridgeFacade {
     lastStates?: Record<string, unknown>;
     lastReachable?: boolean;
 
-    onCommand(listener: (data: CommandEventData) => void | boolean): void {
+    onCommand(listener: CommandListener): void {
         this.#command = listener;
     }
 
     /** Stand in for an ecosystem acting on an endpoint. */
-    emitCommand(data: CommandEventData): void | boolean {
+    emitCommand(data: CommandEventData, awaitResult?: boolean): ReturnType<CommandListener> | undefined {
         this.commands.push(data);
-        return this.#command?.(data);
+        return this.#command?.(data, awaitResult);
     }
 
     getPairing(): PairingReport {
@@ -506,6 +517,7 @@ export class StubBridge implements BridgeFacade {
         if (this.delayOpenWindowMs > 0) {
             await new Promise(resolve => setTimeout(resolve, this.delayOpenWindowMs));
         }
+        this.afterOpenWindowDelay?.();
         if (this.openWindowError !== undefined) {
             throw this.openWindowError;
         }

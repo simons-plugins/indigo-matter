@@ -12,6 +12,7 @@ from concurrent.futures import Future
 from typing import Any, Callable, Optional
 
 import protocol
+from bridge_client import StaleConnection
 
 _CLOSE = object()
 
@@ -283,6 +284,14 @@ class FakeBridgeClient:
         #: What ``get_pairing`` answers (§3.7). Read on every attach since the
         #: §5.5 window readout stopped trusting its own cache.
         self.pairing = None
+        #: #426 / ADR-0023. The current connection of this client, as ``BridgeClient.connection_id``.
+        self.connection_id = 1
+        #: What ``command_begin`` answers: ``True``/``False``, or an exception to raise (an error
+        #: response, a dead socket). A command stamped with another connection raises
+        #: ``StaleConnection`` and records nothing, as the real client sends nothing.
+        self.begin_answer = True
+        #: What ``command_result`` returns: whether the node still wanted the result.
+        self.result_accepted = True
 
     # -- the recorded surface -------------------------------------------
     async def run(self):
@@ -305,6 +314,18 @@ class FakeBridgeClient:
 
     async def set_state(self, device_id, states):
         return self._record("set_state", device_id, dict(states))
+
+    async def command_begin(self, command_id, connection_id, timeout=None):
+        if connection_id != self.connection_id:
+            raise StaleConnection(f"connection {connection_id} is not {self.connection_id}")
+        self._record("command_begin", command_id)
+        if isinstance(self.begin_answer, BaseException):
+            raise self.begin_answer
+        return self.begin_answer
+
+    async def command_result(self, command_id, ok, reason=None, timeout=None):
+        self._record("command_result", command_id, ok, reason)
+        return self.result_accepted
 
     async def set_reachable(self, device_id, reachable, timeout=None):
         return self._record("set_reachable", device_id, reachable)

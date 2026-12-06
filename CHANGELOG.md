@@ -3,6 +3,24 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.43.2 — A lock or unlock Indigo could not carry out will show as failed in the Home app (#426), not in use yet
+
+- Once bridge node 0.19.3 is installed (see below), a lock or unlock from a controller such as Apple Home will no
+  longer be reported as "done" before it is known to have gone anywhere. Today the controller is told "done" as soon
+  as the bridge node has passed the request to the plugin, even if the plugin then could not hand it to Indigo (the
+  device is gone, Indigo failed to answer, the command raised) or the plugin was held up so long behind another
+  device that it ran the command only much later. With 0.19.3 the plugin will tell the bridge node what happened to
+  each lock or unlock, and the controller will show a failure when Indigo did not carry it out. The plugin asks the
+  bridge node for permission just before it calls Indigo, and does not call Indigo if more than 5 seconds have
+  passed or the bridge node has given up on it. A command that was already running in Indigo when the 8-second
+  limit passed can still complete after the controller shows a failure; the lock's own state is the truth. The
+  Indigo log will say, in one line, when a lock command was not run and why. "Carried out" means the call to Indigo
+  returned; it does not confirm the bolt moved, which is still shown only by the lock's own state.
+- **This takes effect only with bridge node 0.19.3, which this release does not yet publish or install.** The plugin
+  still installs 0.19.2, and with 0.19.2 behaviour is exactly as before, apart from one clearer log line when Indigo
+  fails to look up a device for a command. That node sends no command id, so the plugin asks for no permission and
+  sends no answers. The release that publishes 0.19.3 and makes the plugin install it follows (ADR-0023).
+
 ## 2026.43.1 — Design record for lock commands (no behaviour change)
 
 - Docs only: ADR-0023 (accepted) sets out how a lock or unlock from a controller will be answered only after the

@@ -86,6 +86,9 @@ import { Status, StatusResponseError } from "@matter/main/types";
 
 import {
     type CommandEventData,
+    type CommandListener,
+    type CommandOutcome,
+    type CommandWait,
     describeErrorWithStack,
     type EndpointSpec,
     ErrorCode,
@@ -601,8 +604,13 @@ interface CommandSink {
      * client attached, or the write failed); anything else means it was handed on. Only the
      * `failWithoutSink` roles read it (#423).
      */
-    emit: (data: CommandEventData) => void | boolean;
+    emit: CommandListener;
     log: (message: string) => void;
+    /**
+     * #426 — `cancel` of every lock invoke currently waiting on the plugin for this endpoint. Run when the
+     * endpoint is removed or its sink is replaced (recreated), so no invoke outlives the endpoint it was for.
+     */
+    inflight: Set<(reason: string) => void>;
     /** #203 — where this endpoint's timed-on countdown marker lives; see {@link CountdownHooks}. */
     countdown?: CountdownHooks;
 }
@@ -684,7 +692,7 @@ function emitCommand(
     command: string,
     args: Record<string, unknown>,
     failWithoutSink = false,
-): void {
+): MaybePromise {
     const sink = COMMAND_SINKS.get(endpointId);
     if (sink === undefined) {
         logger.warn(`Dropped ${command} for ${endpointId}: no command sink is registered for that endpoint`);
@@ -696,9 +704,12 @@ function emitCommand(
         }
         return;
     }
-    let delivered = true;
+    let delivered: boolean | CommandWait = true;
     try {
-        delivered = sink.emit({ indigoDeviceId: sink.indigoDeviceId, command, args }) !== false;
+        // `failWithoutSink` roles ask to WAIT for the plugin's answer (#426). Whether they do is the
+        // listener's decision, made from the socket the event is written to.
+        const handedOn = sink.emit({ indigoDeviceId: sink.indigoDeviceId, command, args }, failWithoutSink);
+        delivered = typeof handedOn === "object" ? handedOn : handedOn !== false;
     } catch (error) {
         delivered = false;
         try {
@@ -710,11 +721,32 @@ function emitCommand(
     // #423: a sink exists for every restored endpoint and survives the plugin's
     // socket closing, so a sink existing does not mean the plugin is there. The
     // answer that matters is whether the event actually went anywhere.
-    if (!delivered && failWithoutSink) {
+    if (delivered === false && failWithoutSink) {
         throw new StatusResponseError(
             `${command} cannot be delivered: the Indigo plugin is not connected to this bridge`,
             Status.Failure,
         );
+    }
+    if (typeof delivered === "object") {
+        return awaitPlugin(sink, command, delivered);
+    }
+}
+
+/**
+ * #426 / ADR-0023 — hold a lock invoke open until the plugin answers, and turn a failed wait into the
+ * Matter `Failure` status the other undeliverable lock paths use. `ok: true` writes nothing: `lockState`
+ * still moves only on the plugin's `set_state`.
+ */
+async function awaitPlugin(sink: CommandSink, command: string, wait: CommandWait): Promise<void> {
+    sink.inflight.add(wait.cancel);
+    let outcome: CommandOutcome;
+    try {
+        outcome = await wait.outcome;
+    } finally {
+        sink.inflight.delete(wait.cancel);
+    }
+    if (!outcome.ok) {
+        throw new StatusResponseError(`${command} failed: ${outcome.message}`, Status.Failure);
     }
 }
 
@@ -1156,7 +1188,9 @@ class IndigoLevelControlServer extends LevelControlServer.with("Lighting", "OnOf
         // passes a number for targetLevel — but recorded so a future change
         // that makes it reachable fails loudly instead of surprising.
         const level = clamp(targetLevel ?? this.currentLevel, this.minLevel, this.maxLevel);
-        const setLevel = (): void => emitCommand(this.endpoint.id, "setLevel", { level: matterToPercent(level) });
+        const setLevel = (): void => {
+            emitCommand(this.endpoint.id, "setLevel", { level: matterToPercent(level) });
+        };
         if (!withOnOff) {
             setLevel();
             return;
@@ -1547,12 +1581,20 @@ class IndigoDoorLockServer extends DoorLockServer.with() {
     // `operatingMode$Changing` guard refuses everything else with ConstraintError. Nothing is overridden here.
     // Advertising NoRemoteLockUnlock as unsupported deviates from the spec on purpose: see `doorLockDefaults()`.
 
+    // #426 / ADR-0023: the invoke below waits for the plugin's answer. By default matter.js holds this behaviour's
+    // state lock until the handler's promise settles, and the plugin's `set_state` for this same lock needs that
+    // lock. Frames from one socket are handled in order, so a `set_state` ahead of the `command_result` would wait
+    // on the invoke while the invoke waited on the result queued behind it: a successful lock reported as failed
+    // after the full wait, with every later frame on the socket stalled. These overrides write no state, so they
+    // need no lock. (matter.js's GeneralCommissioningServer does the same.)
+    static override readonly lockOnInvoke = false;
+
     override lockDoor(): MaybePromise {
-        emitCommand(this.endpoint.id, "lock", {}, true);
+        return emitCommand(this.endpoint.id, "lock", {}, true);
     }
 
     override unlockDoor(): MaybePromise {
-        emitCommand(this.endpoint.id, "unlock", {}, true);
+        return emitCommand(this.endpoint.id, "unlock", {}, true);
     }
 
     /**
@@ -3533,7 +3575,7 @@ export function isEcosystemChange(context: unknown): boolean {
 export function watchCommands(
     endpoint: Endpoint,
     spec: { indigoDeviceId: number; role: RoleValue; publishedAs: string },
-    emit: (data: CommandEventData) => void | boolean,
+    emit: CommandListener,
     log: (message: string) => void = () => {},
     countdown?: CountdownHooks,
 ): () => void {
@@ -3543,8 +3585,15 @@ export function watchCommands(
     // keyed on `endpoint.id`/`Endpoint.id`, which IS `spec.publishedAs` (see
     // {@link createEndpoint}) — the sink has to be found under the same key.
     const endpointId = spec.publishedAs;
-    COMMAND_SINKS.set(endpointId, { indigoDeviceId: spec.indigoDeviceId, emit, log, countdown });
-    teardown.push(() => COMMAND_SINKS.delete(endpointId));
+    // A sink already under this id belongs to an endpoint being recreated: end its waiting invokes, they were for
+    // the old endpoint (#426).
+    cancelInflight(COMMAND_SINKS.get(endpointId), "the endpoint was recreated");
+    const sink: CommandSink = { indigoDeviceId: spec.indigoDeviceId, emit, log, inflight: new Set(), countdown };
+    COMMAND_SINKS.set(endpointId, sink);
+    teardown.push(() => {
+        cancelInflight(sink, "the endpoint was removed");
+        COMMAND_SINKS.delete(endpointId);
+    });
 
     const unwatch = (): void => {
         for (const off of teardown) {
@@ -3564,6 +3613,17 @@ export function watchCommands(
     }
 
     return unwatch;
+}
+
+/** #426 — fail every lock invoke still waiting on this sink's plugin. */
+function cancelInflight(sink: CommandSink | undefined, reason: string): void {
+    if (sink === undefined) {
+        return;
+    }
+    for (const cancel of [...sink.inflight]) {
+        cancel(reason);
+    }
+    sink.inflight.clear();
 }
 
 /** {@link watchCommands}'s observable half, extracted so its throws can unwind the sink. */
