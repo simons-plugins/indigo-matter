@@ -265,8 +265,9 @@ export class BridgeWsServer {
         };
     }
 
+    /** Monotonic by default: a wall-clock step (NTP, a manual change) must not stretch or cut the window. */
     private now(): number {
-        return (this.options.now ?? Date.now)();
+        return (this.options.now ?? (() => performance.now()))();
     }
 
     /** #426 — fail every wait held on a socket that is no longer the attached client, or is going away. */
