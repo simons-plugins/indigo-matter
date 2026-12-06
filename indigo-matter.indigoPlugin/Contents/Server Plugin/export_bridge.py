@@ -2150,7 +2150,7 @@ class ExportBridge:
             # With a commandId the controller is answered "failed" (the result below), so it does
             # not still show the state it asked for; without one it was told "done" already.
             aftermath = ("The controller (for example Apple Home) is told the command failed, and "
-                         "the real state is pushed back as well." if command.command_id else
+                         "Indigo tries to push the real state back as well." if command.command_id else
                          "The ecosystem still shows the state it asked for; pushing the real one back.")
             self._logger.error(
                 "Matter bridge: %r failed for device %s (%s) with args %r — %s. %s",
