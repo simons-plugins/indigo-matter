@@ -23,12 +23,13 @@ import logging
 from typing import Any, Optional
 
 from mired_units import kelvin_to_mireds, mireds_to_kelvin
-from .base import IndigoDeviceSpec, MatterCommand, base_props, node_endpoint
+from .base import IndigoDeviceSpec, MatterCommand, NothingSentLogged, base_props, node_endpoint
 from .electrical import meter_props
 from .level_control import LevelControlHandler
-from .settings import ATTR_START_UP_COLOR_TEMPERATURE_MIREDS, SETTINGS
+from .settings import ATTR_ATTRIBUTE_LIST, ATTR_START_UP_COLOR_TEMPERATURE_MIREDS, SETTINGS, implements
 
 CLUSTER_COLOR_CONTROL = 0x0300
+DEVICE_TYPE_COLOR_DIMMER = "matterColorDimmer"
 
 # ColorCapabilities (0x400A) bits — Matter spec.
 CAP_HUE_SATURATION = 0x01
@@ -105,10 +106,67 @@ def matter_xy_to_rgb(raw_x: int, raw_y: int, brightness: float = 1.0) -> tuple[i
     )
 
 
+# ColorControl attributes whose presence in the AttributeList means the lamp does colour
+# (CurrentHue/CurrentSaturation, CurrentX/CurrentY) or white temperature (ColorTemperatureMireds).
+_COLOUR_ATTRIBUTES = (0x0000, 0x0001, 0x0003, 0x0004)
+_CT_ATTRIBUTE = 0x0007
+# Booleans the evidence decides; WhiteTemperatureMin/Max are seeded alongside white temperature.
+_CLAIM_KEYS = ("SupportsColor", "SupportsRGB", "SupportsWhite", "SupportsWhiteTemperature")
+_CT_RANGE_KEYS = ("WhiteTemperatureMin", "WhiteTemperatureMax")
+
+
+def colour_evidence(node: Any, endpoint: Any) -> Optional[tuple[bool, bool]]:
+    """``(does_colour, does_white_temperature)`` from the lamp's own ColorControl AttributeList
+    (ADR-0003), or ``None`` when that list is not known. None is not "neither": callers must
+    claim nothing for a NEW device and leave an EXISTING device's props alone."""
+    attributes = getattr(node, "attributes", None) or {}
+    attribute_list = attributes.get((int(endpoint.endpoint_id), CLUSTER_COLOR_CONTROL, ATTR_ATTRIBUTE_LIST))
+    does_ct = implements(attribute_list, _CT_ATTRIBUTE)
+    if does_ct is None:
+        return None
+    return any(implements(attribute_list, attr) for attr in _COLOUR_ATTRIBUTES), does_ct
+
+
+def colour_props(node: Any, endpoint: Any) -> dict:
+    """The colour props a lamp has earned: a lamp gets no capability it has not claimed (#445).
+
+    Indigo's dimmer props nest (SDK Relay-and-Dimmer example): SupportsRGB and SupportsWhite
+    both require SupportsColor, and SupportsWhiteTemperature requires SupportsWhite. So a
+    white-spectrum lamp is Color + White + WhiteTemperature with RGB off; a colour-only lamp
+    is Color + RGB; an unknown one is a plain dimmer (every flag False)."""
+    does_colour, does_ct = colour_evidence(node, endpoint) or (False, False)
+    props: dict = {
+        "SupportsColor": does_colour or does_ct,
+        "SupportsRGB": does_colour,
+        "SupportsWhite": does_ct,
+        "SupportsWhiteTemperature": does_ct,
+        "SupportsRGBandWhiteSimultaneously": False,
+    }
+    if does_ct:
+        props.update({"WhiteTemperatureMin": 2000, "WhiteTemperatureMax": 6500})
+    return props
+
+
+def colour_prop_changes(node: Any, endpoint: Any, current: Any) -> dict:
+    """What must change in an EXISTING colour dimmer's props to match its evidence.
+
+    Exact in both directions (upgrade when the lamp later claims CT/colour, downgrade a lamp an
+    older version created full-colour) but empty when the evidence is unknown: a transient
+    missing AttributeList must never strip a working lamp."""
+    if colour_evidence(node, endpoint) is None:
+        return {}
+    wanted = colour_props(node, endpoint)
+    changes = {key: wanted[key] for key in _CLAIM_KEYS if bool(current.get(key)) != wanted[key]}
+    for key in _CT_RANGE_KEYS:
+        if key in wanted and not current.get(key):
+            changes[key] = wanted[key]
+    return changes
+
+
 class ColorControlHandler(LevelControlHandler):
     cluster_id = 0x0300
     cluster_name = "ColorControl"
-    device_type_id = "matterColorDimmer"
+    device_type_id = DEVICE_TYPE_COLOR_DIMMER
 
     ATTR_CURRENT_HUE = 0x0000
     ATTR_CURRENT_SATURATION = 0x0001
@@ -142,15 +200,9 @@ class ColorControlHandler(LevelControlHandler):
         # white-temperature support and rejects 'whiteTemperature' as an
         # invalid color level key. (Matches the Indigo SDK's
         # Relay-and-Dimmer example, which sets these via device props.)
-        props.update({
-            "SupportsColor": True,
-            "SupportsRGB": True,
-            "SupportsWhite": True,
-            "SupportsWhiteTemperature": True,
-            "SupportsRGBandWhiteSimultaneously": False,
-            "WhiteTemperatureMin": 2000,
-            "WhiteTemperatureMax": 6500,
-        })
+        # What the lamp gets is what it claims (#445); an unread AttributeList
+        # means a plain dimmer now, healed by device_sync when the list arrives.
+        props.update(colour_props(node, endpoint))
         # See electrical.meter_props for why these must be set at creation.
         props.update(meter_props(endpoint))
         return [
@@ -203,7 +255,7 @@ class ColorControlHandler(LevelControlHandler):
             raw_x = int(value) if attribute_id == self.ATTR_CURRENT_X else int(states.get("colorX", 0) or 0)
             raw_y = int(value) if attribute_id == self.ATTR_CURRENT_Y else int(states.get("colorY", 0) or 0)
             updates: dict = {"colorX": raw_x, "colorY": raw_y}
-            if raw_x and raw_y:
+            if raw_x and raw_y and "redLevel" in states:
                 brightness = float(states.get("brightnessLevel", 100) or 100) / 100.0
                 red, green, blue = matter_xy_to_rgb(raw_x, raw_y, brightness)
                 updates.update({"redLevel": red, "greenLevel": green, "blueLevel": blue})
@@ -213,6 +265,8 @@ class ColorControlHandler(LevelControlHandler):
         # Hue/sat arrive one at a time; combine with the device's current RGB to
         # keep the other component and the brightness (value) coherent.
         states = getattr(indigo_dev, "states", {}) or {}
+        if "redLevel" not in states:
+            return {}  # not claimed as an RGB lamp (#445): Indigo has no colour channels to write
         red = float(states.get("redLevel", 0) or 0)
         green = float(states.get("greenLevel", 0) or 0)
         blue = float(states.get("blueLevel", 0) or 0)
@@ -247,7 +301,10 @@ class ColorControlHandler(LevelControlHandler):
         # One single-key call per channel, clearErrorState=False BY KEYWORD: the batch
         # updateStatesOnServer always clears the device's error flag, and an echo of what
         # the user asked for is no evidence the device is reachable (issue #390).
+        held = getattr(indigo_dev, "states", None) or {}
         for key, value in states.items():
+            if key not in held:
+                continue  # a channel this lamp never claimed (#445): Indigo has no such state
             try:
                 updater(key, value=value, clearErrorState=False)
             except Exception as exc:  # pylint: disable=broad-except
@@ -262,8 +319,16 @@ class ColorControlHandler(LevelControlHandler):
                     'optimistic echo of "%s" failed on device %s (%s): %s',
                     key, getattr(indigo_dev, "id", "?"), getattr(indigo_dev, "name", "?"), exc)
 
+    @staticmethod
+    def _refuse_unclaimed(indigo_dev: Any, what: str) -> NothingSentLogged:
+        """Say why a colour action is not sent (the lamp never claimed it); one line, nothing sent."""
+        logging.getLogger("Plugin").warning(
+            '"%s" does not report %s, so the request was not sent', getattr(indigo_dev, "name", "?"), what)
+        return NothingSentLogged()
+
     def _set_color(self, indigo_dev: Any, values: dict):
         node_id, endpoint_id = node_endpoint(indigo_dev)
+        claimed = getattr(indigo_dev, "pluginProps", None) or {}
         states = getattr(indigo_dev, "states", {}) or {}
         white_temp = values.get("whiteTemperature")
         white_level = values.get("whiteLevel")
@@ -285,6 +350,10 @@ class ColorControlHandler(LevelControlHandler):
         # Matter colour lights have no separate white channel — white mode IS
         # colour-temperature mode, and intensity is LevelControl — so the W
         # slider becomes CT(current/requested temperature) + MoveToLevelWithOnOff.
+        if (white_temp or white_level is not None and not rgb_requested) \
+                and not claimed.get("SupportsWhiteTemperature"):
+            # Checked before either white branch: a temperature sent WITH an RGB value takes the second.
+            return self._refuse_unclaimed(indigo_dev, "white temperature")
         if (white_temp or white_level is not None) and not rgb_requested:
             kelvin = float(white_temp) if white_temp else float(
                 states.get("whiteTemperature", 0) or 2700
@@ -298,6 +367,8 @@ class ColorControlHandler(LevelControlHandler):
             return commands if len(commands) > 1 else commands[0]
         if white_temp:
             return ct_command(float(white_temp))
+        if not claimed.get("SupportsRGB"):
+            return self._refuse_unclaimed(indigo_dev, "colour")
         red = float(values.get("redLevel", states.get("redLevel", 0)) or 0)
         green = float(values.get("greenLevel", states.get("greenLevel", 0)) or 0)
         blue = float(values.get("blueLevel", states.get("blueLevel", 0)) or 0)

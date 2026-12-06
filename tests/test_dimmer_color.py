@@ -30,6 +30,24 @@ COLOR_NODE = {
 }
 
 
+# ColorControl AttributeLists (0xFFFB). KAJPLATS is the real IKEA white-spectrum bulb of issue #445.
+KAJPLATS_ATTRS = [2, 7, 8, 15, 16, 16385, 16394, 16395, 16396, 16397, 16400, 65528, 65529, 65531, 65532, 65533]
+FULL_COLOUR_ATTRS = [0, 1, 3, 4, 7, 8, 15, 16394, 65528, 65529, 65531, 65532, 65533]
+COLOUR_ONLY_ATTRS = [0, 1, 3, 4, 8, 15, 16394, 65528, 65529, 65531, 65532, 65533]
+
+
+def _with_attribute_list(raw, attribute_list):
+    out = {**raw, "attributes": dict(raw["attributes"])}
+    if attribute_list is not None:
+        out["attributes"]["1/768/65531"] = list(attribute_list)
+    return out
+
+
+# Props a lamp that claims colour AND white temperature carries (what colour_props yields).
+_FULL_COLOUR = {"nodeId": "9", "endpointId": "1", "SupportsColor": True, "SupportsRGB": True,
+                "SupportsWhite": True, "SupportsWhiteTemperature": True}
+
+
 def _ep(node, eid):
     return next(e for e in node.endpoints if e.endpoint_id == eid)
 
@@ -123,7 +141,7 @@ def test_color_temp_skipped_when_device_lacks_white_temp_state():
 
 
 def test_color_spec_sets_color_support_props():
-    node = parse_node(COLOR_NODE, "RGB Lamp")
+    node = parse_node(_with_attribute_list(COLOR_NODE, FULL_COLOUR_ATTRS), "RGB Lamp")
     spec = HandlerRegistry().handlers_for_endpoint(node, _ep(node, 1))[0]
     assert spec.props["SupportsColor"] is True
     assert spec.props["SupportsRGB"] is True
@@ -144,7 +162,7 @@ def test_color_hue_update_recomputes_rgb():
 def test_set_color_levels_builds_hue_sat_command(mock_indigo_base):
     import indigo
     h = ColorControlHandler()
-    dev = SimpleNamespace(pluginProps={"nodeId": "9", "endpointId": "1"}, states={})
+    dev = SimpleNamespace(pluginProps=dict(_FULL_COLOUR), states={})
     action = SimpleNamespace(deviceAction=indigo.kDeviceAction.SetColorLevels,
                              actionValue={"redLevel": 0, "greenLevel": 0, "blueLevel": 100})
     cmd = h.handle_indigo_action(dev, action)
@@ -155,7 +173,7 @@ def test_set_color_levels_builds_hue_sat_command(mock_indigo_base):
 def test_set_color_temperature_command(mock_indigo_base):
     import indigo
     h = ColorControlHandler()
-    dev = SimpleNamespace(pluginProps={"nodeId": "9", "endpointId": "1"}, states={})
+    dev = SimpleNamespace(pluginProps=dict(_FULL_COLOUR), states={})
     action = SimpleNamespace(deviceAction=indigo.kDeviceAction.SetColorLevels,
                              actionValue={"whiteTemperature": 2700})
     cmd = h.handle_indigo_action(dev, action)
@@ -166,7 +184,7 @@ def test_set_color_temperature_command(mock_indigo_base):
 def test_color_dimmer_inherits_onoff_and_brightness(mock_indigo_base):
     import indigo
     h = ColorControlHandler()
-    dev = SimpleNamespace(pluginProps={"nodeId": "9", "endpointId": "1"}, brightness=0, states={})
+    dev = SimpleNamespace(pluginProps=dict(_FULL_COLOUR), brightness=0, states={})
     on = h.handle_indigo_action(dev, SimpleNamespace(deviceAction=indigo.kDeviceAction.TurnOn))
     assert on.cluster == 0x0006 and on.command == "On"
     setb = h.handle_indigo_action(dev, SimpleNamespace(deviceAction=indigo.kDeviceAction.SetBrightness, actionValue=100))
@@ -183,7 +201,7 @@ def test_kelvin_to_mireds_zero_guard():
 def test_set_color_falls_back_to_device_states_when_no_rgb(mock_indigo_base):
     import indigo
     h = ColorControlHandler()
-    dev = SimpleNamespace(pluginProps={"nodeId": "9", "endpointId": "1"},
+    dev = SimpleNamespace(pluginProps=dict(_FULL_COLOUR),
                           states={"redLevel": 100, "greenLevel": 0, "blueLevel": 0})
     cmd = h.handle_indigo_action(dev, SimpleNamespace(
         deviceAction=indigo.kDeviceAction.SetColorLevels, actionValue={}))
@@ -214,7 +232,7 @@ def test_xy_only_device_gets_move_to_color(mock_indigo_base):
     MoveToHueAndSaturation (which it rejects with UNSUPPORTED_COMMAND)."""
     import indigo
     h = ColorControlHandler()
-    dev = SimpleNamespace(pluginProps={"nodeId": "9", "endpointId": "1"},
+    dev = SimpleNamespace(pluginProps=dict(_FULL_COLOUR),
                           states={"colorCapabilities": 0x18})
     action = SimpleNamespace(deviceAction=indigo.kDeviceAction.SetColorLevels,
                              actionValue={"redLevel": 100, "greenLevel": 0, "blueLevel": 0})
@@ -229,7 +247,7 @@ def test_xy_only_device_gets_move_to_color(mock_indigo_base):
 def test_hs_capable_device_keeps_hue_sat(mock_indigo_base):
     import indigo
     h = ColorControlHandler()
-    dev = SimpleNamespace(pluginProps={"nodeId": "9", "endpointId": "1"},
+    dev = SimpleNamespace(pluginProps=dict(_FULL_COLOUR),
                           states={"colorCapabilities": 0x19})  # HS + XY + CT
     action = SimpleNamespace(deviceAction=indigo.kDeviceAction.SetColorLevels,
                              actionValue={"redLevel": 0, "greenLevel": 0, "blueLevel": 100})
@@ -241,7 +259,7 @@ def test_unknown_capabilities_keeps_historical_hs(mock_indigo_base):
     """Capabilities not yet primed (state absent/0) → historical behaviour."""
     import indigo
     h = ColorControlHandler()
-    dev = SimpleNamespace(pluginProps={"nodeId": "9", "endpointId": "1"}, states={})
+    dev = SimpleNamespace(pluginProps=dict(_FULL_COLOUR), states={})
     action = SimpleNamespace(deviceAction=indigo.kDeviceAction.SetColorLevels,
                              actionValue={"redLevel": 0, "greenLevel": 100, "blueLevel": 0})
     cmd = h.handle_indigo_action(dev, action)
@@ -303,8 +321,10 @@ def test_black_rgb_maps_to_white_point():
 
 def _color_dev(states=None):
     from unittest.mock import MagicMock
-    dev = SimpleNamespace(pluginProps={"nodeId": "9", "endpointId": "1"},
-                          states=states or {})
+    dev = SimpleNamespace(pluginProps=dict(_FULL_COLOUR),
+                          # a full-colour lamp holds every channel; the echo skips any it lacks (#445)
+                          states={"redLevel": 0, "greenLevel": 0, "blueLevel": 0, "whiteLevel": 0,
+                                  **(states or {})})
     dev.updateStateOnServer = MagicMock()   # the single-key call: it can keep the error flag (#390)
     return dev
 
@@ -373,7 +393,7 @@ def test_optimistic_echo_skipped_on_devices_without_updater(mock_indigo_base):
     break the command path."""
     import indigo
     h = ColorControlHandler()
-    dev = SimpleNamespace(pluginProps={"nodeId": "9", "endpointId": "1"}, states={})
+    dev = SimpleNamespace(pluginProps=dict(_FULL_COLOUR), states={})
     action = SimpleNamespace(deviceAction=indigo.kDeviceAction.SetColorLevels,
                              actionValue={"whiteLevel": 50})
     commands = h.handle_indigo_action(dev, action)

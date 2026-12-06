@@ -3,6 +3,21 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.47.0 — A colour-temperature-only lamp no longer shows a colour picker (#445)
+
+- Lamps are now set up from what each one reports about itself. A white-spectrum bulb (for example the IKEA
+  KAJPLATS) gets white temperature but no colour controls; a colour-only lamp gets colour but no white
+  temperature; a lamp that has not reported anything yet is a plain dimmer until it does. Before, every lamp with a
+  ColorControl cluster was created as full colour, so clients such as dom.io showed a colour picker for bulbs that
+  cannot do colour.
+- Existing lamps are corrected on the next reconcile (plugin start or a node refresh): a white-spectrum bulb
+  created as full colour loses RGB and keeps white temperature, and a lamp created before it reported its
+  capabilities gains them once it does. A lamp whose capabilities cannot be read at that moment is left exactly as
+  it is, so a temporary gap never strips a working colour lamp.
+- A colour or white-temperature request for a lamp that has not reported that capability is now refused with a log
+  line, instead of being sent to the lamp.
+- Nothing here has been tested on a real lamp yet.
+
 ## 2026.46.0 — Brightness and white temperature after a power cut, and "Previous" is now a real choice (#441, #360)
 
 - Two new settings in the Edit Device Settings dialog of a Matter dimmer or colour light: **Brightness after power

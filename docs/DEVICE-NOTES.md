@@ -110,6 +110,14 @@ Native **Matter over Thread**. A DIRIGERA hub is optional and only bridges the
 older Zigbee line — the new devices do not need it. KLIPPBOK leak sensors present
 as **contact sensors** (BooleanState), not a dedicated leak type.
 
+## Colour-temperature-only lamps (IKEA KAJPLATS E27 WS, firmware 1.0.28)
+
+Device type 268 (Color Temperature Light). ColorControl FeatureMap and ColorCapabilities are both 16
+(ColorTemperature only), and the AttributeList is `2, 7, 8, 15, 16, 16385, 16394, 16395, 16396, 16397,
+16400` plus the globals: no CurrentHue/CurrentSaturation (0, 1) and no CurrentX/CurrentY (3, 4). The plugin
+reads the AttributeList, not the product name, so any lamp that reports 7 without 0/1/3/4 behaves the
+same way (issue #445, ADR-0025).
+
 ## Sleepy Thread devices (ICDs)
 
 Battery-powered Thread devices are Intermittently Connected Devices and only hear

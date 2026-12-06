@@ -50,6 +50,7 @@ from matter_handlers.boolean_state_config import (
     ATTR_SUPPORTED_SENSITIVITY_LEVELS,
     CLUSTER_BOOLEAN_STATE_CONFIG,
 )
+from matter_handlers.color_control import DEVICE_TYPE_COLOR_DIMMER, colour_prop_changes
 from matter_handlers.settings import (
     ATTR_ATTRIBUTE_LIST, SETTINGS, implements, limit_attributes, settings_for_type)
 from matter_handlers.electrical import (
@@ -3811,6 +3812,10 @@ class DeviceSync:
                         # be written explicitly, not skipped as already-falsy.
                         if key not in current_props or bool(current_props.get(key)) != bool(value):
                             missing[key] = value
+                    if type_id == DEVICE_TYPE_COLOR_DIMMER:
+                        # #445: colour props follow the lamp's own AttributeList, exactly and in
+                        # both directions; unknown evidence changes nothing (ADR-0025).
+                        missing.update(colour_prop_changes(node, endpoint, current_props))
                     if (type_id == DEVICE_TYPE_BUTTON
                             and PROP_SWITCH_FEATURES not in current_props
                             and PROP_SWITCH_FEATURES not in full_cap):
