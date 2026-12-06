@@ -3,6 +3,19 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.45.0 — The name you choose at setup is now also written to the device itself (#440)
+
+- After a successful commission, the name typed during setup (in Domio or the plugin's own commission menu) is also
+  written to the device's own name (Matter NodeLabel), so other Matter apps can show it instead of just the model
+  name. Indigo's own device naming is unchanged.
+- This happens only at commissioning, not on a later rename in Indigo. Devices commissioned before this release are
+  not changed.
+- A name another Matter app has already set on the device is never overwritten; the plugin logs that it left it
+  alone. Names longer than 32 bytes are shortened (the log line says so).
+- If the write fails or is refused, the plugin logs a warning and the commission still succeeds. A device that
+  does not list a name of its own, or whose current name could not be read, is skipped without a warning.
+- Not verified: whether iOS's Settings > General > Matter Accessories list reads this name.
+
 ## 2026.44.0 — Bridge node 0.19.3: a lock or unlock Indigo could not carry out now shows as failed in the Home app (#426)
 
 **To get this, update the plugin and then run "Install/update the Matter bridge" (Plugins > Matter).** Updating the
