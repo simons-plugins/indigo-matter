@@ -11,9 +11,10 @@ place of 0.19.2. Until you run the menu item, the plugin logs that the running b
 release expects, and lock commands behave as before.
 
 - Once both are updated, a lock or unlock from a controller such as Apple Home that Indigo could not carry out now
-  shows as failed in the controller instead of succeeded (#426, ADR-0023). The bridge waits up to 8 seconds for the
-  plugin's answer. The plugin asks the bridge for permission just before it calls Indigo; the bridge refuses if
-  more than 5 seconds have passed or it has already given up, and then the command is not run.
+  shows as failed in the controller ("No Response" in Apple Home) instead of succeeded (#426, ADR-0023). The bridge
+  waits up to 8 seconds for the plugin's answer. The plugin asks the bridge for permission just before it calls
+  Indigo; the bridge refuses if more than 5 seconds have passed or it has already given up, and then the command is
+  not run.
 - The limits: the 5-second check happens when permission is granted, so a command delayed after that, or one
   already running in Indigo when the 8 seconds pass, can still start or complete after the controller shows a
   failure. The lock's own state is the truth. "Carried out" means the call to Indigo returned; it does not confirm

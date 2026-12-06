@@ -193,7 +193,7 @@ class TestEveryPathIsAnswered:
         mock_indigo_base.device.lock.side_effect = RuntimeError("server said no")
         h.bridge.on_command(_lock())
         said = errors_of(mock_logger)
-        assert "is being told the command failed" in said
+        assert "is told the command failed" in said
         assert "pushing the real one back" not in said
 
     def test_a_dispatch_that_raises_keeps_the_old_wording_without_an_id(
@@ -203,7 +203,7 @@ class TestEveryPathIsAnswered:
         h.bridge.on_command(_lock(command_id=None))
         said = errors_of(mock_logger)
         assert "pushing the real one back" in said
-        assert "is being told the command failed" not in said
+        assert "is told the command failed" not in said
 
     def test_a_command_the_role_does_not_define(
             self, bridge_mod, mock_logger, devices, mock_indigo_base):
