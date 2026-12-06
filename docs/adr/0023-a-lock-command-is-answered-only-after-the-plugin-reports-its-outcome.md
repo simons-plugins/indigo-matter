@@ -117,8 +117,10 @@ written, and waits for the matching `command_result`:
   comes). After that the node refuses it, and goes on waiting for
   the `ok: false` that follows. The node is the only party that knows whether the controller is still
   being made to wait, so it is the one that decides whether the command may still run.
-* A result that arrives after the wait ended gets `accepted: false`. If it says `ok: true` the node logs
-  that the controller was told "failed" for a command the plugin reports it then carried out.
+* A result that arrives after the wait ended gets `accepted: false`. If the wait ended in failure and
+  the result says `ok: true`, the node logs that the controller was told "failed" for a command the
+  plugin reports it then carried out. A second result for an invoke that already succeeded is not logged
+  that way.
 * Two commands for the same lock may be in flight at once, each with its own id. The plugin's single
   worker runs them in arrival order.
 
@@ -138,7 +140,9 @@ event loop for a refusal decided there), not after the 30-second `COMMAND_TIMEOU
 returns late is still answered. The one case that cannot be answered is a `command` frame the plugin
 cannot parse; the node's wait ends it.
 
-**A lock command is run only with the node's permission.** Immediately before `handler.dispatch`, after
+**A lock command that carries a `commandId` is run only with the node's permission.** A `command`
+without one (an old node, or a role this ADR does not name) is dispatched exactly as today, with no
+`command_begin` and no `command_result`. Immediately before `handler.dispatch`, after
 the device lookup, the command worker sends `command_begin` and waits up to **5 seconds** for the answer.
 It dispatches only on `accepted: true`. Otherwise it does not dispatch; it logs, and reports `ok: false`
 if it still can, with the reason that applies: `"refused"` (the node said no), `"no permission answer"`
@@ -165,7 +169,9 @@ told the controller "failed" (its wait timed out, the socket closed or was super
 the node is stopping). One question answers both. A plugin clock started on arrival would let through a
 command that the plugin was slow to read, or one queued when the connection dropped and still young.
 
-The 3 seconds between the node's 5 and its 8 are for the Indigo call itself. This is what stops a command
+The 3 seconds between the node's 5 and its 8 are for the permission answer to travel back, the Indigo
+call, and the result to travel out and take its turn on the socket; the Indigo call's share is "about 3
+seconds" only when the socket is idle. This is what stops a command
 queued behind a wedged device, or behind a long run of other commands in the single worker, from
 unlocking a door after the controller gave up.
 
@@ -201,7 +207,8 @@ does not need a new ADR; changing the rule does.
 * Bad, because every lock command costs one more round trip on the local socket before it runs.
 * Bad, because one window remains. From the moment the node grants permission, anything that ends its
   wait early is reported as failed while the Indigo call may still complete: the 8 seconds running out
-  (an Indigo call that blocks for more than about 3), the socket closing or being superseded, the
+  (an Indigo call that blocks for more than about 3, or a result held behind slower frames on its
+  socket, such as a re-attach reconcile), the socket closing or being superseded, the
   endpoint being removed or recreated (including by the plugin itself), or the node stopping. The
   late-result log line names the cases where the connection survives; nothing can name the others.
 * Bad, because a wedged node now holds the single command worker for up to 5 seconds per lock command.
@@ -237,7 +244,8 @@ Shared golden frames for the new `attach` argument, the `command` event with `co
 
 Node tests: success; explicit failure; timeout; socket closed while waiting; a new client attaching while
 a wait is pending; an old client attaching after a new one (no `commandId`, no wait); endpoint removed
-during the wait; two lock commands for one endpoint in flight; a late result; a `command_begin` inside
+during the wait; two lock commands for one endpoint in flight; a late result after a failed wait (logged) and a
+duplicate result after a success (not logged as a failure); a `command_begin` inside
 5 seconds (accepted), after 5 seconds, after the wait ended, repeated, and on another socket (all
 refused); a begin received inside 5 seconds but handled after them, behind a slow request (refused); a
 begin accepted and then `ok: false` (the invoke fails at once); ids from two node processes differ; and
@@ -245,7 +253,8 @@ a `set_state` for the
 lock sent BEFORE its `command_result`, which must apply at once and not delay the result.
 
 Plugin tests: one per exit path listed above; the device lookup raising; a dispatch that returns after
-`COMMAND_TIMEOUT` still answers; with a dispatcher that raises if called: permission refused, an error
+`COMMAND_TIMEOUT` still answers; a lock command with no `commandId` is dispatched with no
+`command_begin`; with a dispatcher that raises if called: permission refused, an error
 response, no answer to `command_begin` in time, `accepted: true` arriving after the wait ended (and
 `ok: false` is then sent), and a command that arrived on an earlier connection (no `command_begin` sent
 at all); each refusal carries its own reason;
