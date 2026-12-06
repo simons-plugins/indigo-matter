@@ -138,15 +138,19 @@ def test_choosing_a_real_option_from_either_special_row_is_written(
 
 
 @pytest.mark.parametrize("raw,type_id", _LIGHTING_CASES)
-def test_the_null_state_is_written_only_when_it_is_a_change(ds, indigo_env, raw, type_id):
-    """#441 (was: "never written to the device", which pinned #360's gap). Choosing
-    "Previous state" is a write from an unread dialog and from a blank seed, but from the
-    dialog seeded with null it is the untouched seed and plans nothing."""
+def test_choosing_previous_state_from_an_unread_dialog_writes_null_but_from_a_null_seed_does_not(
+        ds, indigo_env, raw, type_id):
+    """#441. The real flows are two: a dialog seeded with the unread row where the user DELIBERATELY
+    picks "Previous state" (the previous value is unknown, so it is written), and a dialog seeded
+    with null where choosing it again is the untouched seed and writes nothing. A blank seed ("")
+    is NOT a flow any more: a primed picker with an unknown state is seeded "unread"
+    (``config_ui_values``), because a blank matches no row and Indigo might snap it to the first
+    row, which is now "Previous state"."""
     _i, devices = indigo_env
     dev = _make(ds, devices, _null_variant(raw), type_id)
     nid = raw["node_id"]
     lists = lambda cluster: ds.attribute_list(nid, 1, cluster)      # noqa: E731
-    for seed, writes in (("unread", 1), ("", 1), ("255", 0)):
+    for seed, writes in (("unread", 1), ("255", 0)):
         plans = device_settings.planned_writes(
             type_id, {"startUpOnOff": "255"}, dict(dev.states), lambda c, a: None, lists,
             primed=lambda key: True, seeds={"startUpOnOff": seed})

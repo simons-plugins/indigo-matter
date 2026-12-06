@@ -61,11 +61,16 @@ Chosen option: the first, because it extends the one mechanism #360 already buil
   answer it is unconfirmed, exactly as for a number. The read-back is still the only authority: no version
   check of matter-server is added, so a server that refuses a null write produces an honest failure.
 * Optional `to_wire` / `from_wire` on `DeviceSetting` convert display units. Bounds, dialog values, seeds,
-  planned values, states and log text are all in display units. Conversion happens in exactly two places:
-  `apply_setting` writes `to_wire(value)` and judges the read-back in WIRE units (a read-back equal to what
-  was sent counts as exactly the planned value; any other is `from_wire(read-back)`), and a handler turns a
-  report into a state with `from_wire`. The readings cache holds what the device said (wire units, `None`
-  for null), because a re-prime replays it through the handler.
+  planned values, states and log text are all in display units. Conversion happens only at the wire
+  boundary: `apply_setting` writes `to_wire(value)` and judges the read-back in WIRE units, and a handler
+  turns a report into a state with `from_wire`. The readings cache holds what the device said (wire units,
+  `None` for null), because a re-prime replays it through the handler, so `DeviceSetting.reading_for_state`
+  applies `to_wire` once more, to put a state value back into that cache.
+* A write succeeded if and only if the wire read-back equals the wire value sent (`None` for a null intent).
+  A near or clamped number is a failure even when it displays the same (128 for 127 is 50% either way, and
+  a level read-back of 300 must not clamp to a landed 100%), and the failure says the wire values when the
+  displays coincide. A number outside the attribute's `wire_range` is not a value at all, and a report
+  outside it writes no state (a colour temperature of 0 mireds is not "0 K").
 * Bounds may come from a new strategy, `KelvinFromMiredLimits`, which reads the device's own
   `ColorTempPhysicalMinMireds` and `...MaxMireds` and converts them inward (ceil / floor) so every kelvin in
   range converts to a mired value inside the device's own range. Unlike `FromAttribute`, its limits are not
@@ -86,6 +91,8 @@ Chosen option: the first, because it extends the one mechanism #360 already buil
   the parity test.
 * Bad, because the readings cache now differs from the state value, and anything that writes it must use
   `DeviceSetting.reading_for_state`.
+* Bad, because wire level 0 ("minimum level") reads as 1%: the percentage setting has no 0%, so a lamp
+  that holds the minimum shows 1%, and a landed write of 1% is judged on the wire (3), not on that display.
 * Bad, because a kelvin value can read back a few kelvin different from the one typed (the device stores
   mireds). The state keeps the typed value after a landed write; a later report shows the converted one.
 

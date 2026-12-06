@@ -28,7 +28,7 @@ import asyncio
 import json
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from matter_client import ATTRIBUTE_TIMEOUT
 from matter_handlers.settings import (
@@ -38,6 +38,7 @@ from matter_handlers.settings import (
     DeviceSetting,
     coerce_value,
     implements,
+    held_text,
     is_null_intent,
     settings_for_type,
     verify_write,
@@ -52,7 +53,7 @@ __all__ = [
     "RemovedStateLog", "PrimedLookup", "picker_rows", "edited_settings", "matches_seed", "candidate_edits", "NO_ATTRIBUTE_LIST_REASON",
     "UNREAD_OPTION_ID", "UNREAD_OPTION_LABEL",
     "MODE_UNREAD", "MODE_PREVIOUS", "MODE_VALUE", "BLANK_VALUE", "TYPED_NULL",
-    "mode_field", "mode_rows", "with_logical_values", "seed_values",
+    "mode_field", "error_field", "unwritable_errors", "mode_rows", "with_logical_values", "seed_values",
 ]
 
 #: Marker values for the ``hasX`` hidden ConfigUI fields that drive
@@ -149,6 +150,28 @@ def mode_rows(offer: "OfferedSetting", primed: Optional[PrimedLookup],
     return rows
 
 
+def error_field(setting: DeviceSetting, values: dict) -> str:
+    """The ConfigUI field an error about *setting* must be keyed on, given the submitted values.
+
+    A Mode-bearing setting's typed field is hidden unless Mode is "a set value", and Indigo shows
+    an error only on a visible field, so an error about "previous" (or anything the user did with
+    the menu) must sit on the Mode menu. Every other setting, and "a set value", uses its own key.
+    """
+    if setting.has_mode and str(values.get(mode_field(setting)) or "").strip() in (MODE_PREVIOUS, MODE_UNREAD):
+        return mode_field(setting)
+    return setting.key
+
+
+def unwritable_errors(settings: Iterable[DeviceSetting], values: dict, reason: str) -> dict:
+    """``{field: message}`` saying *reason* (why an edit cannot be written now) for each setting,
+    on the field the user can SEE (:func:`error_field`), with advice that fits that control."""
+    return {
+        error_field(setting, values): reason + (
+            "Put the menu back as it was to save the rest." if error_field(setting, values) != setting.key
+            else "Clear the field (or leave the picker as it was) to save the rest.")
+        for setting in settings}
+
+
 def _logical(setting: DeviceSetting, values: dict) -> dict:
     """*values* with a Mode-bearing setting's (mode, text) folded into ONE logical value.
 
@@ -160,11 +183,21 @@ def _logical(setting: DeviceSetting, values: dict) -> dict:
     * mode "a set value" → the typed text, or :data:`BLANK_VALUE` when nothing is typed,
       or :data:`TYPED_NULL` when the null encoding was typed (a typed 255 is never "previous").
 
-    No Mode in *values* (a setting without one, or a caller that has none) → unchanged.
+    No Mode in *values* (a setting without one, or a caller that has none) → unchanged, except that
+    a typed null encoding is :data:`TYPED_NULL` for a Mode-bearing setting.
     Idempotent. The caller's mapping is never modified.
     """
     key = mode_field(setting)
-    if not setting.has_mode or key not in values:
+    if not setting.has_mode:
+        return values
+    if key not in values:
+        # No Mode field (a caller that has none): the text is the value, but for a Mode-bearing
+        # setting null comes ONLY from Mode == previous, so a typed null encoding is out of range.
+        typed = str(values.get(setting.key) if values.get(setting.key) is not None else "").strip()
+        if typed and _as_int(typed) is not None and _as_int(typed) == setting.null_state:
+            out = dict(values)
+            out[setting.key] = TYPED_NULL
+            return out
         return values
     mode = str(values.get(key) if values.get(key) is not None else "").strip()
     text = str(values.get(setting.key) if values.get(setting.key) is not None else "").strip()
@@ -407,6 +440,13 @@ def config_ui_values(device_type_id: str, states: dict, limits: LimitsLookup,
             # is a string either way. An unknown current value leaves the field
             # blank rather than inventing a plausible one.
             out[setting.key] = _seed_value(current)
+            if out[setting.key] == "" and setting.is_choice:
+                # A primed picker whose state is unreadable: a blank matches no row, and what Indigo
+                # submits for a menu with no matching row is unknown (it may snap to the FIRST row,
+                # which is now "Previous state" - an untouched Save would write null). The unread id
+                # always matches a row (picker_rows keeps its row for a dialog seeded with it) and
+                # means "leave alone".
+                out[setting.key] = UNREAD_OPTION_ID
         else:
             # The state holds Indigo's default (0), which looks exactly like a real
             # value. A number field is blank; a picker leads with its "not read" row.
@@ -650,13 +690,17 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
     unproven write reported as applied is the one outcome that makes the whole
     verification pointless.
 
-    **This is the one place display units meet the wire (#441).** ``plan.value`` is
-    in display units; it is sent as ``setting.wire_value(plan.value)`` (``to_wire``,
-    or ``None`` for a ``null_writable`` setting's null). The read-back is compared in
-    WIRE units (:func:`_observed_display`): a read-back equal to what was sent counts as
-    exactly ``plan.value``, so a lossy round trip (2700 K → 370 mireds → 2703 K) can never
-    make a landed write look like a mismatch. Everything after that - verification,
-    wording, ``on_observed``, the recorded cause - works in display units.
+    **This is where display units meet the wire (#441).** ``plan.value`` is in display
+    units; it is sent as ``setting.wire_value(plan.value)`` (``to_wire``, or ``None`` for a
+    ``null_writable`` setting's null). The verdict comes from the WIRE comparison
+    (:func:`_observe`): the write landed if and only if the wire read-back equals the wire
+    value sent (``None`` for a null intent). Anything else is a failure, even when it
+    displays the same (128 for 127 is 50% either way; a read-back clamped by ``from_wire``
+    is not a landed 100%), and a number outside the attribute's ``wire_range`` is not a value
+    at all. A landed read-back counts as exactly ``plan.value``, so a lossy round trip
+    (2700 K → 370 mireds → 2703 K) can never make a landed write look like a mismatch.
+    ``landed`` is carried explicitly into :func:`verify_write` rather than inferred from
+    display equality; the wording and ``on_observed`` work in display units.
     """
     setting = plan.setting
     write = MatterWrite(int(node_id), int(endpoint), setting.cluster,
@@ -724,14 +768,14 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
     # readable. On a mismatch this is the authoritative value, and recording it
     # is what stops the dialog re-seeding a value the device never adopted.
     # From here on the read-back is in DISPLAY units (NO_ANSWER, None and junk unchanged).
-    read_back = _observed_display(plan, read_back)
+    read_back, landed, note = _observe(plan, read_back)
     if on_observed is not None and read_back is not NO_ANSWER:
         try:
             on_observed(None if read_back is None else int(read_back))
         except (TypeError, ValueError, OverflowError):
             pass  # unreadable: verify_write below reports it; nothing to record
 
-    ok, reason = verify_write(setting, plan.value, read_back, bounds)
+    ok, reason = verify_write(setting, plan.value, read_back, bounds, landed=landed, wire_note=note)
     if ok:
         if last_error is not None:
             # The send errored and the value is on the device anyway — exactly
@@ -746,23 +790,26 @@ async def apply_setting(client: Any, node_id: int, endpoint: int,
                           f"answered the write with a refusal, {refusal}; it already held this value).")
         return True, reason or f"{setting.label} is now {setting.value_text(plan.value, bounds)}."
     if on_cause is not None:
-        on_cause(_short_cause(setting, plan.value, read_back, last_error, bounds, refusal))
-    if refusal is not None and _is_plain_mismatch(read_back, plan.value, setting):
+        on_cause(_short_cause(setting, plan.value, read_back, last_error, bounds, refusal,
+                                seen=_Seen(read_back, landed, note)))
+    if refusal is not None and _is_plain_mismatch(read_back, plan.value, setting, landed):
         # The write was ANSWERED with a refusal and the device still holds its old value
         # (issue #401). The read-back stays the authority on success; this only says what
         # the device answered.
         reason = (f"{setting.label} was NOT applied - the device refused the write ({refusal}). "
-                  f"It still reports {setting.value_text(int(read_back), bounds)} "
+                  f"It still reports "
+                  f"{held_text(setting, int(read_back), plan.value, bounds, landed=landed, wire_note=note)} "
                   f"after being asked for {setting.value_text(plan.value, bounds)}.")
     elif refusal is not None:
         reason = f"{reason} The write itself was refused ({refusal})."
     if last_error is not None:
-        if _is_plain_mismatch(read_back, plan.value, setting) and not isinstance(
+        if _is_plain_mismatch(read_back, plan.value, setting, landed) and not isinstance(
                 last_error, (TimeoutError, asyncio.TimeoutError)):
             # The send FAILED (not merely timed out) AND the device still holds its
             # old value: that is a refusal, not firmware that acknowledges a write and ignores it.
             reason = (f"{setting.label} was NOT applied - the device refused the value: "
-                      f"{last_error}. It still reports {setting.value_text(int(read_back), bounds)} "
+                      f"{last_error}. It still reports "
+                      f"{held_text(setting, int(read_back), plan.value, bounds, landed=landed, wire_note=note)} "
                       f"after being asked for {setting.value_text(plan.value, bounds)}.")
         else:
             reason = f"{reason} The send also failed: {last_error}."
@@ -795,27 +842,45 @@ def _refusal_detail(result: Any) -> tuple[Optional[str], Optional[str]]:
     return (detail if outcome == protocol.WRITE_REFUSED else None), None
 
 
-def _observed_display(plan: PlannedWrite, read_back: Any) -> Any:
-    """The read-back in DISPLAY units, judged in WIRE units (#441).
+class _Seen(NamedTuple):
+    """A read-back after a write: what to show (display units), the wire verdict, and a note."""
 
-    ``NO_ANSWER``, ``None`` (a null) and anything that is not a whole number pass through
-    unchanged (``verify_write`` words the last as "not a value"). A number equal to what
-    was SENT counts as exactly ``plan.value``; any other number is ``from_wire(number)``,
-    which is what the device really holds, shown in the dialog's units.
+    display: Any                # display units; NO_ANSWER, None and junk are passed through
+    landed: Optional[bool]      # wire read-back == wire sent; None when there is no number to compare
+    note: str                   # "128 on the device, 127 sent", for wording when the display coincides
+
+
+def _observe(plan: PlannedWrite, read_back: Any) -> _Seen:
+    """Judge a read-back in WIRE units and express it in DISPLAY units (#441).
+
+    ``NO_ANSWER``, ``None`` (a null), a bool, a fractional number, text, and a number outside
+    the attribute's ``wire_range`` are NOT numbers to compare: the first two pass through, the
+    rest become a string no ``int()`` accepts (``verify_write`` words it "not a value"), never a
+    clamped in-range number. A number equal to what was SENT is ``landed`` and shows as exactly
+    ``plan.value``; any other is not landed and shows as ``from_wire(number)``.
     """
+    setting = plan.setting
     if read_back is NO_ANSWER or read_back is None:
-        return read_back
+        return _Seen(read_back, None, "")
+    if (isinstance(read_back, bool) or not isinstance(read_back, (int, float))
+            or (isinstance(read_back, float) and not read_back.is_integer())):
+        return _Seen(f"{read_back!r}", None, "")
     try:
         wire = int(read_back)
-    except (TypeError, ValueError, OverflowError):
-        return read_back
-    if wire == plan.setting.wire_value(plan.value):
-        return plan.value
-    return plan.setting.display_value(wire)
+    except (ValueError, OverflowError):
+        return _Seen(f"{read_back!r}", None, "")
+    if not setting.wire_plausible(wire):
+        return _Seen(f"out of range ({wire})", None, "")
+    sent = setting.wire_value(plan.value)
+    note = f"{wire} on the device, {'no value' if sent is None else sent} sent"
+    if wire == sent:
+        return _Seen(plan.value, True, note)
+    return _Seen(setting.display_value(wire), False, note)
 
 
 def _short_cause(setting: DeviceSetting, intended: int, read_back: Any, send_error: Any,
-                 bounds: Optional[Bounds] = None, refusal: Optional[str] = None) -> str:
+                 bounds: Optional[Bounds] = None, refusal: Optional[str] = None,
+                 *, seen: Optional[_Seen] = None) -> str:
     """One short phrase for why a write failed, for the ``settingsError`` state.
 
     ``read_back`` is in display units (:func:`_observed_display`). No ``;`` (the state
@@ -825,21 +890,25 @@ def _short_cause(setting: DeviceSetting, intended: int, read_back: Any, send_err
         cause = f"the device did not confirm {setting.value_text(intended, bounds)}"
     elif read_back is None:
         cause = f"the device answered with no value after {setting.value_text(intended, bounds)}"
-    elif _is_plain_mismatch(read_back, intended, setting):
+    elif _is_plain_mismatch(read_back, intended, setting, seen.landed if seen else None):
         if refusal is not None:
             cause = f"the device rejected {setting.value_text(intended, bounds)} ({refusal})"
         elif send_error is not None and not isinstance(send_error, (TimeoutError, asyncio.TimeoutError)):
             cause = f"the device rejected {setting.value_text(intended, bounds)}"
         else:
-            cause = f"the device ignored the change (still {setting.value_text(int(read_back), bounds)})"
+            held = held_text(setting, int(read_back), intended, bounds,
+                             landed=seen.landed if seen else None, wire_note=seen.note if seen else "")
+            cause = f"the device ignored the change (still {held})"
     else:
         cause = f"the device answered with something unreadable after {setting.value_text(intended, bounds)}"
-    if refusal is not None and not _is_plain_mismatch(read_back, intended, setting):
+    if refusal is not None and not _is_plain_mismatch(read_back, intended, setting,
+                                                      seen.landed if seen else None):
         cause = f"{cause} (the write was refused: {refusal})"
     return cause.replace(";", ",").replace("\n", " ")
 
 
-def _is_plain_mismatch(read_back: Any, intended: int, setting: Optional[DeviceSetting] = None) -> bool:
+def _is_plain_mismatch(read_back: Any, intended: int, setting: Optional[DeviceSetting] = None,
+                       landed: Optional[bool] = None) -> bool:
     """A readable, numeric read-back that differs from what was asked for.
 
     Against a ``null_writable`` setting's null intent (#441) ANY number differs, even one
@@ -851,7 +920,7 @@ def _is_plain_mismatch(read_back: Any, intended: int, setting: Optional[DeviceSe
         number = int(read_back)
     except (TypeError, ValueError, OverflowError):
         return False
-    if setting is not None and is_null_intent(setting, intended):
+    if landed is False or (setting is not None and is_null_intent(setting, intended)):
         return True
     return number != intended
 

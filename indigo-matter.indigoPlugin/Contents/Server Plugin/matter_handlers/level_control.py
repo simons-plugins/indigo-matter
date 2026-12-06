@@ -115,6 +115,10 @@ class LevelControlHandler(ClusterHandler):
             number = int(value)
         except (TypeError, ValueError, OverflowError):
             return {}
+        if not setting.wire_plausible(number):
+            # Not a value this attribute can hold (a colour temperature of 0 mireds, a level of
+            # 255): converted, it would record a reading the device never made ("0 K", a clamped 100%).
+            return {}
         return {state_key: setting.display_value(number)}
 
     def format_kv(self, states: dict) -> list:

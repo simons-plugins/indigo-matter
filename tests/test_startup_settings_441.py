@@ -315,7 +315,8 @@ def test_a_kelvin_write_the_device_clamped_is_a_failure_in_kelvin():
 @pytest.mark.parametrize("setting", [LEVEL, TEMP, STARTUP])
 @pytest.mark.parametrize("intent", ["number", "null"])
 @pytest.mark.parametrize("answer", ["number", "other number", "none", "no answer", "garbage", "list",
-                                    "huge", "inf", "bool"])
+                                    "huge", "inf", "bool", "below range", "above range",
+                                    "one below", "one above", "fraction", "numeric text"])
 def test_no_combination_of_intent_and_read_back_raises_or_calls_a_null_write_unreadable(
         setting, intent, answer):
     """The whole matrix {number, null} x {number, None, NO_ANSWER, garbage}."""
@@ -325,12 +326,18 @@ def test_no_combination_of_intent_and_read_back_raises_or_calls_a_null_write_unr
         "number": (wire_intended if wire_intended is not None else 100, {}), "other number": (3, {}), "none": (None, {}),
         "no answer": (None, {"read_error": TimeoutError("x")}), "garbage": ("abc", {}),
         "list": ([1], {}), "huge": (10 ** 40, {}), "inf": (float("inf"), {}), "bool": (True, {}),
+        "below range": (-7, {}), "above range": (300000, {}),
+        "one below": ((wire_intended if wire_intended is not None else 100) - 1, {}),
+        "one above": ((wire_intended if wire_intended is not None else 100) + 1, {}),
+        "fraction": ((wire_intended if wire_intended is not None else 100) + 0.5, {}),
+        "numeric text": (str(wire_intended if wire_intended is not None else 100), {}),
     }[answer]
     _client, ok, message, observed, causes = _apply(setting, intended, reads=reads, **kwargs)
     assert isinstance(ok, bool) and isinstance(message, str) and message
     # the one success for a null intent is a null read-back; for a number, the number sent
-    holds_what_was_sent = (intent == "number" and wire_intended is not None
-                           and (answer == "number" or (answer == "bool" and wire_intended == 1)))
+    # SUCCESS iff the wire read-back equals the wire value sent (None for a null intent): nothing
+    # nearby, clamped, out of range, fractional, textual or boolean ever counts.
+    holds_what_was_sent = intent == "number" and wire_intended is not None and answer == "number"
     assert ok == ((intent == "null" and answer == "none") or holds_what_was_sent), (
         intent, answer, message)
     if intent == "null" and answer == "none":
@@ -520,21 +527,27 @@ def test_leaving_the_mode_on_not_read_changes_nothing_whatever_the_text_says():
     assert _plans(chosen, seeds) == []
 
 
-def test_a_caller_with_no_mode_field_still_sees_the_text_as_the_value():
-    """Callers (and old tests) that carry only the setting's own field keep working: 255 in
-    the text of a null_writable setting is the null."""
-    plans = planned_writes(DIMMER, {"startUpCurrentLevel": "255"}, {"startUpCurrentLevel": 50},
+def test_a_caller_with_no_mode_field_sees_the_text_as_the_value_but_never_a_null():
+    """For a Mode-bearing setting null comes ONLY from Mode == previous: with no Mode field a typed
+    255 is out of range, exactly as in "a set value" mode (review item 6)."""
+    values = {"startUpCurrentLevel": "255"}
+    assert planned_writes(DIMMER, values, {"startUpCurrentLevel": 50}, _limits(), _lists(), True) == []
+    errors = validate_settings(DIMMER, values, _limits(), _lists(), True)
+    assert "between 1 and 100%" in errors["startUpCurrentLevel"]
+    plans = planned_writes(DIMMER, {"startUpCurrentLevel": "30"}, {"startUpCurrentLevel": 50},
                            _limits(), _lists(), True)
+    assert [p.value for p in plans] == [30]
+    # the same typed 255 on a PICKER (no Mode by design) is still the null choice
+    plans = planned_writes("matterRelay", {"startUpOnOff": "255"}, {"startUpOnOff": 1}, _limits(),
+                           _lists({0x0006: _LISTS[0x0006]}), True)
     assert [p.value for p in plans] == [255]
     assert coerce_value(LEVEL, "30", Bounds(1, 100)) == (30, "")
-    assert coerce_value(LEVEL, "255", Bounds(1, 100)) == (255, "")
 
 
 def test_a_numeric_setting_that_is_not_null_writable_cannot_plan_a_null():
     plain = dataclasses.replace(LEVEL, null_writable=False)
     assert coerce_value(plain, "255", Bounds(1, 100))[0] is None
-    assert plain.wire_value(255) == 255 or plain.to_wire is not None     # never turned into None
-    assert plain.wire_value(255) is not None
+    assert plain.wire_value(255) is not None                              # never turned into None
 
 
 def test_the_mode_menu_rows_lead_with_not_read_only_while_unread():
@@ -804,3 +817,321 @@ def test_a_lamp_that_lacks_a_startup_attribute_has_that_state_withdrawn_and_an_u
     lists = _lists({0x0006: _LISTS[0x0006], 0x0008: [0, 65528], 0x0300: _LISTS[0x0300]})
     assert [s.key for s in device_settings.unimplemented_states(COLOR, lists)] == ["startUpCurrentLevel"]
     assert device_settings.unimplemented_states(COLOR, _lists({})) == []
+
+
+# --- review: success iff the WIRE read-back equals the wire value sent ------------------
+
+@pytest.mark.parametrize("setting,intended,read,note", [
+    (LEVEL, 100, 300, "out of range"),            # clamped to 100% by from_wire if it were converted
+    (LEVEL, 100, 10 ** 40, "out of range"),
+    (LEVEL, 100, 255, "out of range"),            # 255 is the null encoding, never a numeric level
+    (LEVEL, 1, -7, "out of range"),
+    (TEMP, 2700, 0, "out of range"),              # mireds 0 is not a colour temperature
+    (TEMP, 2700, 70000, "out of range"),
+])
+def test_a_read_back_outside_the_attributes_range_is_not_a_value_never_a_clamped_success(
+        setting, intended, read, note):
+    _client, ok, message, observed, causes = _apply(setting, intended, reads=read)
+    assert ok is False
+    assert "not a value" in message and note in message and "is now" not in message
+    assert observed == [] and causes and "unreadable" in causes[0]
+
+
+@pytest.mark.parametrize("setting,intended,read,sent", [
+    (LEVEL, 1, 0, 3), (LEVEL, 1, 1, 3), (LEVEL, 1, 2, 3),     # all show as 1%
+    (LEVEL, 50, 128, 127), (LEVEL, 50, 126, 127),             # 50% either way
+    (LEVEL, 100, 253, 254),
+    (TEMP, 2700, 371, 370), (TEMP, 2700, 369, 370),
+])
+def test_a_nearby_read_back_is_a_failure_even_when_the_display_coincides_and_says_so(
+        setting, intended, read, sent):
+    _client, ok, message, observed, causes = _apply(setting, intended, reads=read)
+    assert ok is False and "NOT applied" in message and "is now" not in message
+    shown = setting.display_value(read)
+    if shown == intended:      # "still reports 50% after being asked for 50%" would contradict itself
+        assert "slightly different value" in message
+        assert f"{read} on the device, {sent} sent" in message
+        assert "slightly different value" in causes[0]
+    assert observed == [shown]
+
+
+def test_the_landed_verdict_is_carried_not_inferred_from_display_equality():
+    ok, message = verify_write(LEVEL, 50, 50, landed=False, wire_note="128 on the device, 127 sent")
+    assert ok is False and "slightly different value: 128 on the device, 127 sent" in message
+    assert verify_write(LEVEL, 50, 50, landed=True)[0] is True
+    assert verify_write(LEVEL, 50, 50)[0] is True                       # legacy callers
+
+
+def test_a_bool_read_back_is_never_a_value():
+    assert verify_write(STARTUP, 1, True)[0] is False
+
+
+# --- review item 1: errors must land on a VISIBLE field ---------------------------------
+
+def _validate(plugin_cls, stub, values, dev):
+    result = plugin_cls.validateDeviceConfigUi(stub, dict(values), COLOR, dev.id)
+    return result[0], (dict(result[2]) if len(result) > 2 else {})
+
+
+@pytest.mark.parametrize("why", ["disconnected", "unreachable"])
+def test_an_unwritable_previous_choice_errors_on_the_mode_menu(plugin_cls, ds, indigo_env, mock_logger, why):
+    _i, devices = indigo_env
+    _raw, dev = _colour_dev(ds, devices)
+    stub = _stub(plugin_cls, ds, mock_logger, matter=SimpleNamespace(connected=(why != "disconnected")))
+    values = _open(plugin_cls, stub, dev, COLOR)
+    if why == "unreachable":
+        dev.errorState = "unreachable"
+    chosen = {**values, "startUpCurrentLevelMode": MODE_PREVIOUS}
+    ok, errors = _validate(plugin_cls, stub, chosen, dev)
+    assert ok is False
+    assert list(errors) == ["startUpCurrentLevelMode"], "the typed field is hidden in this mode"
+    assert "Clear the field" not in errors["startUpCurrentLevelMode"]
+    assert "menu back" in errors["startUpCurrentLevelMode"]
+
+
+@pytest.mark.parametrize("why", ["disconnected", "unreachable"])
+def test_an_unwritable_set_value_still_errors_on_the_typed_field(plugin_cls, ds, indigo_env, mock_logger, why):
+    _i, devices = indigo_env
+    _raw, dev = _colour_dev(ds, devices)
+    stub = _stub(plugin_cls, ds, mock_logger, matter=SimpleNamespace(connected=(why != "disconnected")))
+    values = _open(plugin_cls, stub, dev, COLOR)
+    if why == "unreachable":
+        dev.errorState = "unreachable"
+    chosen = {**values, "startUpCurrentLevel": "30"}                    # mode stays "a set value"
+    ok, errors = _validate(plugin_cls, stub, chosen, dev)
+    assert ok is False and list(errors) == ["startUpCurrentLevel"]
+    assert "Clear the field" in errors["startUpCurrentLevel"]
+
+
+def test_the_error_field_is_the_menu_for_previous_and_the_typed_field_otherwise():
+    for mode, expected in ((MODE_PREVIOUS, "startUpCurrentLevelMode"), (MODE_VALUE, "startUpCurrentLevel"),
+                           (MODE_UNREAD, "startUpCurrentLevelMode")):
+        assert device_settings.error_field(LEVEL, {"startUpCurrentLevelMode": mode}) == expected
+    assert device_settings.error_field(STARTUP, {}) == "startUpOnOff"
+    assert device_settings.error_field(LEVEL, {}) == "startUpCurrentLevel"      # no Mode submitted
+
+
+# --- review item 5: a primed picker with an unknown state is never seeded blank -----------
+
+def test_a_primed_picker_whose_state_is_unreadable_is_seeded_with_the_unread_id_not_blank():
+    for state in (None, ""):
+        values = config_ui_values("matterRelay", {"startUpOnOff": state}, _limits(),
+                                  attribute_list=_lists({0x0006: _LISTS[0x0006]}),
+                                  primed=lambda key: True)
+        assert values["startUpOnOff"] == device_settings.UNREAD_OPTION_ID
+        rows = device_settings.picker_rows(
+            offered_settings("matterRelay", _limits(), _lists({0x0006: _LISTS[0x0006]}), True)[0],
+            lambda key: True, current=values["startUpOnOff"], state=state)
+        assert rows[0][0] == device_settings.UNREAD_OPTION_ID        # the seeded value matches a row
+        assert planned_writes("matterRelay", values, {"startUpOnOff": state}, _limits(),
+                              _lists({0x0006: _LISTS[0x0006]}), True, primed=lambda key: True,
+                              seeds=seed_values("matterRelay", values)) == []
+
+
+# --- review item 7: the end-to-end guarantee for a setting that is NOT null_writable -------
+
+@pytest.mark.parametrize("state", [0, 1, 2, 255])
+def test_a_setting_that_is_not_null_writable_can_never_plan_a_null_end_to_end(monkeypatch, state):
+    import matter_handlers.settings as registry
+    plain = dataclasses.replace(STARTUP, null_writable=False)
+    monkeypatch.setattr(registry, "SETTINGS", tuple(plain if s.key == "startUpOnOff" else s
+                                                    for s in registry.SETTINGS))
+    assert settings_for_type("matterRelay")[0].null_writable is False
+    lists = _lists({0x0006: _LISTS[0x0006]})
+    values = {"startUpOnOff": "255"}                       # the null row, submitted
+    assert planned_writes("matterRelay", values, {"startUpOnOff": state}, _limits(), lists, True) == []
+    assert validate_settings("matterRelay", values, _limits(), lists, True,
+                             states={"startUpOnOff": state}) == {}
+    assert planned_writes("matterRelay", values, {"startUpOnOff": state}, _limits(), lists, True,
+                          seeds={"startUpOnOff": "unread"}) == []
+
+
+# --- review item 4: the plugin-level seed paths with Mode values --------------------------
+
+_CONNECTED = SimpleNamespace(connected=True)
+
+
+def _fatal(*_a, **_k):
+    raise AssertionError("a write was submitted")
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_untouched_save_of_a_null_holding_lamp_writes_nothing(plugin_cls, ds, indigo_env, mock_logger, connected):
+    """Must fail if _remember_seed is handed raw values instead of seed_values(...): the raw seed
+    for "previous" is the blank typed text, which differs from the logical "255" submitted."""
+    _i, devices = indigo_env
+    raw = _colour_node(level=None, temp=None)
+    ds.create_from_raw(raw, "Lamp")
+    dev = devices[ds.lookup(raw["node_id"], 1, COLOR)]
+    dev.pluginProps["createdTypeId"] = COLOR
+    stub = _stub(plugin_cls, ds, mock_logger, matter=SimpleNamespace(connected=connected),
+                 runtime=SimpleNamespace(submit=_fatal))
+    stub._apply_setting = _fatal
+    values = _open(plugin_cls, stub, dev, COLOR)
+    assert values["startUpCurrentLevelMode"] == MODE_PREVIOUS
+    assert values["startUpColorTemperatureMode"] == MODE_PREVIOUS
+    result = plugin_cls.validateDeviceConfigUi(stub, dict(values), COLOR, dev.id)
+    assert result[0] is True and (len(result) < 3 or not dict(result[2]))
+    plugin_cls.closedDeviceConfigUi(stub, dict(values), False, COLOR, dev.id)
+
+
+def test_mode_menu_keeps_the_unread_row_for_a_dialog_seeded_unread(plugin_cls, ds, indigo_env, mock_logger):
+    """On a PRIMED device: must fail if getSettingOptions passes current=None."""
+    _i, devices = indigo_env
+    _raw, dev = _colour_dev(ds, devices)
+    assert ds.setting_primed(dev.id, "startUpCurrentLevel")
+    stub = _stub(plugin_cls, ds, mock_logger)
+    rows = plugin_cls.getSettingOptions(
+        stub, filter="startUpCurrentLevelMode",
+        valuesDict={**dev.pluginProps, "startUpCurrentLevelMode": MODE_UNREAD},
+        typeId=COLOR, targetId=dev.id)
+    assert rows[0][0] == MODE_UNREAD
+
+
+class _Clock:
+    now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _two_windows(plugin_cls, ds, indigo_env, mock_logger):
+    """A opens while the lamp holds null (Mode previous) and stays open; the lamp is set to 40%
+    elsewhere; >600 s later B opens (seed 40) and replaces A's abandoned-looking slot."""
+    from unittest.mock import MagicMock
+    _i, devices = indigo_env
+    raw = _colour_node(level=None, temp=2700 and 370)
+    ds.create_from_raw(raw, "Lamp")
+    dev = devices[ds.lookup(raw["node_id"], 1, COLOR)]
+    dev.pluginProps["createdTypeId"] = COLOR
+    clock = _Clock()
+    stub = _stub(plugin_cls, ds, mock_logger, matter=_CONNECTED, runtime=MagicMock(), _seed_clock=clock)
+    stub._apply_setting = MagicMock(return_value="coro")
+    a = _open(plugin_cls, stub, dev, COLOR)
+    assert a["startUpCurrentLevelMode"] == MODE_PREVIOUS
+    _report(ds, raw["node_id"], 0x0008, 0x4000, pct_to_wire_level(40))
+    clock.now += 601
+    b = _open(plugin_cls, stub, dev, COLOR)
+    assert (b["startUpCurrentLevelMode"], b["startUpCurrentLevel"]) == (MODE_VALUE, "40")
+    return dev, stub, a, b
+
+
+def test_an_older_windows_untouched_previous_is_not_written(plugin_cls, ds, indigo_env, mock_logger):
+    dev, stub, a, _b = _two_windows(plugin_cls, ds, indigo_env, mock_logger)
+    plugin_cls.closedDeviceConfigUi(stub, dict(a), False, COLOR, dev.id)
+    stub._apply_setting.assert_not_called()                   # A's untouched "previous" is NOT written
+    assert any("older settings window" in str(c) for c in mock_logger.warning.call_args_list)
+
+
+def test_validation_refuses_the_older_windows_previous_on_the_mode_menu(plugin_cls, ds, indigo_env, mock_logger):
+    dev, stub, a, _b = _two_windows(plugin_cls, ds, indigo_env, mock_logger)
+    ok, _values, errors = plugin_cls.validateDeviceConfigUi(stub, dict(a), COLOR, dev.id)
+    assert ok is False and list(errors) == ["startUpCurrentLevelMode"]
+    assert "older settings window" in errors["startUpCurrentLevelMode"]
+
+
+def test_the_newer_window_choosing_previous_deliberately_is_still_written(plugin_cls, ds, indigo_env, mock_logger):
+    dev, stub, _a, b = _two_windows(plugin_cls, ds, indigo_env, mock_logger)
+    b["startUpCurrentLevelMode"] = MODE_VALUE
+    b["startUpCurrentLevel"] = "55"
+    plugin_cls.closedDeviceConfigUi(stub, dict(b), False, COLOR, dev.id)
+    assert [c.args[3].value for c in stub._apply_setting.call_args_list] == [55]
+
+
+def test_an_ambiguous_slot_refuses_a_previous_choice_on_the_mode_menu(plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    _raw, dev = _colour_dev(ds, devices)
+    stub = _stub(plugin_cls, ds, mock_logger, matter=_CONNECTED)
+    first = _open(plugin_cls, stub, dev, COLOR)
+    _open(plugin_cls, stub, dev, COLOR)                      # a second dialog: the slot is ambiguous
+    first["startUpCurrentLevelMode"] = MODE_PREVIOUS
+    ok, _values, errors = plugin_cls.validateDeviceConfigUi(stub, dict(first), COLOR, dev.id)
+    assert ok is False and list(errors) == ["startUpCurrentLevelMode"]
+    assert "another window" in errors["startUpCurrentLevelMode"]
+
+
+def test_a_stale_dialog_or_a_device_with_no_node_seeds_every_mode_unread(plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    _raw, dev = _colour_dev(ds, devices)
+    stub = _stub(plugin_cls, ds, mock_logger)
+    props = {k: v for k, v in dev.pluginProps.items() if k not in ("nodeId", "endpointId")}
+    values, _errors = plugin_cls.getDeviceConfigUiValues(stub, props, COLOR, dev.id)
+    assert values["hasStartUpCurrentLevel"] == "no" and values["hasStartUpColorTemperature"] == "no"
+    for key in ("startUpCurrentLevel", "startUpColorTemperature"):
+        assert values[f"{key}Mode"] == MODE_UNREAD and values[key] == ""
+    # and a brand-new device (id 0)
+    values, _errors = plugin_cls.getDeviceConfigUiValues(stub, {}, COLOR, 0)
+    assert values["startUpCurrentLevelMode"] == MODE_UNREAD
+
+
+def test_the_dialogs_catch_all_fallback_also_hides_the_typed_field(plugin_cls, ds, indigo_env, mock_logger):
+    _i, devices = indigo_env
+    _raw, dev = _colour_dev(ds, devices)
+    stub = _stub(plugin_cls, ds, mock_logger)
+    stub._setting_limits_lookup = _fatal                        # the settings section blows up
+    values, _errors = plugin_cls.getDeviceConfigUiValues(stub, dict(dev.pluginProps), COLOR, dev.id)
+    assert values["startUpCurrentLevelMode"] == MODE_UNREAD and values["hasStartUpCurrentLevel"] == "no"
+
+
+# --- review item 4: display text and the confirm path, each on its own -------------------
+
+def test_setting_display_of_the_null_encoding_is_the_words_for_a_numeric_setting(ds, indigo_env):
+    _i, devices = indigo_env
+    raw = _colour_node()
+    ds.create_from_raw(raw, "Lamp")
+    dev = devices[ds.lookup(raw["node_id"], 1, COLOR)]
+    assert ds._setting_display(dev, LEVEL, 255) == "previous brightness"
+    assert ds._setting_display(dev, TEMP, 65535) == "previous white temperature"
+    assert ds._setting_display(dev, LEVEL, 40) == "40%"
+    assert ds._setting_display(dev, TEMP, 2700) == "2700 K"
+
+
+def test_the_confirm_path_writes_an_entry_that_carries_the_null_ui_value(plugin_cls, ds, indigo_env, mock_logger):
+    """Calls apply_states with the entry _apply_setting builds, not via the display fallback:
+    the entry itself must carry the uiValue."""
+    from unittest.mock import MagicMock
+    _i, devices = indigo_env
+    _raw, dev = _colour_dev(ds, devices)
+    spy = MagicMock(wraps=ds.apply_states)
+    ds.apply_states = spy
+    stub = _stub(plugin_cls, ds, mock_logger, matter=_Matter(read=None))
+    _run_apply(plugin_cls, stub, dev, PlannedWrite(LEVEL, 255, 50), node=0x48)
+    entries = [e for c in spy.call_args_list for e in c.args[1] if e["key"] == "startUpCurrentLevel"]
+    assert entries and entries[0] == {"key": "startUpCurrentLevel", "value": 255,
+                                      "uiValue": "previous brightness"}
+
+
+# --- review item 4: the kelvin replay, beside the level one ------------------------------
+
+def test_a_replayed_temperature_reading_converts_once_not_twice(ds, indigo_env):
+    _i, devices = indigo_env
+    raw = _colour_node(temp=370)
+    ds.create_from_raw(raw, "Lamp")
+    nid = raw["node_id"]
+    dev = devices[ds.lookup(nid, 1, COLOR)]
+    _report(ds, nid, 0x0300, 0x4010, 250)                       # 4000 K
+    assert ds._setting_readings[nid][(1, 0x0300, 0x4010)] == 250
+    ds._settings_primed.discard((dev.id, "startUpColorTemperature"))
+    dev.states["startUpColorTemperature"] = 123
+    ds.reprime_settings(dev)
+    assert dev.states["startUpColorTemperature"] == 4000      # not mireds_to_kelvin(4000) == 250
+    _report(ds, nid, 0x0300, 0x4010, None)
+    assert ds._setting_readings[nid][(1, 0x0300, 0x4010)] is None
+    ds._settings_primed.discard((dev.id, "startUpColorTemperature"))
+    dev.states["startUpColorTemperature"] = 123
+    ds.reprime_settings(dev)
+    assert dev.states["startUpColorTemperature"] == 65535
+    assert dev.states["startUpColorTemperature.ui"] == "previous white temperature"
+
+
+# --- review item 8: a wire reading the attribute cannot hold writes no state -----------------
+
+@pytest.mark.parametrize("handler,attribute,junk", [
+    (ColorControlHandler(), 0x4010, [0, 65535, 70000, -3]),
+    (LevelControlHandler(), 0x4000, [255, 256, 1000, -1]),
+])
+def test_a_report_outside_the_attributes_wire_range_writes_no_state(handler, attribute, junk):
+    dev = SimpleNamespace(states={"startUpCurrentLevel": 5, "startUpColorTemperature": 5})
+    for wire in junk:
+        assert handler.on_attribute_update(dev, attribute, wire) == {}, wire
+    assert handler.on_attribute_update(dev, attribute, 0 if attribute == 0x4000 else 1) != {}

@@ -66,7 +66,7 @@ __all__ = [
     "Bounds", "DeviceSetting", "SETTINGS",
     "FromAttribute", "StaticRange", "EnumValues",
     "parse_limits_struct", "parse_level_count",
-    "settings_for_type", "coerce_value", "verify_write", "is_null_intent", "implements", "NO_ANSWER",
+    "settings_for_type", "coerce_value", "verify_write", "held_text", "is_null_intent", "implements", "NO_ANSWER",
     "CLUSTER_OCCUPANCY_SENSING", "ATTR_HOLD_TIME", "ATTR_HOLD_TIME_LIMITS",
     "CLUSTER_ON_OFF", "ATTR_START_UP_ON_OFF", "ATTR_ON_TIME", "ATTR_OFF_WAIT_TIME",
     "ATTR_ATTRIBUTE_LIST",
@@ -510,10 +510,16 @@ class DeviceSetting:
     #: Display units → wire units and back, for a setting shown in other units than the
     #: device stores (percent for a level, kelvin for mireds). None = identity. Bounds,
     #: dialog values, seeds, planned values, states and log text are ALL display units;
-    #: conversion happens at exactly two places: ``device_settings.apply_setting`` (the
+    #: conversion happens only at the wire boundary: ``device_settings.apply_setting`` (the
     #: write and its verification) and a handler turning an attribute report into a state.
+    #: ``reading_for_state`` is the inverse of the second, used where a state value must go back
+    #: into the readings cache (which holds what the DEVICE said, in wire units).
     to_wire: Optional[Callable[[int], int]] = None
     from_wire: Optional[Callable[[int], int]] = None
+    #: The ``(low, high)`` WIRE values the attribute can hold, when it is narrower than the
+    #: type. A read-back outside it is not a value at all (never clamped into a plausible one by
+    #: ``from_wire``). None = no check.
+    wire_range: Optional[tuple] = None
 
     def resolve_bounds(self, limits: Callable) -> Optional[Bounds]:
         """The permitted values for this setting on one device, or None."""
@@ -537,6 +543,10 @@ class DeviceSetting:
     def display_value(self, wire: int) -> int:
         """A wire value in display units (``from_wire``; identity by default)."""
         return self.from_wire(wire) if self.from_wire is not None else wire
+
+    def wire_plausible(self, wire: int) -> bool:
+        """Can the attribute hold this wire value? (always True without a ``wire_range``)"""
+        return self.wire_range is None or self.wire_range[0] <= wire <= self.wire_range[1]
 
     def reading_for_state(self, value: Any) -> Any:
         """What the DEVICE reported, for a state value of this setting: ``None`` for the
@@ -698,6 +708,7 @@ SETTINGS: tuple = (
         value_label="A set brightness",
         to_wire=pct_to_wire_level,
         from_wire=wire_level_to_pct,
+        wire_range=(0, 254),    # 0 = the spec's "minimum level"; 255 is null (never a numeric reading)
     ),
     DeviceSetting(
         key="startUpColorTemperature",
@@ -710,7 +721,7 @@ SETTINGS: tuple = (
                                      ATTR_COLOR_TEMP_PHYSICAL_MAX_MIREDS),
         device_types=frozenset({"matterColorDimmer"}),
         unit=" K",
-        # 65535 is the wire encoding of a null uint16 and lies above any kelvin range.
+        # 65535 is the wire encoding of a null uint16 and lies above any real lamp's kelvin range.
         null_state=65535,
         null_label="Previous white temperature",
         null_ui="previous white temperature",
@@ -718,6 +729,7 @@ SETTINGS: tuple = (
         value_label="A set white temperature",
         to_wire=kelvin_to_mireds,
         from_wire=mireds_to_kelvin,
+        wire_range=(1, 65279),  # uint16 mireds, 0xFEFF at most; 0 is no colour temperature
     ),
     # --- DoorLock settings (issue #368) --------------------------------------
     # Ranges: see the DoorLock block above.
@@ -837,8 +849,20 @@ def is_null_intent(setting: DeviceSetting, intended: Any) -> bool:
             and not isinstance(intended, bool) and intended == null_state)
 
 
+def held_text(setting: DeviceSetting, actual: int, intended: int, bounds: Optional[Bounds],
+              *, landed: Optional[bool] = None, wire_note: str = "") -> str:
+    """What the device holds, for "still reports ...". When the display coincides with what was
+    asked for but the wire value does not (``landed`` is False), say so rather than contradict
+    ourselves with "still reports 100% after being asked for 100%"."""
+    text = setting.value_text(actual, bounds)
+    if landed is False and actual == intended and wire_note:
+        text = f"{text} (a slightly different value: {wire_note})"
+    return text
+
+
 def verify_write(setting: DeviceSetting, intended: int, read_back: Any,
-                 bounds: Optional[Bounds] = None) -> tuple[bool, str]:
+                 bounds: Optional[Bounds] = None, *, landed: Optional[bool] = None,
+                 wire_note: str = "") -> tuple[bool, str]:
     """Did the write actually land? The single implementation of rule 1.
 
     Everything here is in DISPLAY units: ``device_settings.apply_setting`` converts
@@ -860,6 +884,12 @@ def verify_write(setting: DeviceSetting, intended: int, read_back: Any,
     a definite failure, not an unproven one. Against the NULL intent of a
     ``null_writable`` setting (``intended == null_state``, #441) it is the one
     and only SUCCESS, and a numeric read-back is the failure.
+
+    ``landed`` is the caller's verdict from the WIRE comparison (``apply_setting``): True when
+    the wire read-back equals the wire value sent, False when it is a different number, None
+    when there was no number to compare (or a legacy caller). ``False`` is a failure even when
+    the display units coincide (a value one wire step off, 128 for 127, displays as the same 50%).
+    A bool is never a value.
     """
     if read_back is NO_ANSWER:
         return False, (f"{setting.label} could not be confirmed — the device did not answer "
@@ -868,6 +898,8 @@ def verify_write(setting: DeviceSetting, intended: int, read_back: Any,
     if read_back is None:
         return (True, "") if null_intent else (False, _null_read_back_text(setting, intended, bounds))
     try:
+        if isinstance(read_back, bool):
+            raise TypeError("a bool is not a value")
         actual = int(read_back)
     except (TypeError, ValueError, OverflowError):
         return False, (f"{setting.label} could not be confirmed — the device answered the "
@@ -877,9 +909,10 @@ def verify_write(setting: DeviceSetting, intended: int, read_back: Any,
                        f"{setting.value_text(actual, bounds)} after being asked for "
                        f"{setting.null_ui}. Not every device (or matter-server version) accepts "
                        f"a write of no value.")
-    if actual != intended:
+    if actual != intended or landed is False:
         return False, (f"{setting.label} was NOT applied — the device still reports "
-                       f"{setting.value_text(actual, bounds)} after being asked for "
+                       f"{held_text(setting, actual, intended, bounds, landed=landed, wire_note=wire_note)} "
+                       f"after being asked for "
                        f"{setting.value_text(intended, bounds)}. "
                        f"Some firmware acknowledges a write and ignores it.")
     return True, ""

@@ -1668,7 +1668,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 if candidates:
                     errors = indigo.Dict()
                     for setting in candidates:
-                        errors[setting.key] = (
+                        errors[device_settings.error_field(setting, valuesDict)] = (
                             "This device's settings are open in another window, so this cannot "
                             "be saved safely. Close both windows and reopen the device.")
                     return (False, valuesDict, errors)
@@ -1682,22 +1682,19 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         edited = device_settings.edited_settings(typeId, valuesDict, limits, lists, known, seeds)
         if edited:
             if not _matter_connected(self):
-                reason = ("Not connected to matter-server, so this cannot be written now. "
-                          "Clear the field (or leave the picker as it was) to save the rest.")
+                reason = "Not connected to matter-server, so this cannot be written now. "
             else:
                 reachable = _unreachable_state(devId, self.logger)
                 if reachable is None:
                     reason = ("Could not tell whether this device is reachable, so this cannot be "
-                              "written now. Clear the field (or leave the picker as it was) to "
-                              "save the rest.")
+                              "written now. ")
                 elif reachable:
-                    reason = ("This device is unreachable, so this cannot be written now. "
-                              "Clear the field (or leave the picker as it was) to save the rest.")
+                    reason = "This device is unreachable, so this cannot be written now. "
                 else:
                     reason = ""
             if reason:
-                for setting in edited:
-                    setting_errors[setting.key] = reason
+                # On the field the user can SEE, with advice that fits that control.
+                setting_errors.update(device_settings.unwritable_errors(edited, valuesDict, reason))
         # A value equal to an OLDER dialog's seed cannot be told apart from that dialog
         # saved untouched; closedDeviceConfigUi would drop it, so refuse it here instead.
         slot = vars(self).get("_dialog_seeds", {}).get(devId)
@@ -1714,7 +1711,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 planned = []
             for plan in planned:
                 if _matches_superseded(plan, valuesDict, superseded):
-                    setting_errors.setdefault(plan.setting.key, (
+                    setting_errors.setdefault(device_settings.error_field(plan.setting, valuesDict), (
                         "This value matches what an older settings window for this device "
                         "started with, so it cannot be told apart from a stale save. Close this "
                         "window, reopen the settings and set it again."))
