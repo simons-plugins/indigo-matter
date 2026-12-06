@@ -26,7 +26,7 @@ from export_store import ExportEntry
 
 from fakes import InlineExecutor, RecordingRuntime, RelayDevice
 from test_export_bridge import (  # noqa: F401  (fixtures used by name)
-    Harness, bridge_mod, devices, unbridgeable_role, warnings_of)
+    Harness, bridge_mod, devices, errors_of, unbridgeable_role, warnings_of)
 
 LOCK_ID = 900007
 COMMAND_ID = "3f9a1c2b7d4e5a60-1"
@@ -186,6 +186,24 @@ class TestEveryPathIsAnswered:
         mock_indigo_base.device.lock.side_effect = RuntimeError("server said no")
         h.bridge.on_command(_lock())
         assert _results(h) == [(False, bridge_mod.REASON_DISPATCH_FAILED)]
+
+    def test_a_dispatch_that_raises_logs_the_controller_is_told_when_there_is_an_id(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        h = _harness(bridge_mod, mock_logger, devices)
+        mock_indigo_base.device.lock.side_effect = RuntimeError("server said no")
+        h.bridge.on_command(_lock())
+        said = errors_of(mock_logger)
+        assert "is told the command failed" in said
+        assert "pushing the real one back" not in said
+
+    def test_a_dispatch_that_raises_keeps_the_old_wording_without_an_id(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        h = _harness(bridge_mod, mock_logger, devices)
+        mock_indigo_base.device.lock.side_effect = RuntimeError("server said no")
+        h.bridge.on_command(_lock(command_id=None))
+        said = errors_of(mock_logger)
+        assert "pushing the real one back" in said
+        assert "is told the command failed" not in said
 
     def test_a_command_the_role_does_not_define(
             self, bridge_mod, mock_logger, devices, mock_indigo_base):
