@@ -2096,8 +2096,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # What this dialog was SEEDED with, remembered until it closes: a field
             # equal to its seed is "untouched" even if the device's value moves while
             # the dialog is open (another app), so an untouched Save never overwrites it.
-            _remember_seed(self, devId, {
-                setting.key: values.get(setting.key, "") for setting in settings_for_type(typeId)})
+            # Logical values: a Mode-bearing setting's (mode, text) folded into the one
+            # string every comparison sees (#441).
+            _remember_seed(self, devId, device_settings.seed_values(typeId, values))
             failure = str(states.get("settingsError") or "")
             values["settingsErrorShown"] = "yes" if failure else "no"
             values["settingsErrorText"] = failure
@@ -2125,6 +2126,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # write: blank every setting field, hide the section, forget the seed.
             for setting in settings_for_type(typeId):
                 values[setting.key] = ""
+                if setting.has_mode:
+                    values[device_settings.mode_field(setting)] = device_settings.MODE_UNREAD
                 values[device_settings.marker_field(setting)] = device_settings.MARKER_NO
             values["hasAnySetting"] = device_settings.MARKER_NO
             values["settingsStale"] = "no"
@@ -2188,6 +2191,11 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 typeId, self._setting_limits_lookup(props),
                 self._setting_attribute_list_lookup(props),
                 self._has_matter_node(props)):
+            if offer.setting.has_mode and wanted == device_settings.mode_field(offer.setting):
+                # The Mode menu of a numeric setting whose null can be chosen (#441).
+                return device_settings.mode_rows(
+                    offer, self._setting_primed_lookup(targetId),
+                    current=(valuesDict or {}).get(wanted))
             if wanted and offer.setting.key != wanted:
                 continue
             rows = device_settings.picker_rows(
@@ -2345,8 +2353,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # is a confirmed write-through, not the optimistic echo the #85
             # action does. apply_states also clears any stale error flag.
             try:
-                self.device_sync.apply_states(dev_id, [{"key": plan.setting.key,
-                                                        "value": plan.value}])
+                # state_entry, so a confirmed null carries its display text ("previous ...").
+                self.device_sync.apply_states(dev_id, [plan.setting.state_entry(plan.value)])
             except Exception as exc:  # pylint: disable=broad-except
                 # The write succeeded on the DEVICE. apply_states can raise after the state
                 # was written and primed (e.g. clearing the error flag at its end), so ask

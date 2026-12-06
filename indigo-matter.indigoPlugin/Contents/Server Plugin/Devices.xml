@@ -78,7 +78,7 @@
                  when the device's own AttributeList says it does not implement
                  the attribute (#190). -->
             <!-- Values: 0 Off, 1 On, 2 Toggle, 255 = null / "previous state"
-                 (plugin encoding; never sent to the device — see the dimmers). -->
+                 (plugin encoding; choosing "Previous state" writes a real null, #441). -->
             <State id="startUpOnOff">
                 <ValueType>Integer</ValueType>
                 <TriggerLabel>Power-On Behaviour</TriggerLabel>
@@ -176,6 +176,37 @@
                 <Label>After a power cut:</Label>
                 <List class="self" method="getSettingOptions" filter="startUpOnOff" dynamicReload="true"/>
             </Field>
+            <!-- Brightness after a power cut (issue #441) — LevelControl
+                 StartUpCurrentLevel, declared once in matter_handlers/settings.py
+                 for matterDimmer and matterColorDimmer. NULLABLE: null means
+                 "restore the previous brightness", so the setting is TWO fields,
+                 a Mode menu and the typed value:
+                   startUpCurrentLevelMode  menu, gated on the hasX marker. Rows come
+                                            from getSettingOptions: unread (only
+                                            while not read), previous, value.
+                   startUpCurrentLevel      the typed percentage (1-100), gated on
+                                            the MODE menu: shown only when it is
+                                            "value" (a CONTAINS match; "unread",
+                                            "previous" and "value" are not
+                                            substrings of one another).
+                   startUpCurrentLevelRange the allowed-range hint, gated the same way.
+                 getDeviceConfigUiValues seeds Mode to "unread" for a setting that is
+                 not offered, which hides the typed field. Indigo cannot bind one field
+                 to two others, hence the chain. -->
+            <Field id="hasStartUpCurrentLevel" type="textfield" hidden="true" defaultValue="no"/>
+            <Field id="startUpCurrentLevelMode" type="menu"
+                   visibleBindingId="hasStartUpCurrentLevel" visibleBindingValue="yes">
+                <Label>Brightness after power cut:</Label>
+                <List class="self" method="getSettingOptions" filter="startUpCurrentLevelMode" dynamicReload="true"/>
+            </Field>
+            <Field id="startUpCurrentLevel" type="textfield"
+                   visibleBindingId="startUpCurrentLevelMode" visibleBindingValue="value">
+                <Label>Brightness (%):</Label>
+            </Field>
+            <Field id="startUpCurrentLevelRange" type="textfield" readonly="yes"
+                   visibleBindingId="startUpCurrentLevelMode" visibleBindingValue="value">
+                <Label>Allowed range:</Label>
+            </Field>
         </ConfigUI>
         <!-- States inherited from dimmer base type: onOffState, brightnessLevel -->
         <States>
@@ -185,12 +216,22 @@
                  deviceStartComm rebuilds their state list.
                  Values: 0 Off, 1 On, 2 Toggle, and 255 = the device reports null
                  ("restore the previous state", the usual factory default;
-                 uiValue "previous state"). 255 is a plugin encoding, never sent
-                 to the device, and cannot be set from Indigo yet. -->
+                 uiValue "previous state"). 255 is a plugin encoding: choosing
+                 "Previous state" in the dialog writes a real null (#441). -->
             <State id="startUpOnOff">
                 <ValueType>Integer</ValueType>
                 <TriggerLabel>Power-On Behaviour</TriggerLabel>
                 <ControlPageLabel>Power-On Behaviour</ControlPageLabel>
+            </State>
+            <!-- Brightness after a power cut (#441): LevelControl StartUpCurrentLevel
+                 as a PERCENTAGE 1-100 (wire 1-254; the plugin converts), and 255 = the
+                 device holds null ("restore the previous brightness"; uiValue
+                 "previous brightness"). 255 is a plugin encoding: choosing "previous" in
+                 the dialog writes a real null to the device. -->
+            <State id="startUpCurrentLevel">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Brightness After Power Cut</TriggerLabel>
+                <ControlPageLabel>Brightness After Power Cut</ControlPageLabel>
             </State>
             <!-- The last failed setting write (#388): empty when nothing failed. The device
                  error flag is for reachability only, so a failure lives here instead. -->
@@ -260,6 +301,55 @@
                 <Label>After a power cut:</Label>
                 <List class="self" method="getSettingOptions" filter="startUpOnOff" dynamicReload="true"/>
             </Field>
+            <!-- Brightness after a power cut (issue #441) — LevelControl
+                 StartUpCurrentLevel, declared once in matter_handlers/settings.py
+                 for matterDimmer and matterColorDimmer. NULLABLE: null means
+                 "restore the previous brightness", so the setting is TWO fields,
+                 a Mode menu and the typed value:
+                   startUpCurrentLevelMode  menu, gated on the hasX marker. Rows come
+                                            from getSettingOptions: unread (only
+                                            while not read), previous, value.
+                   startUpCurrentLevel      the typed percentage (1-100), gated on
+                                            the MODE menu: shown only when it is
+                                            "value" (a CONTAINS match; "unread",
+                                            "previous" and "value" are not
+                                            substrings of one another).
+                   startUpCurrentLevelRange the allowed-range hint, gated the same way.
+                 getDeviceConfigUiValues seeds Mode to "unread" for a setting that is
+                 not offered, which hides the typed field. Indigo cannot bind one field
+                 to two others, hence the chain. -->
+            <Field id="hasStartUpCurrentLevel" type="textfield" hidden="true" defaultValue="no"/>
+            <Field id="startUpCurrentLevelMode" type="menu"
+                   visibleBindingId="hasStartUpCurrentLevel" visibleBindingValue="yes">
+                <Label>Brightness after power cut:</Label>
+                <List class="self" method="getSettingOptions" filter="startUpCurrentLevelMode" dynamicReload="true"/>
+            </Field>
+            <Field id="startUpCurrentLevel" type="textfield"
+                   visibleBindingId="startUpCurrentLevelMode" visibleBindingValue="value">
+                <Label>Brightness (%):</Label>
+            </Field>
+            <Field id="startUpCurrentLevelRange" type="textfield" readonly="yes"
+                   visibleBindingId="startUpCurrentLevelMode" visibleBindingValue="value">
+                <Label>Allowed range:</Label>
+            </Field>
+            <!-- White temperature after a power cut (issue #441) — ColorControl
+                 StartUpColorTemperatureMireds, shown in KELVIN within the lamp's own
+                 reported physical range. Same Mode + typed-value shape as
+                 startUpCurrentLevel above. -->
+            <Field id="hasStartUpColorTemperature" type="textfield" hidden="true" defaultValue="no"/>
+            <Field id="startUpColorTemperatureMode" type="menu"
+                   visibleBindingId="hasStartUpColorTemperature" visibleBindingValue="yes">
+                <Label>White temp after power cut:</Label>
+                <List class="self" method="getSettingOptions" filter="startUpColorTemperatureMode" dynamicReload="true"/>
+            </Field>
+            <Field id="startUpColorTemperature" type="textfield"
+                   visibleBindingId="startUpColorTemperatureMode" visibleBindingValue="value">
+                <Label>White temperature (K):</Label>
+            </Field>
+            <Field id="startUpColorTemperatureRange" type="textfield" readonly="yes"
+                   visibleBindingId="startUpColorTemperatureMode" visibleBindingValue="value">
+                <Label>Allowed range:</Label>
+            </Field>
         </ConfigUI>
         <States>
             <!-- Power-on behaviour (issue #360); see matterRelay's declaration.
@@ -268,12 +358,32 @@
                  deviceStartComm rebuilds their state list.
                  Values: 0 Off, 1 On, 2 Toggle, and 255 = the device reports null
                  ("restore the previous state", the usual factory default;
-                 uiValue "previous state"). 255 is a plugin encoding, never sent
-                 to the device, and cannot be set from Indigo yet. -->
+                 uiValue "previous state"). 255 is a plugin encoding: choosing
+                 "Previous state" in the dialog writes a real null (#441). -->
             <State id="startUpOnOff">
                 <ValueType>Integer</ValueType>
                 <TriggerLabel>Power-On Behaviour</TriggerLabel>
                 <ControlPageLabel>Power-On Behaviour</ControlPageLabel>
+            </State>
+            <!-- Brightness after a power cut (#441): LevelControl StartUpCurrentLevel
+                 as a PERCENTAGE 1-100 (wire 1-254; the plugin converts), and 255 = the
+                 device holds null ("restore the previous brightness"; uiValue
+                 "previous brightness"). 255 is a plugin encoding: choosing "previous" in
+                 the dialog writes a real null to the device. -->
+            <State id="startUpCurrentLevel">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Brightness After Power Cut</TriggerLabel>
+                <ControlPageLabel>Brightness After Power Cut</ControlPageLabel>
+            </State>
+            <!-- White temperature after a power cut (#441): ColorControl
+                 StartUpColorTemperatureMireds as KELVIN (the plugin converts from mireds;
+                 it may read back a few kelvin off what was typed), and 65535 = the device
+                 holds null ("restore the previous temperature"; uiValue "previous white
+                 temperature"). 65535 is a plugin encoding, never shown as a number. -->
+            <State id="startUpColorTemperature">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>White Temperature After Power Cut</TriggerLabel>
+                <ControlPageLabel>White Temperature After Power Cut</ControlPageLabel>
             </State>
             <!-- ColorCapabilities bitmap (attr 0x400A): bit0 HS, bit1 EnhancedHue,
                  bit2 ColorLoop, bit3 XY, bit4 ColorTemperature. Cached so

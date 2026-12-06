@@ -150,7 +150,8 @@ def test_P5_a_setting_marked_unread_gets_its_unread_row_back(plugin_cls, ds, ind
     ds.create_from_raw(LIGHTING_PLUG_NODE, "Plug")
     dev = devices[ds.lookup(0x34, 1)]
     stub = _stub(plugin_cls, ds, mock_logger)
-    assert _rows(plugin_cls, stub, dev, "matterRelay", "startUpOnOff")[0][0] == "0"   # read: no row
+    # read: no unread row (#441: the always-listed "Previous state" row leads instead)
+    assert _rows(plugin_cls, stub, dev, "matterRelay", "startUpOnOff")[0][0] == "255"
     ds.mark_setting_unread(dev.id, "startUpOnOff")
     values = _open(plugin_cls, stub, dev, "matterRelay")
     assert values["hasStartUpOnOff"] == "yes"

@@ -547,8 +547,10 @@ def test_enum_values_carry_their_own_labels():
     setting = next(s for s in settings_for_type(RELAY) if s.key == "startUpOnOff")
     bounds = setting.resolve_bounds(lambda c, a: None)
     rows = setting.option_rows(bounds)
-    assert [v for v, _ in rows] == ["0", "1", "2"]
-    assert rows[0][1] == "Off"
+    # #441: "Previous state" is a real, always-listed choice, so it leads; the enum's own
+    # rows (and their labels) follow unchanged.
+    assert [v for v, _ in rows] == ["255", "0", "1", "2"]
+    assert rows[1][1] == "Off"
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +738,8 @@ _LIGHTING_TYPES = [RELAY, DIMMER, COLOR_DIMMER]
 @pytest.mark.parametrize("type_id", [DIMMER, COLOR_DIMMER])
 def test_dimmers_declare_the_same_startup_setting_as_the_relay(type_id):
     relay = next(s for s in settings_for_type(RELAY) if s.key == "startUpOnOff")
-    on_dimmer = [s for s in settings_for_type(type_id)]
+    on_dimmer = [s for s in settings_for_type(type_id) if s.key == "startUpOnOff"]
+    # #441 added the dimmers' own power-restore settings beside it; this one stays shared.
     assert on_dimmer == [relay], "one declaration, shared — not a second copy"
 
 
@@ -838,10 +841,10 @@ def test_an_unchanged_dimmer_setting_writes_nothing(type_id):
 #
 # A null StartUpOnOff reading is stored as state 255 (the wire encoding of a
 # null enum8), never dropped: Indigo's Integer default of 0 is a valid value
-# ("Off") and used to be shown for every null-reporting device. 255 is never
-# sent to the device — it is not in the enum's allowed set.
+# ("Off") and used to be shown for every null-reporting device. Since #441 it is
+# also a legal PLANNED value meaning "write null" (apply_setting sends a wire None).
 
-NULL_ROW = ("255", "Previous state (device default; cannot be chosen from Indigo)")
+NULL_ROW = ("255", "Previous state")
 _LIGHTING_LISTS = _attr_lists({0x0006: ONOFF_WITH_LIGHTING})
 
 
@@ -850,13 +853,23 @@ def _startup(type_id):
 
 
 @pytest.mark.parametrize("type_id", _LIGHTING_TYPES)
-def test_the_null_row_is_offered_only_while_the_device_holds_null(type_id):
+def test_the_null_row_is_always_offered_because_previous_is_a_real_choice(type_id):
+    """#441 (was: offered only while the device holds null, because it could not be chosen)."""
     setting = _startup(type_id)
     bounds = setting.resolve_bounds(lambda c, a: None)
     assert setting.option_rows(bounds, 255)[0] == NULL_ROW
-    assert [v for v, _ in setting.option_rows(bounds, 255)] == ["255", "0", "1", "2"]
+    for current in (255, 0, 1, 2, None, "junk"):
+        assert [v for v, _ in setting.option_rows(bounds, current)] == ["255", "0", "1", "2"], current
+
+
+def test_a_setting_whose_null_cannot_be_written_still_lists_its_null_row_only_while_held():
+    """The #360 rule, kept for any setting that is not null_writable."""
+    import dataclasses
+    read_only_null = dataclasses.replace(_startup(RELAY), null_writable=False)
+    bounds = read_only_null.resolve_bounds(lambda c, a: None)
+    assert [v for v, _ in read_only_null.option_rows(bounds, 255)] == ["255", "0", "1", "2"]
     for current in (0, 1, 2, None, "junk"):
-        assert [v for v, _ in setting.option_rows(bounds, current)] == ["0", "1", "2"], current
+        assert [v for v, _ in read_only_null.option_rows(bounds, current)] == ["0", "1", "2"], current
 
 
 @pytest.mark.parametrize("type_id", _LIGHTING_TYPES)
@@ -879,15 +892,31 @@ def test_choosing_a_real_value_from_the_null_row_is_a_change_even_to_off(type_id
 
 
 @pytest.mark.parametrize("type_id", _LIGHTING_TYPES)
-def test_the_null_value_is_never_a_writable_value(type_id):
-    """Selecting it leaves the setting alone; it is never validated into a write."""
-    for state in (0, 1, 2, 255):
-        assert planned_writes(type_id, {"startUpOnOff": "255"}, {"startUpOnOff": state},
-                              lambda c, a: None, _LIGHTING_LISTS) == [], state
+def test_choosing_previous_plans_a_null_write_unless_the_device_already_holds_null(type_id):
+    """#441 (was: "the null value is never a writable value", which pinned #360's gap).
+
+    Previous state is a real choice: from On/Off/Toggle it plans exactly one write whose
+    value is the null encoding; from a device that already holds null it plans nothing
+    (that is the untouched dialog, and the seeds say so)."""
+    for state in (0, 1, 2):
+        plans = planned_writes(type_id, {"startUpOnOff": "255"}, {"startUpOnOff": state},
+                               lambda c, a: None, _LIGHTING_LISTS)
+        assert [(p.value, p.previous) for p in plans] == [(255, state)], state
+    assert planned_writes(type_id, {"startUpOnOff": "255"}, {"startUpOnOff": 255},
+                          lambda c, a: None, _LIGHTING_LISTS) == []
     setting = _startup(type_id)
     bounds = setting.resolve_bounds(lambda c, a: None)
-    value, _reason = coerce_value(setting, "255", bounds)
-    assert value is None
+    assert coerce_value(setting, "255", bounds) == (255, "")
+
+
+def test_a_setting_that_is_not_null_writable_can_never_plan_a_null():
+    """The adversarial half: null_writable is what makes the out-of-bounds value legal."""
+    import dataclasses
+    from device_settings import _is_editing  # pylint: disable=import-outside-toplevel
+    read_only_null = dataclasses.replace(_startup(RELAY), null_writable=False)
+    bounds = read_only_null.resolve_bounds(lambda c, a: None)
+    assert coerce_value(read_only_null, "255", bounds)[0] is None
+    assert _is_editing(read_only_null, {"startUpOnOff": "255"}) is False
 
 
 class _NoNullClient(_Client):

@@ -33,7 +33,7 @@ from test_unread_settings import _stub, _start, _open, _rows
 # Writes to a state Devices.xml does not declare fail here as they do on a live server (#391).
 pytestmark = pytest.mark.usefixtures("strict_device_states")
 
-NULL_ROW = ("255", "Previous state (device default; cannot be chosen from Indigo)")
+NULL_ROW = ("255", "Previous state")
 UNREAD_ROW = (device_settings.UNREAD_OPTION_ID, device_settings.UNREAD_OPTION_LABEL)
 SUS = {t: next(s for s in settings_for_type(t) if s.key == "startUpOnOff")
        for t in ("matterRelay", "matterDimmer", "matterColorDimmer")}
@@ -56,7 +56,9 @@ def test_a_null_reporting_device_shows_the_previous_state_row_and_counts_as_read
     assert dev.states["startUpOnOff"] == 255
     assert dev.states["startUpOnOff.ui"] == "previous state"
     assert ds.setting_primed(dev.id, "startUpOnOff")
-    assert ds._setting_readings[nid][(1, 0x0006, 0x4003)] == 255
+    # #441: the readings cache holds what the DEVICE said (a null stays None), because a
+    # re-prime replays it through the handler; the state encoding 255 is not a device value.
+    assert ds._setting_readings[nid][(1, 0x0006, 0x4003)] is None
     stub = _stub(plugin_cls, ds, mock_logger)
     _start(plugin_cls, ds, mock_logger, dev)               # a restart must not flag it
     assert dev.states["startUpOnOff.ui"] == "previous state"
@@ -68,7 +70,9 @@ def test_a_null_reporting_device_shows_the_previous_state_row_and_counts_as_read
 
 
 @pytest.mark.parametrize("raw,type_id", _LIGHTING_CASES)
-def test_the_picker_rows_never_offer_both_special_rows(plugin_cls, ds, indigo_env, mock_logger, raw, type_id):
+def test_the_unread_row_and_a_held_null_never_both_lead(plugin_cls, ds, indigo_env, mock_logger, raw, type_id):
+    """#441: "Previous state" is a real choice and is ALWAYS listed, exactly once; what must
+    never happen is the unread row (leave alone) appearing beside a device that holds null."""
     _i, devices = indigo_env
     null_raw = _null_variant(raw)
     dev = _make(ds, devices, null_raw, type_id)
@@ -79,15 +83,15 @@ def test_the_picker_rows_never_offer_both_special_rows(plugin_cls, ds, indigo_en
 
     assert special(_rows(plugin_cls, stub, dev, type_id, "startUpOnOff")) == [NULL_ROW]   # read + null
     ds.mark_setting_unread(dev.id, "startUpOnOff")
-    assert special(_rows(plugin_cls, stub, dev, type_id, "startUpOnOff")) == [UNREAD_ROW]  # unread (state still 255)
-    # a dialog seeded unread whose setting has since been read as null: still ONE row
+    assert special(_rows(plugin_cls, stub, dev, type_id, "startUpOnOff")) == [UNREAD_ROW, NULL_ROW]  # unread
+    # a dialog seeded unread whose setting has since been read as null: the null row once
     ds.apply_states(dev.id, [SUS[type_id].state_entry(None)])
     rows = plugin_cls.getSettingOptions(
         stub, filter="startUpOnOff", valuesDict={**dev.pluginProps, "startUpOnOff": "unread"},
         typeId=type_id, targetId=dev.id)
-    assert len(special(rows)) == 1 and rows[0] == UNREAD_ROW
+    assert special(rows) == [UNREAD_ROW, NULL_ROW] and rows[0] == UNREAD_ROW
     ds.apply_states(dev.id, [{"key": "startUpOnOff", "value": 1}])
-    assert special(_rows(plugin_cls, stub, dev, type_id, "startUpOnOff")) == []            # read + On
+    assert special(_rows(plugin_cls, stub, dev, type_id, "startUpOnOff")) == [NULL_ROW]    # read + On
 
 
 def test_the_picker_rows_for_the_real_option_ids_are_unchanged(plugin_cls, ds, indigo_env, mock_logger):
@@ -95,7 +99,8 @@ def test_the_picker_rows_for_the_real_option_ids_are_unchanged(plugin_cls, ds, i
     raw, type_id = _LIGHTING_CASES[1]
     dev = _make(ds, devices, raw, type_id)
     rows = _rows(plugin_cls, _stub(plugin_cls, ds, mock_logger), dev, type_id, "startUpOnOff")
-    assert [r[0] for r in rows] == ["0", "1", "2"]
+    # the three spec values are unchanged; #441 adds the always-listed "Previous state" row first
+    assert [r[0] for r in rows] == ["255", "0", "1", "2"]
 
 
 @pytest.mark.parametrize("raw,type_id", _LIGHTING_CASES)
@@ -133,16 +138,19 @@ def test_choosing_a_real_option_from_either_special_row_is_written(
 
 
 @pytest.mark.parametrize("raw,type_id", _LIGHTING_CASES)
-def test_the_null_state_is_never_written_to_the_device(ds, indigo_env, raw, type_id):
-    """Typing/choosing 255 is "leave alone" from either row; there is no write path."""
+def test_the_null_state_is_written_only_when_it_is_a_change(ds, indigo_env, raw, type_id):
+    """#441 (was: "never written to the device", which pinned #360's gap). Choosing
+    "Previous state" is a write from an unread dialog and from a blank seed, but from the
+    dialog seeded with null it is the untouched seed and plans nothing."""
     _i, devices = indigo_env
     dev = _make(ds, devices, _null_variant(raw), type_id)
     nid = raw["node_id"]
     lists = lambda cluster: ds.attribute_list(nid, 1, cluster)      # noqa: E731
-    for seed in ("unread", "255", ""):
-        assert device_settings.planned_writes(
+    for seed, writes in (("unread", 1), ("", 1), ("255", 0)):
+        plans = device_settings.planned_writes(
             type_id, {"startUpOnOff": "255"}, dict(dev.states), lambda c, a: None, lists,
-            primed=lambda key: True, seeds={"startUpOnOff": seed}) == []
+            primed=lambda key: True, seeds={"startUpOnOff": seed})
+        assert [p.value for p in plans] == [255] * writes, seed
         assert device_settings.validate_settings(
             type_id, {"startUpOnOff": "255"}, lambda c, a: None, lists,
             states=dict(dev.states), primed=lambda key: True, seeds={"startUpOnOff": seed}) == {}
