@@ -42,5 +42,6 @@ chosen), see [`../ARCHITECTURE.md`](../ARCHITECTURE.md).
 * [ADR-0020](0020-a-settings-state-is-trusted-in-the-dialog-only-once-read-this-run.md) - ADR-0020: A setting's state is trusted in the dialog only once it has been read from the device this run (accepted; narrows ADR-0002)
 * [ADR-0021](0021-an-attach-reconcile-succeeds-and-reports-failed-devices.md) - ADR-0021: An attach reconcile succeeds and reports the devices that failed (accepted)
 * [ADR-0022](0022-a-null-measurement-or-lock-reading-keeps-its-value-and-shows-unknown.md) - ADR-0022: A null measurement or lock reading keeps its value and shows "unknown" (proposed; extends #374's keep-last-value rule)
+* [ADR-0023](0023-a-lock-command-is-answered-only-after-the-plugin-reports-its-outcome.md) - ADR-0023: A lock command is answered only after the plugin reports its outcome (accepted; issue #426, builds on #423)
 
 <!-- adrlogstop -->
