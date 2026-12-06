@@ -1683,10 +1683,26 @@ class TestLockCommandResults:
             await client.wait_connected(timeout=2)
             await fakes[1].push_event("command", FRAMES["command_lock_with_command_id"]["data"])
             await settle(lambda: len(received) == 2)
-            assert first == 1 and client.connection_id == 2
-            assert [c.connection_id for c in received] == [1, 2]
+            assert first >= 1 and client.connection_id == first + 1
+            assert [c.connection_id for c in received] == [first, first + 1]
             await client.close()
             task.cancel()
+        run(scenario())
+
+    def test_connection_ids_are_unique_across_client_objects(self, mock_logger):
+        """A command stamped by a replaced client must never match the new client's id."""
+        async def scenario():
+            ids = []
+            for _ in range(2):
+                fake = _fake()
+                client = _client(mock_logger, fake)
+                assert client.connection_id == 0
+                task = asyncio.create_task(client.run())
+                await client.wait_connected(timeout=2)
+                ids.append(client.connection_id)
+                await client.close()
+                task.cancel()
+            assert ids[0] >= 1 and ids[1] >= 1 and ids[0] != ids[1]
         run(scenario())
 
     def test_command_begin_sends_the_golden_frame_and_reads_accepted(self, mock_logger):

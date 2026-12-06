@@ -290,6 +290,8 @@ class FakeBridgeClient:
         #: response, a dead socket). A command stamped with another connection raises
         #: ``StaleConnection`` and records nothing, as the real client sends nothing.
         self.begin_answer = True
+        #: What ``command_result`` returns: whether the node still wanted the result.
+        self.result_accepted = True
 
     # -- the recorded surface -------------------------------------------
     async def run(self):
@@ -323,7 +325,7 @@ class FakeBridgeClient:
 
     async def command_result(self, command_id, ok, reason=None, timeout=None):
         self._record("command_result", command_id, ok, reason)
-        return True
+        return self.result_accepted
 
     async def set_reachable(self, device_id, reachable, timeout=None):
         return self._record("set_reachable", device_id, reachable)

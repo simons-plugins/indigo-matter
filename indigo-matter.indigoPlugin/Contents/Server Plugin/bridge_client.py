@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import itertools
 import time
 from typing import Any, Awaitable, Callable, Optional
 
@@ -157,10 +158,16 @@ HALTING_ATTACH_ERRORS = frozenset({
 })
 
 
-#: How long a ``command_begin`` request may wait for the node's answer (#426 / ADR-0023). The
-#: export engine's own wait (``export_bridge.COMMAND_BEGIN_WAIT``) is the one that decides; this
-#: only keeps the request from outliving it, so it is set to the same figure.
+#: The ``timeout`` ``command_begin`` uses when a caller does not pass one (#426 / ADR-0023). The
+#: export engine's own wait (``export_bridge.COMMAND_BEGIN_WAIT``) is the one that decides, and it
+#: passes its own figure on every call, so this default is the same number only so that a direct
+#: caller cannot leave a request outliving the node's 5 second permission window.
 COMMAND_BEGIN_TIMEOUT = 5.0
+
+#: Connection ids, unique across every client object in the process (#426 / ADR-0023). A per-object
+#: counter would let a command stamped by a replaced client match the new client's first id.
+#: 0 is never issued: it means "never stamped".
+_CONNECTION_IDS = itertools.count(1)
 
 
 class StaleConnection(Exception):
@@ -247,8 +254,9 @@ class BridgeClient(WsJsonClient):
         self.status: Optional[StatusReport] = None
         self._attached = False
         self._attached_event = asyncio.Event()
-        #: Which connection of this client is current: 0 before the first, then +1 each time a
-        #: socket is established (#426 / ADR-0023). One client object survives every reconnect,
+        #: Which connection of this client is current: 0 before the first, then a fresh id (unique
+        #: across all client objects in the process) each time a socket is established (#426 /
+        #: ADR-0023). One client object survives every reconnect,
         #: so without this nothing could tell a ``command`` read off the socket that has since
         #: dropped from one read off its replacement. Bumped on the loop thread; read from the
         #: command worker (a plain int read).
@@ -297,7 +305,7 @@ class BridgeClient(WsJsonClient):
     # ------------------------------------------------------------------
     async def _handshake(self, first: Any) -> None:
         # A new socket: everything stamped with an earlier id is from a connection that is gone.
-        self.connection_id += 1
+        self.connection_id = next(_CONNECTION_IDS)
         hello = bridge_protocol.parse_hello(first)
         self.hello = hello
         if hello.protocol_version != bridge_protocol.PROTOCOL_VERSION:
@@ -680,11 +688,13 @@ class BridgeClient(WsJsonClient):
 
     async def command_result(self, command_id: str, ok: bool, reason: Optional[str] = None,
                              timeout: float = DEFAULT_TIMEOUT) -> bool:
-        """Report a lock command's outcome (§3.13). Best effort: never raises.
+        """Report a lock command's outcome (§3.13). Best effort: does not raise for a refused,
+        failed or timed-out send.
 
-        Returns whether the node still wanted it. ``False`` is normal (it had already given up
-        on that command) and so is a failed send; neither is something the caller can act on,
-        so both are only logged, at debug.
+        Returns whether the node still wanted it. ``False`` covers both "the node had already
+        given up on that command" and "the send failed"; this method only logs either at debug,
+        and the caller, which knows the device and the outcome, decides whether that deserves
+        more (``ExportBridge._answer_command`` warns for an ``ok: true`` that was not accepted).
         """
         try:
             result = await self._request_frame(

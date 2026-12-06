@@ -11,8 +11,10 @@ References to ``§N`` are ``docs/BRIDGE_PROTOCOL.md``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 import time
+import warnings
 from concurrent.futures import Future
 
 import pytest
@@ -314,7 +316,7 @@ class TestPermission:
         _nothing_dispatched(mock_indigo_base)
         assert h.runtime.stalled and h.runtime.stalled[0].cancelled(), \
             "the abandoned request must be cancelled so a late answer finds nobody"
-        assert "did not answer in time" in warnings_of(mock_logger)
+        assert "did not reply within 5 seconds" in warnings_of(mock_logger)
 
     def test_a_request_that_could_not_be_sent_is_no_answer(
             self, bridge_mod, mock_logger, devices, mock_indigo_base):
@@ -343,7 +345,7 @@ class TestPermission:
         assert _begins(h) == [], "no command_begin may be sent for a command from another connection"
         assert _results(h) == [(False, bridge_mod.REASON_CONNECTION_CHANGED)]
         _nothing_dispatched(mock_indigo_base)
-        assert "restarted" in warnings_of(mock_logger)
+        assert "dropped or was restarted" in warnings_of(mock_logger)
 
     def test_an_unstamped_command_can_only_be_refused(
             self, bridge_mod, mock_logger, devices, mock_indigo_base):
@@ -358,7 +360,10 @@ class TestPermission:
         reasons = {bridge_mod.REASON_REFUSED, bridge_mod.REASON_NO_PERMISSION_ANSWER,
                    bridge_mod.REASON_CONNECTION_CHANGED}
         assert reasons == {"refused", "no permission answer", "connection changed"}
-        assert set(bridge_mod._PERMISSION_REFUSAL_TEXT) == reasons
+        # Plus the internal key for "the question could not even be put" (sent as no permission answer).
+        assert set(bridge_mod._PERMISSION_REFUSAL_TEXT) == reasons | {bridge_mod._REFUSAL_COULD_NOT_ASK}
+        for text in bridge_mod._PERMISSION_REFUSAL_TEXT.values():
+            assert "controller (e.g. Apple Home)" in text and "Home app" not in text
 
     def test_a_command_with_no_client_to_ask_is_refused_not_crashed(
             self, bridge_mod, mock_logger, devices, mock_indigo_base):
@@ -487,9 +492,16 @@ class TestRealThreads:
         try:
             runtime.call_soon(h.bridge.on_command, _lock())
             assert started.wait(5)
-            time.sleep(0.3)                              # the (shrunk) 30 s wait ends mid-call
-            assert any("has not returned" in str(c.args[0])
-                       for c in mock_logger.error.call_args_list)
+            deadline = time.monotonic() + 5              # poll: no fixed sleep decides this
+            while time.monotonic() < deadline and not any(
+                    "has not returned" in str(c.args[0]) for c in mock_logger.error.call_args_list):
+                time.sleep(0.01)
+            said = " ".join(str(c.args[0]) for c in mock_logger.error.call_args_list)
+            assert "has not returned" in said
+            # The wording must not claim what the plugin cannot know (the call may be mid-flight).
+            assert "will not run late" not in said and "not responding" not in said
+            assert "may still complete late" in said and "check the lock's actual state" in said
+            assert "already told the controller this command failed" in said
             assert not answered.is_set(), "nothing may be reported before the call has returned"
             release.set()
             assert answered.wait(5), "a call that returns late must still be answered"
@@ -527,26 +539,232 @@ class TestRealThreads:
     def test_a_loop_stopped_while_the_worker_waits_is_a_refusal(
             self, bridge_mod, real, mock_indigo_base, monkeypatch):
         """The bridge stopping under a worker that is waiting for permission: the worker returns
-        (it is not left hanging on a loop that will never answer) and runs nothing."""
+        promptly (it is not left hanging on a loop that will never answer) and runs nothing."""
         runtime, h = real
         monkeypatch.setattr(bridge_mod, "COMMAND_BEGIN_WAIT", 30.0)
         _fatal_lock(mock_indigo_base)
         waiting = threading.Event()
+        sent = []
 
         async def never(command_id, connection_id, timeout=None):
             waiting.set()
             await asyncio.sleep(60)
 
         class Unsendable:
-            """Not a coroutine: the loop is going down, so the result cannot be scheduled (and a
-            real coroutine would be left pending on it, which only makes noise)."""
+            """Not a coroutine: the loop is going down, so the result cannot be scheduled."""
             def close(self):
                 pass
 
+        def record(command_id, ok, reason=None, timeout=None):
+            sent.append((ok, reason))
+            return Unsendable()
+
         h.client.command_begin = never
-        h.client.command_result = lambda *_a, **_k: Unsendable()
+        h.client.command_result = record
+        # Not a coroutine either, so the (stopped) loop is never handed anything left pending.
+        h.bridge._report_result = lambda *_a: Unsendable()
         runtime.call_soon(h.bridge.on_command, _lock())
         assert waiting.wait(5)
+        started = time.monotonic()
         runtime.stop()                                   # cancels the pending begin
-        h.bridge._executor.shutdown(wait=True)           # returns: the worker did not hang
+        # `shutdown(wait=True)` has no timeout, so run it on a thread we can bound.
+        joiner = threading.Thread(target=h.bridge._executor.shutdown, kwargs={"wait": True})
+        joiner.start()
+        joiner.join(5)
+        assert not joiner.is_alive(), "the worker hung on a loop that was stopped"
+        assert time.monotonic() - started < 2
         mock_indigo_base.device.lock.assert_not_called()
+        assert sent == [(False, bridge_mod.REASON_NO_PERMISSION_ANSWER)]
+
+
+# ---------------------------------------------------------------------------
+# Review round: the log lines and the exits that were thin
+# ---------------------------------------------------------------------------
+class RaisingRuntime(RecordingRuntime):
+    """``submit`` raises for ``command_begin`` WITHOUT closing the coroutine, as a stopped loop would;
+    the code under test must close it itself."""
+
+    def __init__(self):
+        super().__init__()
+        self.refused: list = []
+
+    def submit(self, coro):
+        if getattr(coro.cr_code, "co_name", "") != "command_begin":
+            return super().submit(coro)
+        self.refused.append(coro)
+        raise RuntimeError("asyncio runtime is not running")
+
+
+class TestResultReportingIsLoud:
+    """A1: an ok:true the node did not take means the lock moved and the controller may say failed."""
+
+    @pytest.mark.parametrize("failure", ["not_accepted", "send_failed"])
+    def test_an_unreported_success_is_a_warning_naming_the_device(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base, failure):
+        h = _harness(bridge_mod, mock_logger, devices)
+        if failure == "not_accepted":
+            h.client.result_accepted = False
+        else:
+            h.client.fail["command_result"] = ConnectionError("socket gone")
+        h.bridge.on_command(_lock())
+        mock_indigo_base.device.lock.assert_called_once()
+        said = warnings_of(mock_logger)
+        assert 'for "Front Door" WAS carried out in Indigo' in said
+        assert "controller (e.g. Apple Home)" in said and "next state update" in said
+
+    def test_an_accepted_success_says_nothing(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        h = _harness(bridge_mod, mock_logger, devices)
+        h.bridge.on_command(_lock())
+        assert "WAS carried out" not in warnings_of(mock_logger)
+
+    def test_an_unwanted_failure_stays_quiet(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        h = _harness(bridge_mod, mock_logger, devices)
+        h.client.result_accepted = False
+        mock_indigo_base.device.lock.side_effect = RuntimeError("server said no")
+        h.bridge.on_command(_lock())
+        assert _results(h) == [(False, bridge_mod.REASON_DISPATCH_FAILED)]
+        assert "WAS carried out" not in warnings_of(mock_logger)
+
+    def test_a_result_that_could_not_even_be_scheduled_is_a_warning_for_ok_true(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        h = _harness(bridge_mod, mock_logger, devices)
+        h.bridge._command_labels[LOCK_ID] = "Front Door"
+        h.runtime.is_running = False                     # the loop is gone: nothing can be sent
+        h.bridge._answer_command(h.client, _lock(), True, None)
+        assert 'for "Front Door" WAS carried out' in warnings_of(mock_logger)
+        mock_logger.warning.reset_mock()
+        h.bridge._answer_command(h.client, _lock(), False, "x")
+        assert "WAS carried out" not in warnings_of(mock_logger)
+
+
+class TestPermissionFailureModes:
+    def test_a_submit_that_raises_closes_the_coroutine_and_says_so_accurately(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        h = _harness(bridge_mod, mock_logger, devices)
+        _fatal_lock(mock_indigo_base)
+        h.bridge._runtime = h.runtime = RaisingRuntime()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            h.bridge.on_command(_lock())
+            import gc  # pylint: disable=import-outside-toplevel
+            gc.collect()
+        assert [str(w.message) for w in caught if "never awaited" in str(w.message)] == []
+        assert h.runtime.refused
+        assert inspect.getcoroutinestate(h.runtime.refused[0]) == inspect.CORO_CLOSED
+        # The node is told the wire reason; the Indigo log says what really happened.
+        assert _results(h) == [(False, bridge_mod.REASON_NO_PERMISSION_ANSWER)]
+        said = warnings_of(mock_logger)
+        assert "could not ask the bridge node" in said and "did not reply" not in said
+        _nothing_dispatched(mock_indigo_base)
+
+    def test_a_programming_error_in_command_begin_is_a_warning_with_traceback_and_refuses(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        h = _harness(bridge_mod, mock_logger, devices)
+        _fatal_lock(mock_indigo_base)
+        h.client.begin_answer = AttributeError("a bug")
+        h.bridge.on_command(_lock())
+        assert _results(h) == [(False, bridge_mod.REASON_NO_PERMISSION_ANSWER)]
+        _nothing_dispatched(mock_indigo_base)
+        unexpected = [c for c in mock_logger.warning.call_args_list
+                      if "failed unexpectedly" in str(c.args[0])]
+        assert len(unexpected) == 1 and unexpected[0].kwargs.get("exc_info") is True
+
+    @pytest.mark.parametrize("error", [TimeoutError(), ConnectionError("gone"), OSError("send")])
+    def test_expected_outages_are_a_refusal_without_a_programming_error_warning(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base, error):
+        h = _harness(bridge_mod, mock_logger, devices)
+        _fatal_lock(mock_indigo_base)
+        h.client.begin_answer = error
+        h.bridge.on_command(_lock())
+        assert _results(h) == [(False, bridge_mod.REASON_NO_PERMISSION_ANSWER)]
+        assert "failed unexpectedly" not in warnings_of(mock_logger)
+
+
+class TestConnectionIdentity:
+    def test_a_command_stamped_by_a_replaced_client_is_refused_and_asks_nothing(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        """A6, with real client objects: ids are unique across objects, so the old client's stamp
+        can never equal the new client's id."""
+        import bridge_client  # pylint: disable=import-outside-toplevel
+        old = object.__new__(bridge_client.BridgeClient)
+        new = object.__new__(bridge_client.BridgeClient)
+        old.connection_id = next(bridge_client._CONNECTION_IDS)     # as `_handshake` does
+        new.connection_id = next(bridge_client._CONNECTION_IDS)
+        assert old.connection_id != new.connection_id and old.connection_id >= 1
+        h = _harness(bridge_mod, mock_logger, devices)
+        _fatal_lock(mock_indigo_base)
+        h.client.connection_id = new.connection_id                   # the live (replacement) client
+        h.bridge.on_command(_lock(connection_id=old.connection_id))
+        assert _begins(h) == []
+        assert _results(h) == [(False, bridge_mod.REASON_CONNECTION_CHANGED)]
+        _nothing_dispatched(mock_indigo_base)
+
+
+class TestLogLines:
+    def test_a_failed_lookup_names_the_underlying_cause(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        h = _harness(bridge_mod, mock_logger, devices)
+        _fatal_lock(mock_indigo_base)
+
+        def broken(_device_id):
+            try:
+                raise ConnectionError("IndigoServer did not answer")
+            except ConnectionError as inner:
+                raise bridge_mod.DeviceLookupFailed(str(inner)) from inner
+
+        h.bridge._device_lookup = broken
+        h.bridge.on_command(_lock())
+        said = warnings_of(mock_logger)
+        assert "ConnectionError" in said and "DeviceLookupFailed" not in said
+
+    def test_a_failure_after_a_successful_dispatch_says_the_command_reached_indigo(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base, monkeypatch):
+        h = _harness(bridge_mod, mock_logger, devices)
+        monkeypatch.setattr(_handler(), "commanded_states", lambda *_a: {"locked": True})
+
+        def boom(*_a):
+            raise RuntimeError("push failed")
+
+        monkeypatch.setattr(h.bridge, "_push_commanded", boom)
+        h.bridge.on_command(_lock())
+        said = warnings_of(mock_logger)
+        assert "reached Indigo device" in said and "updating the accessory's state afterwards" in said
+        assert "dispatch failed" not in said and "push failed" in said
+
+    def test_the_catch_alls_that_only_a_bug_reaches_warn_with_a_traceback(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        h = _harness(bridge_mod, mock_logger, devices)
+
+        class Odd:                                        # `future.cancelled()` itself blows up
+            def cancelled(self):
+                raise RuntimeError("bug")
+
+        h.bridge._answer_when_done(Odd(), _lock(), h.client)
+        calls = [c for c in mock_logger.warning.call_args_list if "could not answer" in str(c.args[0])]
+        assert len(calls) == 1 and calls[0].kwargs.get("exc_info") is True
+
+        mock_logger.warning.reset_mock()
+        h.client.command_result = lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("bug"))
+        h.bridge._answer_command(h.client, _lock(), False, "x")
+        calls = [c for c in mock_logger.warning.call_args_list if "could not build" in str(c.args[0])]
+        assert len(calls) == 1 and calls[0].kwargs.get("exc_info") is True
+
+
+class TestDispatchOffLoop:
+    def test_an_executor_that_refuses_after_shutdown_still_answers_bridge_stopping(
+            self, bridge_mod, mock_logger, devices, mock_indigo_base):
+        """D7: `run_in_executor` raising RuntimeError (shutdown raced `_command_worker`)."""
+        h = _harness(bridge_mod, mock_logger, devices)
+        _fatal_lock(mock_indigo_base)
+
+        class Shutdown(InlineExecutor):
+            def submit(self, fn, *args, **kwargs):
+                raise RuntimeError("cannot schedule new futures after shutdown")
+
+        h.bridge._executor = Shutdown()
+        h.bridge.on_command(_lock())
+        assert _results(h) == [(False, bridge_mod.REASON_BRIDGE_STOPPING)]
+        assert h.bridge._submitted == 0, "a submit that failed must not count as queued"
+        _nothing_dispatched(mock_indigo_base)
