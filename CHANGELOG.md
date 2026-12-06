@@ -3,13 +3,21 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
-## 2026.43.2 — Bridge node side of "tell the controller when a lock command failed" (#426), not in use yet
+## 2026.43.2 — A lock or unlock Indigo could not carry out will show as failed in the Home app (#426), not in use yet
 
-- Nothing changes for you with this release. The bridge node (0.19.3, in the source) can now hold a lock or unlock from
-  Apple Home open until the plugin says whether it handed the command to Indigo, and fail it if the plugin says no, says
-  nothing in 8 seconds, or goes away. It is not published, the plugin is not told to install it, and the plugin does not
-  yet send the answers the node would wait for, so a lock command is still answered the way it is today. The plugin half
-  and the release come later (ADR-0023).
+- When a controller such as Apple Home locks or unlocks an exported door lock, it is currently told "done" as soon as
+  the bridge node has passed the request to the plugin, even if the plugin then could not hand it to Indigo (the device
+  is gone, Indigo failed to answer, the command raised) or Indigo was busy for so long that it never ran. With this
+  change the plugin tells the bridge node what happened to each lock or unlock, and the Home app shows a failure
+  instead of a success when Indigo did not carry it out. A command that has waited too long is not run late either:
+  the plugin asks the bridge node for permission just before it calls Indigo, and does not call Indigo if the node
+  has already told the Home app it failed. The Indigo log now says, in one line naming the lock, when a lock command
+  was not run and why. "Carried out" means the call to Indigo returned; it does not confirm the bolt moved, which is
+  still shown only by the lock's own state.
+- **This takes effect only with bridge node 0.19.3, which this release does not yet publish or install.** The plugin
+  still installs 0.19.2, and with 0.19.2 behaviour is exactly as before: that node sends no command id, so the plugin
+  asks for no permission and sends no answers. The release that publishes 0.19.3 and makes the plugin install it
+  follows (ADR-0023).
 
 ## 2026.43.1 — Design record for lock commands (no behaviour change)
 

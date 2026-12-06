@@ -65,7 +65,7 @@ import ct_bounds
 import ct_learner
 import export_catalog
 import export_handlers
-from bridge_client import TERMINAL_ATTACH_ERRORS, BridgeClient, attach_timeout_for
+from bridge_client import TERMINAL_ATTACH_ERRORS, BridgeClient, StaleConnection, attach_timeout_for
 from server_process import compare_versions
 from ws_json_client import MIN_HEALTHY_UPTIME
 # Re-exported for existing callers of export_bridge.<name> — describe_fabric is
@@ -91,6 +91,41 @@ from bridge_protocol import EndpointSpec, published_id_for
 #: performed anyway. Short enough that a genuinely wedged worker is named while
 #: the user is still looking at the log.
 COMMAND_TIMEOUT = 30.0
+
+#: How long the command worker waits for the node's answer to ``command_begin`` before it
+#: refuses to run a lock command (#426 / ADR-0023). **It must equal the bridge node's permission
+#: window (``bridge-node/src/ws-server.ts``, 5 s) and never be shorter**: a ``command_begin``
+#: takes its turn behind every earlier frame on the socket (an attach reconcile, an endpoint
+#: being added or removed), so a shorter wait would fail healthy lock commands around a plugin
+#: reload or an export edit. It costs no safety, because the node refuses anything it handles
+#: after 5 s. The plugin has no clock that can PERMIT a command; this wait can only refuse one.
+COMMAND_BEGIN_WAIT = 5.0
+
+#: The ``reason`` of a ``command_result`` with ``ok: false`` (#426 / ADR-0023). Short and
+#: distinct, because the node logs it next to the controller's failed invoke.
+REASON_NOT_EXPORTED = "not exported"
+REASON_ROLE_NOT_BRIDGED = "role not bridged"
+REASON_BRIDGE_STOPPING = "bridge stopping"
+REASON_DEVICE_GONE = "device not found"
+REASON_LOOKUP_FAILED = "device lookup failed"
+REASON_DISPATCH_FAILED = "dispatch failed"
+REASON_NOT_DEFINED = "command not defined"
+REASON_NO_CHANGE = "no change"
+REASON_COMMAND_FAILED = "command failed"
+#: The three ways permission to run a lock command can be withheld.
+REASON_REFUSED = "refused"
+REASON_NO_PERMISSION_ANSWER = "no permission answer"
+REASON_CONNECTION_CHANGED = "connection changed"
+
+#: What each permission refusal means, in the words the Indigo log gives the user.
+_PERMISSION_REFUSAL_TEXT = {
+    REASON_REFUSED: "the bridge node had already stopped waiting for it, so the Home app was "
+                    "(or is being) told it failed",
+    REASON_NO_PERMISSION_ANSWER: "the bridge node did not answer in time, so the Home app was "
+                                 "(or is being) told it failed",
+    REASON_CONNECTION_CHANGED: "the connection to the bridge node was restarted after the "
+                               "command arrived, so the Home app was told it failed",
+}
 
 #: How long an outage stays "the restart we ordered" (issue #340). Generous
 #: against the ~16s a real bounce took from plist write to completed attach,
@@ -1832,6 +1867,9 @@ class ExportBridge:
         a device nobody exports costs no thread hop at all.
         """
         device_id = command.indigo_device_id
+        # The client the command arrived through, captured now: it is the one whose connection
+        # the command is stamped with, and the only one a permission question may go to.
+        client = self.client
         entry = self._store.get(device_id)
         if entry is None:
             # PRD §7 race row: the endpoint outlived the allow-list entry.
@@ -1839,17 +1877,66 @@ class ExportBridge:
                 "Matter bridge: the bridge node sent %r for Indigo device %s, which is not "
                 "exported — ignoring. The accessory should disappear at the next reconnect.",
                 command.command, device_id)
+            self._answer_command(client, command, False, REASON_NOT_EXPORTED)
             return
         handler = export_handlers.handler_for(entry.role)
         if handler is None:
             self._logger.warning(
                 "Matter bridge: %r arrived for device %s exported as %s, a role this version "
                 "cannot bridge — ignoring.", command.command, device_id, entry.role)
+            self._answer_command(client, command, False, REASON_ROLE_NOT_BRIDGED)
             return
-        self._fire(self._dispatch_off_loop(command, entry, handler),
+        self._fire(self._dispatch_off_loop(command, entry, handler, client),
                    f"{command.command} for dev {device_id}")
 
-    async def _dispatch_off_loop(self, command, entry, handler) -> None:
+    def _answer_command(self, client, command, ok: bool, reason: Optional[str] = None) -> None:
+        """Send the ``command_result`` for a command that carried a ``commandId`` (ADR-0023).
+
+        Best effort and never raises: a ``command`` without an id is not answered at all, a
+        missing or closed client cannot be answered through (the node's own wait ends that
+        command), and a failure to send is logged at debug by :meth:`_fire`, because the node
+        already fails the controller's invoke when no answer comes.
+        """
+        if not command.command_id:
+            return
+        if client is None:
+            self._logger.debug(
+                "Matter bridge: no bridge client to report %r for device %s on (command %s)",
+                command.command, command.indigo_device_id, command.command_id)
+            return
+        try:
+            result = client.command_result(command.command_id, ok, reason)
+        except Exception as exc:  # pylint: disable=broad-except
+            self._logger.debug("Matter bridge: could not build the result for command %s (%s)",
+                               command.command_id, exc)
+            return
+        self._fire(result, f"command_result for dev {command.indigo_device_id}")
+
+    def _answer_when_done(self, future, command, client) -> None:
+        """Answer an id-bearing command from the completion of its worker future (ADR-0023).
+
+        Runs when the work FINISHES, not when :data:`COMMAND_TIMEOUT` stops waiting for it, so
+        a call that returns late is still answered. Runs on the loop thread (an asyncio future
+        callback), and never raises.
+        """
+        if not command.command_id:
+            return
+        try:
+            if future.cancelled():
+                # `stop()` shut the executor down before this one started.
+                ok, reason = False, REASON_BRIDGE_STOPPING
+            elif future.exception() is not None:
+                # Raised before `handler.dispatch` returned (see `_apply_command`).
+                ok, reason = False, REASON_COMMAND_FAILED
+            else:
+                outcome = future.result()
+                ok, reason = outcome if isinstance(outcome, tuple) else (False, REASON_COMMAND_FAILED)
+            self._answer_command(client, command, ok, reason)
+        except Exception as exc:  # pylint: disable=broad-except
+            self._logger.debug("Matter bridge: could not answer command %s (%s)",
+                               command.command_id, exc)
+
+    async def _dispatch_off_loop(self, command, entry, handler, client=None) -> None:
         """Run :meth:`_apply_command` on the command worker, under a deadline.
 
         **The deadline is the whole point.** One worker gives per-device FIFO
@@ -1877,10 +1964,17 @@ class ExportBridge:
         """
         worker = self._command_worker()
         if worker is None:
+            self._answer_command(client, command, False, REASON_BRIDGE_STOPPING)
             return
         loop = asyncio.get_running_loop()
         self._submitted += 1
-        future = loop.run_in_executor(worker, self._apply_command, command, entry, handler)
+        try:
+            future = loop.run_in_executor(
+                worker, self._apply_command, command, entry, handler, client)
+        except RuntimeError:
+            # The executor was shut down between `_command_worker` and here.
+            self._answer_command(client, command, False, REASON_BRIDGE_STOPPING)
+            raise
         # Counted where it actually finishes, not where we stop waiting: a
         # `run_in_executor` future cannot be cancelled once the thread has
         # picked it up, so a timed-out command is still running and must still
@@ -1888,9 +1982,21 @@ class ExportBridge:
         # otherwise. The callback also retrieves the result, so a late failure
         # is not an un-retrieved exception.
         future.add_done_callback(self._note_command_done)
+        # ADR-0023: a command with an id is answered when its future completes, however late.
+        future.add_done_callback(lambda fut: self._answer_when_done(fut, command, client))
         try:
             await asyncio.wait_for(asyncio.shield(future), timeout=COMMAND_TIMEOUT)
         except asyncio.TimeoutError:
+            if command.command_id:
+                self._logger.error(
+                    "Matter bridge: %r for device %s (%s) has not returned after %.0fs. The "
+                    "command worker is single-threaded, so every §5 command after it is queued "
+                    "behind this one — check whether that Indigo device or its plugin is "
+                    "responding. The bridge node answers the Home app itself for this command "
+                    "(it reports a failure after 8 seconds) and it will not run late; if the "
+                    "call does return, the result is still reported.",
+                    command.command, command.indigo_device_id, entry.role, COMMAND_TIMEOUT)
+                return
             self._logger.error(
                 "Matter bridge: %r for device %s (%s) has not returned after %.0fs. The command "
                 "worker is single-threaded, so every §5 command after it is queued behind this "
@@ -1930,15 +2036,45 @@ class ExportBridge:
             self._executor = self._executor_factory()
         return self._executor
 
-    def _apply_command(self, command: bridge_protocol.BridgeCommand, entry, handler) -> None:
-        """The blocking half of :meth:`on_command`. Runs on the command worker."""
+    # One return per exit path IS the design: ADR-0023 requires each to carry its own reason.
+    # pylint: disable-next=too-many-return-statements
+    def _apply_command(self, command: bridge_protocol.BridgeCommand, entry, handler,
+                       client=None) -> tuple:
+        """The blocking half of :meth:`on_command`. Runs on the command worker.
+
+        Returns ``(ok, reason)``, which only matters for a command that carries a
+        ``commandId`` (ADR-0023): ``ok`` is ``True`` only when ``handler.dispatch`` returned
+        normally and reported neither "role does not define this" nor a no-op. Anything that
+        goes wrong BEFORE dispatch returns is ``ok: False``; anything after it (the
+        corrective or commanded-state push) cannot change an ``ok: True``, because the Indigo
+        call has already happened.
+        """
         device_id = command.indigo_device_id
-        dev = self._device_getter(device_id)
+        try:
+            dev = self._device_lookup(device_id)
+        except KeyError:
+            dev = None
+        except Exception as exc:  # pylint: disable=broad-except
+            # Anything but KeyError means the lookup ITSELF failed: the device may well exist.
+            self._logger.warning(
+                "Matter bridge: could not read Indigo device %s to apply %r (%s: %s). That is "
+                "NOT the device having been deleted — Indigo failed to answer — so the command "
+                "was not run.", device_id, command.command, type(exc).__name__, exc)
+            return False, REASON_LOOKUP_FAILED
         if dev is None:
             self._logger.warning(
                 "Matter bridge: %r arrived for device %s, which no longer exists in Indigo — "
                 "ignoring.", command.command, device_id)
-            return
+            return False, REASON_DEVICE_GONE
+        if command.command_id:
+            refusal = self._ask_permission(command, client)
+            if refusal is not None:
+                self._logger.warning(
+                    'Matter bridge: the %s command for "%s" was NOT run — %s. Nothing was sent '
+                    "to the device.", command.command, getattr(dev, "name", device_id),
+                    _PERMISSION_REFUSAL_TEXT.get(
+                        refusal, "the bridge is shutting down, so the Home app was told it failed"))
+                return False, refusal
         if (command.command == export_handlers.COMMAND_ON_OFF
                 and command.args.get(bridge_protocol.KEY_REASON) == bridge_protocol.COUNTDOWN_LOST_REASON):
             # #203: the node raised this off itself, not an ecosystem — say so in the
@@ -1955,26 +2091,79 @@ class ExportBridge:
                 command.command, device_id, entry.role, command.args, exc)
             self._logger.exception(exc)
             self._correct(handler, dev, device_id, entry.options)
-            return
+            return False, REASON_DISPATCH_FAILED
+        # `dispatch` returned normally: the answer is now settled, whatever happens below.
         if outcome is False:
             self._logger.warning(
                 "Matter bridge: the bridge node sent %r for device %s (%s), which that role "
                 "does not define — ignoring.", command.command, device_id, entry.role)
-        elif isinstance(outcome, str):
+            return False, REASON_NOT_DEFINED
+        if isinstance(outcome, str):
             self._report_no_op(command.command, device_id, entry.role, outcome)
-        else:
-            self._no_op_reported.pop(device_id, None)
-            # Issue #281 — a successful dispatch used to log nothing at all,
-            # which cost an hour of misattribution (a command was reaching
-            # Indigo fine; the symptom was somewhere else entirely, but there
-            # was no line here to rule this step out quickly). One DEBUG line
-            # per dispatched command is enough to confirm "it got this far".
-            self._logger.debug(
-                "Matter bridge: %r dispatched to device %s (%s, id %s) with args %r",
-                command.command, getattr(dev, "name", ""), entry.role, device_id, command.args)
+            return False, REASON_NO_CHANGE
+        self._no_op_reported.pop(device_id, None)
+        # Issue #281 — a successful dispatch used to log nothing at all,
+        # which cost an hour of misattribution (a command was reaching
+        # Indigo fine; the symptom was somewhere else entirely, but there
+        # was no line here to rule this step out quickly). One DEBUG line
+        # per dispatched command is enough to confirm "it got this far".
+        self._logger.debug(
+            "Matter bridge: %r dispatched to device %s (%s, id %s) with args %r",
+            command.command, getattr(dev, "name", ""), entry.role, device_id, command.args)
+        try:
             commanded = handler.commanded_states(command.command, command.args)
             if commanded:
                 self._push_commanded(command, entry, handler, commanded)
+        except Exception as exc:  # pylint: disable=broad-except
+            if not command.command_id:
+                raise
+            # Unchanged for a command without an id (it propagates to `_note_command_done`).
+            # With one, the Indigo call has happened, so the result stays ok: true.
+            self._logger.warning("Matter bridge: a §5 command dispatch failed — %s", exc)
+        return True, None
+
+    def _ask_permission(self, command, client) -> Optional[str]:
+        """Ask the node whether this lock command may still run; ``None`` means yes (ADR-0023).
+
+        Runs on the command worker, immediately before ``handler.dispatch`` and after the
+        device lookup. **It blocks the worker on the event loop** (``submit(...).result``), which
+        is safe only because nothing on the loop ever waits for the worker: the loop dispatches
+        with ``run_in_executor`` and awaits the future, it does not block on it, and
+        ``on_command`` returns without waiting. The begin therefore always gets a free loop.
+
+        Only an answer of exactly ``accepted: true`` permits. Every other outcome is a refusal,
+        and a late ``accepted: true`` (after the wait ended) changes nothing: this has returned,
+        so nothing is dispatched, and the ``ok: false`` that follows reaches the node after the
+        begin and fails the invoke at once.
+        """
+        if client is None:
+            return REASON_BRIDGE_STOPPING
+        try:
+            future = self._runtime.submit(client.command_begin(
+                command.command_id, command.connection_id, COMMAND_BEGIN_WAIT))
+        except Exception as exc:  # pylint: disable=broad-except
+            # The loop is stopped or closed (the bridge is going down), or the coroutine could
+            # not be scheduled: nothing was asked, so nothing is permitted.
+            self._logger.debug("Matter bridge: could not ask permission for command %s (%s)",
+                               command.command_id, exc)
+            return REASON_NO_PERMISSION_ANSWER
+        try:
+            accepted = future.result(timeout=COMMAND_BEGIN_WAIT)
+        except StaleConnection:
+            return REASON_CONNECTION_CHANGED
+        except bridge_protocol.BridgeProtocolError as exc:
+            # An error response (e.g. not_attached from a socket that was superseded).
+            self._logger.debug("Matter bridge: node refused command_begin for %s (%s)",
+                               command.command_id, exc)
+            return REASON_REFUSED
+        except Exception as exc:  # pylint: disable=broad-except
+            # No answer in time (TimeoutError), the request could not be sent, the loop was
+            # stopped under it (concurrent.futures.CancelledError), or anything else.
+            future.cancel()
+            self._logger.debug("Matter bridge: no answer to command_begin for %s (%s)",
+                               command.command_id, type(exc).__name__)
+            return REASON_NO_PERMISSION_ANSWER
+        return None if accepted is True else REASON_REFUSED
 
     def _report_no_op(self, command: str, device_id: int, role: str, reason: str) -> None:
         """Say once when a command was accepted and lawfully changed nothing.
