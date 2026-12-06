@@ -43,6 +43,7 @@ chosen), see [`../ARCHITECTURE.md`](../ARCHITECTURE.md).
 * [ADR-0021](0021-an-attach-reconcile-succeeds-and-reports-failed-devices.md) - ADR-0021: An attach reconcile succeeds and reports the devices that failed (accepted)
 * [ADR-0022](0022-a-null-measurement-or-lock-reading-keeps-its-value-and-shows-unknown.md) - ADR-0022: A null measurement or lock reading keeps its value and shows "unknown" (proposed; extends #374's keep-last-value rule)
 * [ADR-0023](0023-a-lock-command-is-answered-only-after-the-plugin-reports-its-outcome.md) - ADR-0023: A lock command is answered only after the plugin reports its outcome (accepted; issue #426, builds on #423)
+* [ADR-0024](0024-a-settings-null-is-its-null-state-and-display-units-convert-at-the-wire.md) - ADR-0024: A setting's null is written as its null_state, and display units convert only at the wire boundary (proposed; extends ADR-0002; issue #441)
 
 * [ADR-0025](0025-a-lamps-colour-capabilities-are-what-it-claims.md) - ADR-0025: A lamp's colour capabilities are what it claims; unknown never strips an existing device (proposed; issue #445, builds on ADR-0003)
 

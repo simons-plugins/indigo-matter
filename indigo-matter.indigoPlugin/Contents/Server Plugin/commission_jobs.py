@@ -23,9 +23,19 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable, Optional
 
-from matter_client import COMMISSION_TIMEOUT
+from matter_client import ATTRIBUTE_TIMEOUT, COMMISSION_TIMEOUT
+from matter_handlers.basic_information import ATTR_NODE_LABEL, CLUSTER_BASIC_INFORMATION
+from matter_handlers.settings import ATTR_ATTRIBUTE_LIST, implements
 from matter_model import node_id_to_str  # noqa: F401 - canonical home; re-exported for callers
-from protocol import Protocol, ProtocolError, opt_int
+from protocol import (
+    WRITE_ACCEPTED,
+    WRITE_REFUSED,
+    MatterWrite,
+    Protocol,
+    ProtocolError,
+    classify_write_result,
+    opt_int,
+)
 
 
 class JobStatus(str, Enum):
@@ -152,6 +162,27 @@ def fabric_counts(node: dict) -> tuple[Optional[int], Optional[int]]:
     except (TypeError, ValueError):
         return None, None
     return supported, commissioned
+
+
+#: Matter limits BasicInformation.NodeLabel to 32 characters; counted here as 32 UTF-8 bytes,
+#: which can only be stricter, never looser (issue #440).
+NODE_LABEL_MAX_BYTES = 32
+
+
+def _cached_attr(node: Any, endpoint: int, cluster: int, attribute: int) -> tuple[bool, Any]:
+    """(found, value) for one attribute in a node's interview payload.
+
+    Keys are "endpoint/cluster/attribute" strings; ``found`` tells an absent attribute
+    apart from one cached as None.
+    """
+    attributes = node.get("attributes") if isinstance(node, dict) else None
+    for key, value in (attributes or {}).items():
+        try:
+            if Protocol.parse_attr_key(str(key)) == (endpoint, cluster, attribute):
+                return True, value
+        except (ValueError, AttributeError):
+            continue
+    return False, None
 
 
 def _fabric_slots_available(node: dict) -> Optional[int]:
@@ -348,6 +379,8 @@ class CommissionJobs:
         # mid-sleep (the same trap ws_json_client._reconcile_task guards
         # against) — discarded via their own done callback once each finishes.
         self._expiry_tasks: set = set()
+        # Same GC guard for the #440 NodeLabel writes (each its own scheduled task).
+        self._label_tasks: set = set()
         # _node_key values of nodes whose remove_node RPC is currently in
         # flight (from _fail or _remove_orphaned_node) — checked by
         # _claimable_locked so a node_added racing that RPC can't be claimed
@@ -662,6 +695,7 @@ class CommissionJobs:
                 "(completed after the commission request timed out).",
                 job.suggested_name, node_id_to_str(node_id), _device_count(created),
             )
+            self._schedule_node_label_write(job, node_id, raw_node)
         except Exception as exc:  # pylint: disable=broad-except
             # the job must reach a terminal state
             #
@@ -671,6 +705,132 @@ class CommissionJobs:
             self.logger.exception(exc)
             job.error = {"code": "internal_error", "message": _exc_message(exc)}
             self._advance(job, FAILED, job.progress, "")
+
+    # ------------------------------------------------------------------
+    # NodeLabel write (issue #440)
+    # ------------------------------------------------------------------
+    def _schedule_node_label_write(self, job: Job, node_id: Any, raw_node: Any) -> None:
+        """Schedule the best-effort NodeLabel write as its OWN task.
+
+        Never awaited inline: the job is already terminal, and an inline await would let
+        a shutdown ``CancelledError`` land in ``_run_job``'s cancel handler, which would
+        overwrite SUCCESS with FAILED. Mirrors :meth:`_watch_reconcile_window`.
+        """
+        coro = self._write_node_label(job, node_id, raw_node)
+        try:
+            handle = self._schedule(coro)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: RuntimeError is the loop shutting down; anything else is a bug in
+            # the scheduler. Both callers run this inside the try that turns an exception
+            # into a FAILED job (and, in _run_job, removes the node from the fabric), so
+            # nothing here may escape: the commission has already succeeded.
+            coro.close()
+            self.logger.debug(
+                "commission job %s: NodeLabel write not scheduled (%s).", job.job_id, exc)
+            return
+        try:
+            if handle is not None:
+                self._label_tasks.add(handle)
+                handle.add_done_callback(self._label_tasks.discard)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: the write IS scheduled; only the strong reference failed. Same
+            # must-not-escape reason as above.
+            self.logger.debug(
+                "commission job %s: NodeLabel write task could not be tracked (%s).", job.job_id, exc)
+
+    async def _write_node_label(self, job: Job, node_id: Any, raw_node: Any) -> None:
+        """Write the name chosen at setup to BasicInformation.NodeLabel, once.
+
+        Best-effort and terminal-job-safe: nothing here touches the job. Only writes when
+        the device's own AttributeList lists NodeLabel (ADR-0003), and never overwrites a
+        name another Matter app already set (NodeLabel is one value shared by every fabric).
+        """
+        try:
+            await self._write_node_label_checked(job, node_id, raw_node)
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: a fault in the checks themselves (a malformed node payload, say).
+            # This runs as its own task whose result nobody reads, so without this the
+            # fault would vanish; the commission has succeeded either way.
+            self.logger.warning(
+                'The name for "%s" (node %s) was not written to the device: the check before '
+                "the write failed (%s: %s). Indigo's own device name is unaffected.",
+                job.suggested_name, node_id_to_str(node_id), type(exc).__name__, _exc_message(exc))
+
+    async def _write_node_label_checked(self, job: Job, node_id: Any, raw_node: Any) -> None:
+        who = f'"{job.suggested_name}" (node {node_id_to_str(node_id)})'
+        node_int = _node_int(node_id)
+        if node_int is None:
+            self.logger.debug("commission job %s: NodeLabel write skipped, node id %r is not an integer.",
+                              job.job_id, node_id)
+            return
+        label = (job.suggested_name or "").strip()
+        truncated = False
+        encoded = label.encode("utf-8")
+        if len(encoded) > NODE_LABEL_MAX_BYTES:
+            label = encoded[:NODE_LABEL_MAX_BYTES].decode("utf-8", "ignore").rstrip()
+            truncated = True
+        if not label:
+            self.logger.debug("commission job %s: NodeLabel write skipped, no name to write.", job.job_id)
+            return
+        _, attribute_list = _cached_attr(raw_node, 0, CLUSTER_BASIC_INFORMATION, ATTR_ATTRIBUTE_LIST)
+        if implements(attribute_list, ATTR_NODE_LABEL) is not True:
+            self.logger.debug(
+                "commission job %s: NodeLabel write skipped, the device does not list NodeLabel "
+                "(or its AttributeList is unknown).", job.job_id)
+            return
+        found, existing = _cached_attr(raw_node, 0, CLUSTER_BASIC_INFORMATION, ATTR_NODE_LABEL)
+        if not found or not isinstance(existing, str):
+            # Not knowing the current label is not the same as it being empty: NodeLabel is
+            # shared by every fabric, so writing blind could replace a name another app set.
+            self.logger.debug(
+                "commission job %s: NodeLabel write skipped, the device's current NodeLabel is "
+                "not in the interview data, so it is not known to be empty.", job.job_id)
+            return
+        existing = existing.strip()
+        if existing == label:
+            self.logger.debug("commission job %s: NodeLabel already %r, nothing to write.", job.job_id, label)
+            return
+        if existing:
+            self.logger.info(
+                '%s already carries the name "%s" on the device itself (set by another Matter app); '
+                "left it alone. Indigo's own device name is unaffected.", who, existing)
+            return
+        try:
+            # The attribute timeout, not write()'s 5 s default: a sleepy Thread device can
+            # take longer than that to wake, and this task holds nothing up by waiting.
+            result = await self.matter.write(
+                MatterWrite(node_int, 0, CLUSTER_BASIC_INFORMATION, ATTR_NODE_LABEL, label),
+                timeout=ATTRIBUTE_TIMEOUT)
+            outcome, detail = classify_write_result(result)
+        except (asyncio.TimeoutError, TimeoutError):
+            # No answer is not a refusal: the write may still land when the device wakes.
+            self.logger.warning(
+                "It is not known whether %s took the name (no answer within %d seconds). Other "
+                "Matter apps may show the device's model name; Indigo's own device name is "
+                "unaffected.", who, int(ATTRIBUTE_TIMEOUT))
+            return
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing: the commission already succeeded and the job is terminal. A timeout,
+            # ProtocolError or anything else here only costs the name on the device, which
+            # is WARNed with its consequence; CancelledError is not caught and propagates.
+            self.logger.warning(
+                "Could not write the name to %s (%s: %s). Other Matter apps will show the "
+                "device's model name; Indigo's own device name is unaffected.",
+                who, type(exc).__name__, _exc_message(exc))
+            return
+        if outcome == WRITE_ACCEPTED:
+            self.logger.info(
+                'Wrote the name "%s" to %s so other Matter apps can show it%s.',
+                label, who, " (shortened to fit the 32-byte limit)" if truncated else "")
+        elif outcome == WRITE_REFUSED:
+            self.logger.warning(
+                "The device refused the name for %s (%s). Other Matter apps will show the "
+                "device's model name; Indigo's own device name is unaffected.", who, detail)
+        else:
+            self.logger.warning(
+                "It is not known whether %s took the name (matter-server's answer was not "
+                "recognised). Other Matter apps may show the device's model name; Indigo's own "
+                "device name is unaffected.", who)
 
     # ------------------------------------------------------------------
     # Late RPC response (issue #23) — matter-server answers the commission
@@ -826,6 +986,7 @@ class CommissionJobs:
                 'Commissioned "%s" → node %s, created %d Indigo device(s).',
                 job.suggested_name, node_id_to_str(node_id), _device_count(created),
             )
+            self._schedule_node_label_write(job, node_id, node)
         except asyncio.CancelledError:
             # Plugin shutdown cancelled the worker task. Land the terminal state
             # synchronously — _fail awaits remove_node, and any await inside a

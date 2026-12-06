@@ -51,7 +51,8 @@ from matter_handlers.boolean_state_config import (
     CLUSTER_BOOLEAN_STATE_CONFIG,
 )
 from matter_handlers.color_control import DEVICE_TYPE_COLOR_DIMMER, colour_prop_changes
-from matter_handlers.settings import ATTR_ATTRIBUTE_LIST, SETTINGS, implements, settings_for_type
+from matter_handlers.settings import (
+    ATTR_ATTRIBUTE_LIST, SETTINGS, implements, limit_attributes, settings_for_type)
 from matter_handlers.electrical import (
     ATTR_ACTIVE_ENDPOINTS,
     ATTR_AVAILABLE_ENDPOINTS,
@@ -513,6 +514,10 @@ class DeviceSync:
         # (ADR-0003, #190) - the Edit Device dialog must not show or trust it.
         # In memory on purpose: it asks "has this run heard from the device?".
         self._settings_primed: set[tuple[int, str]] = set()
+        # The raw value a device reported for a setting it cannot hold (#441, ADR-0024), by (device id,
+        # setting key): lets the dialog say "the device reported 0" rather than "not read". Dropped the
+        # moment the setting is read again or the device leaves its node, so it never outlives that.
+        self._unrepresentable_raw: dict[tuple[int, str], Any] = {}
         # The last reported value of every SETTING attribute, per node, so a device
         # whose state list was rebuilt AFTER the reconcile that read it (the
         # deviceStartComm ordering hole) can be re-primed without a round trip. Same
@@ -589,6 +594,7 @@ class DeviceSync:
         # (dev_id, cluster, attribute) already told that a null was dropped
         # (#374) — per plugin run, same discipline as the set above.
         self._null_warned: set[tuple[int, int, int]] = set()
+        self._unrepresentable_warned: set[tuple[int, int, int]] = set()
         # Device ids already warned that marking a null reading "unknown" broke (#397), and
         # that the "unknown" display text could not be checked on a write; per plugin run.
         self._null_flag_warned: set[int] = set()
@@ -2952,7 +2958,8 @@ class DeviceSync:
     def _drop_null(self, handler: Any, dev: Any, node_id: Any, endpoint: Any,
                    cluster: Any, attribute: Any, value: Any,
                    defer_flags: Optional[list] = None) -> bool:
-        """True when a null attribute value must not reach *handler* (#374).
+        """True when a null attribute value must not reach *handler* (#374), or a non-null one is a
+        writable setting's unrepresentable report (:meth:`_drop_unrepresentable`, #441).
 
         A null means "no value known": matter-server 1.5.0+ sends one when an
         attribute is removed from a node, and a nullable attribute can also be
@@ -2977,8 +2984,10 @@ class DeviceSync:
         whether it maps to a state is not cheaply knowable here, so that INFO fires for
         any handled cluster. Never raises: the drop is decided before any logging or flagging.
         """
-        if (value is not None or handler.accepts_null
-                or attribute in handler.accepts_null_attributes):
+        if value is not None:
+            return self._drop_unrepresentable(handler, dev, node_id, endpoint, cluster, attribute, value,
+                                              defer_flags)
+        if handler.accepts_null or attribute in handler.accepts_null_attributes:
             return False
         notice = self._null_notice(handler, dev, node_id, endpoint, cluster, attribute)
         if defer_flags is not None:
@@ -2986,6 +2995,58 @@ class DeviceSync:
         else:
             self._settle_null(notice)
         return True
+
+    def _drop_unrepresentable(self, handler: Any, dev: Any, node_id: Any, endpoint: Any, cluster: Any,
+                              attribute: Any, value: Any, defer_flags: Optional[list]) -> bool:
+        """True when a writable setting reports a value its state cannot hold (#441, ADR-0024).
+
+        The handler writes nothing for such a report (a lamp shipping ``StartUpColorTemperatureMireds``
+        = 0, a non-number), which alone would leave the OLD state, display and "read this run"
+        status vouching for a value the device no longer holds. So the setting is made unread
+        and its display "unknown" (:meth:`_settle_unrepresentable`), deferred like a null's when
+        ``defer_flags`` is given. Never raises: a handler that cannot say is treated as "fine".
+        """
+        try:
+            setting = handler.unrepresentable_setting(dev, attribute, value)
+        except Exception as exc:  # pylint: disable=broad-except
+            self.logger.debug("could not check a report of cluster %s attribute %s: %s", cluster, attribute, exc)
+            return False
+        if setting is None:
+            return False
+        notice = {"dev": dev, "node_id": node_id, "endpoint": endpoint, "cluster": cluster,
+                  "attribute": attribute, "unrepresentable": setting, "value": value}
+        if defer_flags is not None:
+            defer_flags.append(notice)
+        else:
+            self._settle_unrepresentable(notice)
+        return True
+
+    def _settle_unrepresentable(self, notice: dict) -> None:
+        """Un-read the setting, show it "unknown", and say so once per (device, attribute) per run.
+
+        :meth:`mark_setting_unread` drops the primed status and the cached reading (so the dialog
+        seeds "not read" and a later "previous" is a real write) and flags the display. Never raises.
+        """
+        dev, setting = notice["dev"], notice["unrepresentable"]
+        try:
+            self.mark_setting_unread(dev.id, setting.key)
+            with self._lock:           # after: mark_setting_unread forgets any earlier record
+                self._unrepresentable_raw[(int(dev.id), setting.key)] = notice["value"]
+        except Exception as exc:  # pylint: disable=broad-except
+            # Absorbing, like _flag_null_unknown: the drop stands, other states are untouched.
+            self._warn_flag_failure(dev, exc)
+        try:
+            ident = (int(dev.id), int(notice["cluster"]), int(notice["attribute"]))
+            first = ident not in self._unrepresentable_warned
+            self._unrepresentable_warned.add(ident)
+            log = self.logger.info if first else self.logger.debug
+            log("node %s endpoint %s (device %s \"%s\"): reported %r for %s, which is not a value this "
+                "setting can hold; shown as unknown",
+                node_id_to_str(notice["node_id"]), notice["endpoint"], int(dev.id),
+                getattr(dev, "name", "?"), notice["value"], setting.label)
+        except Exception as exc:  # pylint: disable=broad-except
+            # a diagnostic must not sink the update path
+            self.logger.debug("unrepresentable-setting notice failed: %s", exc)
 
     def _null_notice(self, handler: Any, dev: Any, node_id: Any, endpoint: Any,
                      cluster: Any, attribute: Any) -> dict:
@@ -3018,6 +3079,9 @@ class DeviceSync:
         ``carried``: keys the same snapshot's batch write carried with a real value; a real
         reading wins over a null, so those are not marked. Never raises.
         """
+        if "unrepresentable" in notice:        # a deferred writable-setting report (#441)
+            self._settle_unrepresentable(notice)
+            return
         try:
             dev, keys = notice["dev"], notice["keys"]
             wanted = tuple(k for k in keys if k not in carried)
@@ -3273,9 +3337,8 @@ class DeviceSync:
         """
         wanted = set()
         for setting in SETTINGS:
-            attribute = getattr(setting.bounds, "attribute", None)
-            if attribute is not None:
-                wanted.add((setting.cluster, int(attribute)))
+            for attribute in limit_attributes(setting.bounds):
+                wanted.add((setting.cluster, attribute))
         clusters = {s.cluster for s in SETTINGS}
         setting_pairs = {(s.cluster, s.attribute) for s in SETTINGS}
         node_id = int(node.node_id)
@@ -4771,13 +4834,19 @@ class DeviceSync:
         props = dev.pluginProps
         with self._lock:
             self._settings_primed |= written
+            for ident in written:
+                self._unrepresentable_raw.pop(ident, None)
             if self._prop_present(props.get("nodeId")) and self._prop_present(props.get("endpointId")):
                 node_id, endpoint_id = int(props["nodeId"]), int(props["endpointId"])
                 readings = dict(self._setting_readings.get(node_id, {}))
                 for kv in kvlist:
                     setting = settings.get(kv.get("key"))
                     if setting is not None:
-                        readings[(endpoint_id, setting.cluster, setting.attribute)] = kv["value"]
+                        # The cache holds what the DEVICE said (wire units, None for null),
+                        # because a re-prime replays it through the handler, which converts
+                        # it to a state again (#441). The state value is in display units.
+                        readings[(endpoint_id, setting.cluster, setting.attribute)] = \
+                            setting.reading_for_state(kv["value"])
                 self._setting_readings = {**self._setting_readings, node_id: readings}
 
     def _with_setting_display(self, dev: Any, kvlist: list) -> list:
@@ -4840,10 +4909,10 @@ class DeviceSync:
             return kvlist
 
     def _setting_display(self, dev: Any, setting: Any, value: Any) -> str:
-        if not setting.is_choice:
-            return f"{value}{setting.unit}"
         if setting.null_state is not None and value == setting.null_state:
             return setting.null_ui
+        if not setting.is_choice:
+            return f"{value}{setting.unit}"
         try:
             props = dev.pluginProps
             bounds = setting.resolve_bounds(
@@ -4875,6 +4944,8 @@ class DeviceSync:
         keys = self._setting_keys(dev)
         with self._lock:
             self._settings_primed -= {(int(dev.id), key) for key in keys}
+            for key in keys:
+                self._unrepresentable_raw.pop((int(dev.id), key), None)
         # The text names a failure on the node the device is leaving; nothing would ever
         # clear it on the new one. The remembered requests are NOT dropped here:
         # clear_setting_failure drops each one only once its text is cleared, so a clear
@@ -4892,6 +4963,15 @@ class DeviceSync:
         with self._lock:
             return (int(dev_id), key) in self._settings_primed
 
+    def setting_unrepresentable(self, dev_id: Any, key: str) -> Optional[tuple]:
+        """``(raw,)`` - the value the device reported for this setting that it cannot hold - else None.
+
+        Wrapped because the raw value itself can be None, 0 or "": "no record" is None, never a falsy raw.
+        """
+        with self._lock:
+            ident = (int(dev_id), key)
+            return (self._unrepresentable_raw[ident],) if ident in self._unrepresentable_raw else None
+
     def mark_setting_unread(self, dev_id: Any, key: str) -> None:
         """Make a setting not-primed again and flag its display as unknown.
 
@@ -4907,6 +4987,8 @@ class DeviceSync:
             dev = None
         with self._lock:
             self._settings_primed.discard((int(dev_id), key))
+            # What the device last reported is no longer what it may hold (a write went unanswered).
+            self._unrepresentable_raw.pop((int(dev_id), key), None)
             # And forget the cached reading: it is what a later deviceStartComm
             # would replay to re-vouch for the very value that was just doubted.
             if dev is not None:

@@ -1668,7 +1668,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 if candidates:
                     errors = indigo.Dict()
                     for setting in candidates:
-                        errors[setting.key] = (
+                        errors[device_settings.error_field(setting, valuesDict)] = (
                             "This device's settings are open in another window, so this cannot "
                             "be saved safely. Close both windows and reopen the device.")
                     return (False, valuesDict, errors)
@@ -1682,22 +1682,19 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
         edited = device_settings.edited_settings(typeId, valuesDict, limits, lists, known, seeds)
         if edited:
             if not _matter_connected(self):
-                reason = ("Not connected to matter-server, so this cannot be written now. "
-                          "Clear the field (or leave the picker as it was) to save the rest.")
+                reason = "Not connected to matter-server, so this cannot be written now. "
             else:
                 reachable = _unreachable_state(devId, self.logger)
                 if reachable is None:
                     reason = ("Could not tell whether this device is reachable, so this cannot be "
-                              "written now. Clear the field (or leave the picker as it was) to "
-                              "save the rest.")
+                              "written now. ")
                 elif reachable:
-                    reason = ("This device is unreachable, so this cannot be written now. "
-                              "Clear the field (or leave the picker as it was) to save the rest.")
+                    reason = "This device is unreachable, so this cannot be written now. "
                 else:
                     reason = ""
             if reason:
-                for setting in edited:
-                    setting_errors[setting.key] = reason
+                # On the field the user can SEE, with advice that fits that control.
+                setting_errors.update(device_settings.unwritable_errors(edited, valuesDict, reason))
         # A value equal to an OLDER dialog's seed cannot be told apart from that dialog
         # saved untouched; closedDeviceConfigUi would drop it, so refuse it here instead.
         slot = vars(self).get("_dialog_seeds", {}).get(devId)
@@ -1714,7 +1711,7 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 planned = []
             for plan in planned:
                 if _matches_superseded(plan, valuesDict, superseded):
-                    setting_errors.setdefault(plan.setting.key, (
+                    setting_errors.setdefault(device_settings.error_field(plan.setting, valuesDict), (
                         "This value matches what an older settings window for this device "
                         "started with, so it cannot be told apart from a stale save. Close this "
                         "window, reopen the settings and set it again."))
@@ -1744,6 +1741,18 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                                   key, dev_id, exc)
                 return False
         return primed
+
+    def _setting_unread_label_lookup(self, dev_id):
+        """``key -> label of the unread row when the device reported a value the setting cannot
+        hold (#441), else None``. Fails SAFE: any failure is the ordinary label (UI thread)."""
+        def label(key):
+            try:
+                record = self.device_sync.setting_unrepresentable(dev_id, key)
+                return None if record is None else device_settings.unrepresentable_label(record[0])
+            except Exception as exc:  # pylint: disable=broad-except
+                self.logger.debug("could not tell what %s of device %s reported: %s", key, dev_id, exc)
+                return None
+        return label
 
     @staticmethod
     def _has_matter_node(props) -> bool:
@@ -2096,8 +2105,9 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # What this dialog was SEEDED with, remembered until it closes: a field
             # equal to its seed is "untouched" even if the device's value moves while
             # the dialog is open (another app), so an untouched Save never overwrites it.
-            _remember_seed(self, devId, {
-                setting.key: values.get(setting.key, "") for setting in settings_for_type(typeId)})
+            # Logical values: a Mode-bearing setting's (mode, text) folded into the one
+            # string every comparison sees (#441).
+            _remember_seed(self, devId, device_settings.seed_values(typeId, values))
             failure = str(states.get("settingsError") or "")
             values["settingsErrorShown"] = "yes" if failure else "no"
             values["settingsErrorText"] = failure
@@ -2125,6 +2135,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # write: blank every setting field, hide the section, forget the seed.
             for setting in settings_for_type(typeId):
                 values[setting.key] = ""
+                if setting.has_mode:
+                    values[device_settings.mode_field(setting)] = device_settings.MODE_UNREAD
                 values[device_settings.marker_field(setting)] = device_settings.MARKER_NO
             values["hasAnySetting"] = device_settings.MARKER_NO
             values["settingsStale"] = "no"
@@ -2188,12 +2200,19 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
                 typeId, self._setting_limits_lookup(props),
                 self._setting_attribute_list_lookup(props),
                 self._has_matter_node(props)):
+            if offer.setting.has_mode and wanted == device_settings.mode_field(offer.setting):
+                # The Mode menu of a numeric setting whose null can be chosen (#441).
+                return device_settings.mode_rows(
+                    offer, self._setting_primed_lookup(targetId),
+                    current=(valuesDict or {}).get(wanted),
+                    unread_label=self._setting_unread_label_lookup(targetId))
             if wanted and offer.setting.key != wanted:
                 continue
             rows = device_settings.picker_rows(
                 offer, self._setting_primed_lookup(targetId),
                 current=(valuesDict or {}).get(offer.setting.key),
-                state=self._device_states(targetId).get(offer.setting.key))
+                state=self._device_states(targetId).get(offer.setting.key),
+                unread_label=self._setting_unread_label_lookup(targetId))
             if rows is not None:
                 return rows
         return []
@@ -2345,8 +2364,8 @@ class Plugin(HttpApiMixin, ExportDialogMixin, PairingMenuMixin, MatterServerMenu
             # is a confirmed write-through, not the optimistic echo the #85
             # action does. apply_states also clears any stale error flag.
             try:
-                self.device_sync.apply_states(dev_id, [{"key": plan.setting.key,
-                                                        "value": plan.value}])
+                # state_entry, so a confirmed null carries its display text ("previous ...").
+                self.device_sync.apply_states(dev_id, [plan.setting.state_entry(plan.value)])
             except Exception as exc:  # pylint: disable=broad-except
                 # The write succeeded on the DEVICE. apply_states can raise after the state
                 # was written and primed (e.g. clearing the error flag at its end), so ask

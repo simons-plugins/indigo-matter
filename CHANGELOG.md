@@ -18,6 +18,41 @@ current version is `Info.plist`'s `PluginVersion`.
   line, instead of being sent to the lamp.
 - Nothing here has been tested on a real lamp yet.
 
+## 2026.46.0 — Brightness and white temperature after a power cut, and "Previous" is now a real choice (#441, #360)
+
+- Two new settings in the Edit Device Settings dialog of a Matter dimmer or colour light: **Brightness after power
+  cut** (dimmers and colour lights) and **White temp after power cut** (colour lights). Each is a menu with two
+  choices: "Previous brightness" / "Previous white temperature", or "A set brightness" / "A set white temperature",
+  which shows a box to type the value in. Brightness is a percentage from 1 to 100. White temperature is in kelvin,
+  within the range the lamp itself reports. A lamp that does not offer the setting does not show it.
+- "Previous state" is now a real choice for **After a power cut** (on, off, toggle) on relays, dimmers and colour
+  lights. Until now it was shown when the device held it but could not be chosen (#360). All three settings now let
+  you put a lamp back to "previous" after you have set a value.
+- White temperature is stored on the lamp in a different unit (mireds), so the value read back can differ from the
+  one you typed by a few kelvin (for example 2700 K may show as 2703 K). That is rounding, not a failed change.
+- A lamp that reports a value the setting cannot hold (some ship with a white temperature of 0) now shows "unknown"
+  for that setting, keeps the stored value, and is treated as not read, so choosing "previous" afterwards really
+  writes it. One line in the Event Log says so per lamp and setting.
+- In that case the menu's first choice now says what the lamp reported, for example "Device reports 0, which is not
+  a valid value (leave unchanged)", instead of claiming the setting was not read from the lamp.
+- A change the device does not accept is reported as before: in the Event Log, and in the device's Settings Error
+  state.
+- Checked on an IKEA KAJPLATS through matter-server 1.6.1: a write of "no value" is accepted and reads back, for
+  both brightness and white temperature. The settings dialog itself has not been checked in Indigo yet.
+
+## 2026.45.0 — The name you choose at setup is now also written to the device itself (#440)
+
+- After a successful commission, the name typed during setup (in Domio or the plugin's own commission menu) is also
+  written to the device's own name (Matter NodeLabel), so other Matter apps can show it instead of just the model
+  name. Indigo's own device naming is unchanged.
+- This happens only at commissioning, not on a later rename in Indigo. Devices commissioned before this release are
+  not changed.
+- A name another Matter app has already set on the device is never overwritten; the plugin logs that it left it
+  alone. Names longer than 32 bytes are shortened (the log line says so).
+- If the write fails or is refused, the plugin logs a warning and the commission still succeeds. A device that
+  does not list a name of its own, or whose current name could not be read, is skipped without a warning.
+- Not verified: whether iOS's Settings > General > Matter Accessories list reads this name.
+
 ## 2026.44.0 — Bridge node 0.19.3: a lock or unlock Indigo could not carry out now shows as failed in the Home app (#426)
 
 **To get this, update the plugin and then run "Install/update the Matter bridge" (Plugins > Matter).** Updating the

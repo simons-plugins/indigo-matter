@@ -26,7 +26,7 @@ from mired_units import kelvin_to_mireds, mireds_to_kelvin
 from .base import IndigoDeviceSpec, MatterCommand, NothingSentLogged, base_props, node_endpoint
 from .electrical import meter_props
 from .level_control import LevelControlHandler
-from .settings import ATTR_ATTRIBUTE_LIST, implements
+from .settings import ATTR_ATTRIBUTE_LIST, ATTR_START_UP_COLOR_TEMPERATURE_MIREDS, SETTINGS, implements
 
 CLUSTER_COLOR_CONTROL = 0x0300
 DEVICE_TYPE_COLOR_DIMMER = "matterColorDimmer"
@@ -176,6 +176,18 @@ class ColorControlHandler(LevelControlHandler):
     ATTR_COLOR_MODE = 0x0008
     ATTR_COLOR_CAPABILITIES = 0x400A
 
+    #: StartUpColorTemperatureMireds (#441), as a kelvin state. These three REPLACE the
+    #: inherited LevelControl tables: on this cluster 0x4000 is EnhancedCurrentHue, so
+    #: inheriting StartUpCurrentLevel's would send a hue report to the wrong state, and its
+    #: null pass-through would let a null hue through. (The level setting's own state is
+    #: written by the inherited LevelControl handler, which serves cluster 8 on this device.)
+    SETTING_STATES = {
+        ATTR_START_UP_COLOR_TEMPERATURE_MIREDS: "startUpColorTemperature",
+    }
+    _SETTINGS_BY_ATTRIBUTE = {s.attribute: s for s in SETTINGS if s.cluster == CLUSTER_COLOR_CONTROL}
+    accepts_null_attributes = frozenset(
+        a for a, s in _SETTINGS_BY_ATTRIBUTE.items() if s.null_state is not None)
+
     def is_primary_for(self, node: Any, endpoint: Any) -> bool:
         return True  # ColorControl is the richest handler for the endpoint
 
@@ -207,11 +219,13 @@ class ColorControlHandler(LevelControlHandler):
             self.ATTR_CURRENT_HUE, self.ATTR_CURRENT_SATURATION,
             self.ATTR_CURRENT_X, self.ATTR_CURRENT_Y,
             self.ATTR_COLOR_TEMP_MIREDS, self.ATTR_COLOR_CAPABILITIES,
+            *self.SETTING_STATES,
         ]
 
     def on_attribute_update(self, indigo_dev: Any, attribute_id: int, value: Any) -> dict:
-        if value is None:
-            return {}
+        if attribute_id in self.SETTING_STATES or value is None:
+            # A null is an answer for the setting ("previous"); for anything else it is no reading.
+            return self._setting_update(indigo_dev, attribute_id, value) if attribute_id in self.SETTING_STATES else {}
         if attribute_id == self.ATTR_COLOR_TEMP_MIREDS:
             # whiteTemperature is only a valid color level when the device actually
             # advertises it (via the color-support props above). Guard so a
