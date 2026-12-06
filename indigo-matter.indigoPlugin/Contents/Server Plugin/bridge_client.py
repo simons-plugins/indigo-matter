@@ -24,6 +24,7 @@ is pulled fresh from the injected provider each time, never cached here.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from typing import Any, Awaitable, Callable, Optional
 
@@ -156,6 +157,16 @@ HALTING_ATTACH_ERRORS = frozenset({
 })
 
 
+#: How long a ``command_begin`` request may wait for the node's answer (#426 / ADR-0023). The
+#: export engine's own wait (``export_bridge.COMMAND_BEGIN_WAIT``) is the one that decides; this
+#: only keeps the request from outliving it, so it is set to the same figure.
+COMMAND_BEGIN_TIMEOUT = 5.0
+
+
+class StaleConnection(Exception):
+    """A ``command`` is being acted on over a connection other than the one it arrived on."""
+
+
 class BridgeClient(WsJsonClient):
     """A reconnecting client for the plugin ⇄ bridge-node protocol."""
 
@@ -236,6 +247,12 @@ class BridgeClient(WsJsonClient):
         self.status: Optional[StatusReport] = None
         self._attached = False
         self._attached_event = asyncio.Event()
+        #: Which connection of this client is current: 0 before the first, then +1 each time a
+        #: socket is established (#426 / ADR-0023). One client object survives every reconnect,
+        #: so without this nothing could tell a ``command`` read off the socket that has since
+        #: dropped from one read off its replacement. Bumped on the loop thread; read from the
+        #: command worker (a plain int read).
+        self.connection_id = 0
         #: True while the node refused the attach with ``endpoint_map_invalid``
         #: and we are holding the connection open for the §1.1 recovery trio.
         self.recovery = False
@@ -279,6 +296,8 @@ class BridgeClient(WsJsonClient):
     # Handshake (§2) + frame vocabulary (the WsJsonClient hooks)
     # ------------------------------------------------------------------
     async def _handshake(self, first: Any) -> None:
+        # A new socket: everything stamped with an earlier id is from a connection that is gone.
+        self.connection_id += 1
         hello = bridge_protocol.parse_hello(first)
         self.hello = hello
         if hello.protocol_version != bridge_protocol.PROTOCOL_VERSION:
@@ -515,7 +534,9 @@ class BridgeClient(WsJsonClient):
             self.logger.exception("bridge node event %s failed on %r: %s", name, data, exc)
 
     def _dispatch_command(self, data: dict) -> None:
-        self._deliver(self._on_command, bridge_protocol.parse_command(data))
+        command = bridge_protocol.parse_command(data)
+        self._deliver(self._on_command,
+                      dataclasses.replace(command, connection_id=self.connection_id))
 
     def _dispatch_fabrics_changed(self, data: dict) -> None:
         self._deliver(
@@ -639,6 +660,44 @@ class BridgeClient(WsJsonClient):
             self.recovery = False
         self.status = bridge_protocol.parse_status(result)
         return self.status
+
+    async def command_begin(self, command_id: str, connection_id: int,
+                            timeout: float = COMMAND_BEGIN_TIMEOUT) -> bool:
+        """Ask the node's permission to run a lock command (§3.12). ``True`` only for
+        ``accepted: true``.
+
+        The connection check and the send happen in one step on the loop, so the begin cannot
+        go out over a socket that replaced the one the command arrived on. Raises
+        :class:`StaleConnection` when it would have; a node error response raises
+        :class:`BridgeProtocolError`, and a dead or silent socket raises as any request does.
+        The caller treats everything except ``True`` as a refusal.
+        """
+        if connection_id != self.connection_id or not self.connected:
+            raise StaleConnection(
+                f"command arrived on connection {connection_id}, current is {self.connection_id}")
+        result = await self._request_frame(self.proto.build_command_begin(command_id), timeout)
+        return isinstance(result, dict) and result.get(bridge_protocol.ARG_ACCEPTED) is True
+
+    async def command_result(self, command_id: str, ok: bool, reason: Optional[str] = None,
+                             timeout: float = DEFAULT_TIMEOUT) -> bool:
+        """Report a lock command's outcome (§3.13). Best effort: never raises.
+
+        Returns whether the node still wanted it. ``False`` is normal (it had already given up
+        on that command) and so is a failed send; neither is something the caller can act on,
+        so both are only logged, at debug.
+        """
+        try:
+            result = await self._request_frame(
+                self.proto.build_command_result(command_id, ok, reason), timeout)
+        except (BridgeProtocolError, ConnectionError, asyncio.TimeoutError, *_SEND_ERRORS) as exc:
+            self.logger.debug("bridge node: could not report the result of command %s (%s)",
+                              command_id, exc)
+            return False
+        accepted = isinstance(result, dict) and result.get(bridge_protocol.ARG_ACCEPTED) is True
+        if not accepted:
+            self.logger.debug("bridge node: result for command %s not wanted (already answered "
+                              "or timed out)", command_id)
+        return accepted
 
     async def upsert_endpoint(self, spec: Any, timeout: float = DEFAULT_TIMEOUT) -> int:
         """Create or update one endpoint (§3.2). Returns its endpoint number.

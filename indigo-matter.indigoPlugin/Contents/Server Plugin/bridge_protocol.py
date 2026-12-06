@@ -66,12 +66,15 @@ CMD_OPEN_WINDOW = "open_commissioning_window"
 CMD_REMOVE_FABRIC = "remove_fabric"
 CMD_FACTORY_RESET = "factory_reset"
 CMD_REBUILD_ENDPOINT_MAP = "rebuild_endpoint_map"
+#: #426 / ADR-0023, §3.12 and §3.13: the two requests that answer a lock ``command``.
+CMD_COMMAND_BEGIN = "command_begin"
+CMD_COMMAND_RESULT = "command_result"
 
 #: The complete §3 command domain. Anything else gets ``unknown_command``.
 COMMANDS = frozenset({
     CMD_ATTACH, CMD_UPSERT_ENDPOINT, CMD_REMOVE_ENDPOINT, CMD_SET_STATE, CMD_SET_REACHABLE,
     CMD_GET_STATUS, CMD_GET_PAIRING, CMD_OPEN_WINDOW, CMD_REMOVE_FABRIC, CMD_FACTORY_RESET,
-    CMD_REBUILD_ENDPOINT_MAP,
+    CMD_REBUILD_ENDPOINT_MAP, CMD_COMMAND_BEGIN, CMD_COMMAND_RESULT,
 })
 
 # attach args (§3.1)
@@ -81,6 +84,10 @@ ARG_INTENT = "intent"
 #: The §3.1 mass-removal opt-in. Without it the node refuses an attach that
 #: would remove every live endpoint (``mass_removal_refused``).
 INTENT_REPLACE_ALL = "replace_all"
+#: #426 / ADR-0023: the plugin promises to answer every ``command`` event that carries a
+#: ``commandId``. Sent on EVERY attach (the flag belongs to the socket, and a re-attach on a
+#: live socket must not lose it).
+ARG_COMMAND_RESULTS = "commandResults"
 
 # per-command args (§3.2-§3.10)
 ARG_ENDPOINT = "endpoint"
@@ -92,6 +99,10 @@ ARG_REACHABLE = "reachable"
 ARG_DURATION_SECONDS = "durationSeconds"
 ARG_FABRIC_INDEX = "fabricIndex"
 ARG_PRESERVE_ENDPOINT_NUMBERS = "preserveEndpointNumbers"
+#: §3.12 / §3.13 / §5 — the opaque id of one lock command, and the plugin's outcome for it.
+ARG_COMMAND_ID = "commandId"
+ARG_OK = "ok"
+ARG_ACCEPTED = "accepted"
 
 #: §3.8 default window duration; the node clamps to 180-900s.
 DEFAULT_WINDOW_SECONDS = 900
@@ -681,6 +692,14 @@ class BridgeCommand:
     indigo_device_id: int
     command: str
     args: dict = field(default_factory=dict)
+    #: #426 / ADR-0023: present only on a ``doorLock`` lock/unlock written to a socket that
+    #: attached with ``commandResults``. ``None`` means "dispatch as always, answer nothing".
+    command_id: Optional[str] = None
+    #: Which connection of the client this arrived on (``BridgeClient.connection_id``). Not a
+    #: wire field: the client stamps it, because the plugin must never ask a node for permission
+    #: over a socket other than the one the command came in on. ``0`` = never stamped, which no
+    #: real connection has, so an unstamped command can only be refused.
+    connection_id: int = 0
 
 
 # --------------------------------------------------------------------------
@@ -973,10 +992,16 @@ def parse_fabric_removal(result: Any) -> FabricRemoval:
 def parse_command(data: Any) -> BridgeCommand:
     """Normalise a ``command`` event's ``data`` (§5)."""
     payload = data or {}
+    raw_id = payload.get(ARG_COMMAND_ID)
+    if raw_id is not None and (not isinstance(raw_id, str) or not raw_id):
+        # Present but unusable. Treating it as absent would dispatch a lock command the node is
+        # waiting on without asking permission, so refuse to parse it; the node's own wait ends it.
+        raise ValueError(f"command event carried an unusable {ARG_COMMAND_ID}: {raw_id!r}")
     return BridgeCommand(
         indigo_device_id=int(payload[ARG_INDIGO_DEVICE_ID]),
         command=str(payload.get(KEY_COMMAND, "")),
         args=dict(payload.get(KEY_ARGS) or {}),
+        command_id=raw_id,
     )
 
 
@@ -1007,7 +1032,8 @@ class BridgeProtocol:
         }
 
     def build_attach(self, plugin_version: str, endpoints: Any,
-                     *, replace_all: bool = False, message_id: Optional[str] = None) -> dict:
+                     *, replace_all: bool = False, command_results: bool = True,
+                     message_id: Optional[str] = None) -> dict:
         """Build the §3.1 ``attach`` — declaration plus full desired endpoint set.
 
         ``replace_all`` adds ``intent: "replace_all"``, the §3.1 opt-in for an
@@ -1016,12 +1042,18 @@ class BridgeProtocol:
         WITHOUT it is left to be refused by the node with
         ``mass_removal_refused``, which is the whole point of the guard — a
         stale or half-initialised client must not silently un-export everything.
+
+        ``command_results`` adds ``commandResults: true`` (#426 / ADR-0023). It is ON by
+        default and the plugin never turns it off: the argument exists so the golden-frame
+        suite can rebuild the older attach frames, which predate it, byte for byte.
         """
         args: dict = {
             KEY_PROTOCOL_VERSION: PROTOCOL_VERSION,
             ARG_PLUGIN_VERSION: plugin_version,
             ARG_ENDPOINTS: [_endpoint_wire(spec) for spec in (endpoints or [])],
         }
+        if command_results:
+            args[ARG_COMMAND_RESULTS] = True
         if replace_all:
             args[ARG_INTENT] = INTENT_REPLACE_ALL
         return self.build_request(CMD_ATTACH, args, message_id)
@@ -1086,6 +1118,21 @@ class BridgeProtocol:
     def build_rebuild_endpoint_map(self, message_id: Optional[str] = None) -> dict:
         """§3.11 — adopt the live endpoint numbers as the new persisted map."""
         return self.build_request(CMD_REBUILD_ENDPOINT_MAP, None, message_id)
+
+    def build_command_begin(self, command_id: str, message_id: Optional[str] = None) -> dict:
+        """§3.12 — ask the node's permission to run the lock command ``command_id``."""
+        return self.build_request(CMD_COMMAND_BEGIN, {ARG_COMMAND_ID: str(command_id)}, message_id)
+
+    def build_command_result(self, command_id: str, ok: bool, reason: Optional[str] = None,
+                             message_id: Optional[str] = None) -> dict:
+        """§3.13 — report the outcome of the lock command ``command_id``.
+
+        ``reason`` is left out when empty, as the golden frames have it.
+        """
+        args: dict = {ARG_COMMAND_ID: str(command_id), ARG_OK: bool(ok)}
+        if reason:
+            args[KEY_REASON] = str(reason)
+        return self.build_request(CMD_COMMAND_RESULT, args, message_id)
 
     # ------------------------------------------------------------------
     # Inbound classification

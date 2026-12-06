@@ -64,13 +64,6 @@ UNBUILDABLE = {
     # command. (It used to be `upsert_endpoint`, "unknown" only until the node
     # grew the handler, which made the fixture expire on its own.)
     "unknown_command": lambda request: request["command"] not in bridge_protocol.COMMANDS,
-    # #426 / ADR-0023, node half only: the plugin has no builder for these yet. The command_* lambdas are true
-    # only while that is so, so the plugin half fails here and drops them; the attach one does NOT expire on
-    # its own, so the plugin half must remove it by hand when build_attach grows `commandResults`.
-    "attach_command_results": lambda request: "commandResults" in request["args"],
-    **{name: (lambda request: request["command"] not in bridge_protocol.COMMANDS)
-       for name in ("command_begin_accepted", "command_begin_refused", "command_result_accepted",
-                    "command_result_failure_accepted", "command_result_refused")},
 }
 
 #: Endpoint specs that deliberately carry a role outside the §4.2 enum, to pin
@@ -90,6 +83,8 @@ def _build(proto: BridgeProtocol, request: dict):
             args["pluginVersion"],
             [EndpointSpec.from_wire(spec) for spec in args["endpoints"]],
             replace_all=args.get("intent") == bridge_protocol.INTENT_REPLACE_ALL,
+            # Only the #426 attach frame carries it; the older golden frames predate it.
+            command_results=bridge_protocol.ARG_COMMAND_RESULTS in args,
             message_id=mid,
         )
     if command == bridge_protocol.CMD_UPSERT_ENDPOINT:
@@ -112,6 +107,10 @@ def _build(proto: BridgeProtocol, request: dict):
         return proto.build_factory_reset(args["preserveEndpointNumbers"], mid)
     if command == bridge_protocol.CMD_REBUILD_ENDPOINT_MAP:
         return proto.build_rebuild_endpoint_map(mid)
+    if command == bridge_protocol.CMD_COMMAND_BEGIN:
+        return proto.build_command_begin(args["commandId"], mid)
+    if command == bridge_protocol.CMD_COMMAND_RESULT:
+        return proto.build_command_result(args["commandId"], args["ok"], args.get("reason"), mid)
     raise AssertionError(f"no builder for command {command!r}")
 
 
@@ -136,7 +135,8 @@ class TestRequests:
         # §3.1: the mass-removal opt-in must never appear by default.
         plain = BridgeProtocol().build_attach("2026.8.1", [], message_id="x")
         assert bridge_protocol.ARG_INTENT not in plain["args"]
-        deliberate = BridgeProtocol().build_attach("2026.8.1", [], replace_all=True, message_id="x")
+        deliberate = BridgeProtocol().build_attach(
+            "2026.8.1", [], replace_all=True, command_results=False, message_id="x")
         assert deliberate["args"][bridge_protocol.ARG_INTENT] == bridge_protocol.INTENT_REPLACE_ALL
         assert deliberate == BY_NAME["attach_replace_all"]["request"] | {"message_id": "x"}
 
