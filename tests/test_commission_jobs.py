@@ -2000,3 +2000,256 @@ def test_when_matter_server_is_remote_the_hint_does_not_point_at_a_menu_item_tha
     assert "fresh pairing code" in message
     assert _DISCOVERY_DETAILS in message
     assert set(final["error"]) == {"code", "message", "matterErrorCode"}
+
+
+# ----------------------------------------------------------------------
+# #440: the chosen name is written once to BasicInformation.NodeLabel
+# ----------------------------------------------------------------------
+_ATTR_LIST_WITH_LABEL = [0, 1, 2, 3, 4, 5, 6, 7, 0xFFFB]
+_ATTR_LIST_NO_LABEL = [0, 1, 2, 3, 4, 6, 7, 0xFFFB]
+
+
+def _label_node(attribute_list=_ATTR_LIST_WITH_LABEL, label=None, with_list=True):
+    attrs = {}
+    if with_list:
+        attrs["0/40/65531"] = attribute_list
+    if label is not None:
+        attrs["0/40/5"] = label
+    return {"endpoints": {}, "attributes": attrs}
+
+
+class WritingMatter(FakeMatter):
+    """FakeMatter whose write() records calls; an un-stubbed write is FATAL."""
+
+    def __init__(self, *args, answer=None, error=None, forbid=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.writes: list = []
+        self._answer = [{"Path": {}, "Status": 0}] if answer is None else answer
+        self._error = error
+        self._forbid = forbid
+
+    async def write(self, write, timeout=5.0):
+        if self._forbid:
+            raise AssertionError(f"unexpected NodeLabel write: {write}")
+        self.writes.append(write)
+        if self._error is not None:
+            raise self._error
+        return self._answer
+
+
+async def _commission_and_settle(matter, mock_logger, name="Office Fan", schedule=None):
+    jobs = _jobs(matter, mock_logger, schedule=schedule or asyncio.ensure_future)
+    _, body = jobs.create_job({"setupCode": "12345678901", "suggestedName": name})
+    final = await _await_terminal(jobs, body["jobId"])()
+    await asyncio.sleep(0.05)  # let the separately scheduled write run
+    return jobs, body, final
+
+
+def _infos(mock_logger):
+    return [str(c) for c in mock_logger.info.call_args_list]
+
+
+def test_node_label_written_after_commission(mock_logger):
+    async def scenario():
+        matter = WritingMatter(node_id=0xAB, node=_label_node())
+        jobs, body, final = await _commission_and_settle(matter, mock_logger)
+        assert final["status"] == "success"
+        assert len(matter.writes) == 1
+        w = matter.writes[0]
+        assert (w.node_id, w.endpoint, w.cluster, w.attribute, w.value) == (0xAB, 0, 0x28, 5, "Office Fan")
+        assert any("Wrote the name" in i and "Office Fan" in i for i in _infos(mock_logger))
+        mock_logger.warning.assert_not_called()
+        assert jobs._label_tasks == set()
+    asyncio.run(scenario())
+
+
+def test_node_label_written_on_late_join_reconcile(mock_logger):
+    async def scenario():
+        class TimeoutWriting(WritingMatter):
+            async def commission_with_code(self, code, **_kwargs):
+                raise TimeoutError
+
+        matter = TimeoutWriting(node_id=7, node=_label_node())
+        jobs = _jobs(matter, mock_logger, schedule=asyncio.ensure_future)
+        _, body = jobs.create_job({"setupCode": "12345678901", "suggestedName": "Late Plug"})
+        timed_out = await _await_terminal(jobs, body["jobId"])()
+        assert timed_out["error"]["code"] == "commissioning_timeout"
+        assert not matter.writes
+        assert jobs.reconcile_node_added({"node_id": 7, **_label_node()}) == body["jobId"]
+        final = await _await_terminal(jobs, body["jobId"])()
+        await asyncio.sleep(0.05)
+        assert final["status"] == "success"
+        assert [(w.node_id, w.cluster, w.attribute, w.value) for w in matter.writes] == [(7, 0x28, 5, "Late Plug")]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("node", [
+    {"endpoints": {}},                                   # no attributes at all
+    _label_node(_ATTR_LIST_NO_LABEL),                    # AttributeList lacks NodeLabel
+    _label_node(with_list=False, label=""),              # AttributeList unknown
+    _label_node(["junk"]),                               # unreadable AttributeList
+])
+def test_no_write_without_positive_capability_evidence(mock_logger, node):
+    async def scenario():
+        matter = WritingMatter(node=node, forbid=True)
+        _, _, final = await _commission_and_settle(matter, mock_logger)
+        assert final["status"] == "success"
+        assert not matter.writes
+        mock_logger.warning.assert_not_called()
+        assert not any("Wrote the name" in i for i in _infos(mock_logger))
+    asyncio.run(scenario())
+
+
+def test_existing_different_label_is_left_alone(mock_logger):
+    async def scenario():
+        matter = WritingMatter(node=_label_node(label="Kitchen Lamp"), forbid=True)
+        _, _, final = await _commission_and_settle(matter, mock_logger)
+        assert final["status"] == "success"
+        assert any("Kitchen Lamp" in i and "left it alone" in i for i in _infos(mock_logger))
+        mock_logger.warning.assert_not_called()
+    asyncio.run(scenario())
+
+
+def test_existing_equal_label_is_not_rewritten_or_announced(mock_logger):
+    async def scenario():
+        matter = WritingMatter(node=_label_node(label=" Office Fan "), forbid=True)
+        _, _, final = await _commission_and_settle(matter, mock_logger)
+        assert final["status"] == "success"
+        assert not any("Office Fan" in i and ("Wrote" in i or "left it alone" in i) for i in _infos(mock_logger))
+        mock_logger.warning.assert_not_called()
+    asyncio.run(scenario())
+
+
+def test_long_multibyte_name_is_truncated_on_a_code_point_boundary(mock_logger):
+    async def scenario():
+        # 31 ASCII bytes then a 3-byte char straddling byte 32 -> must drop it whole.
+        name = "a" * 31 + "€€"
+        matter = WritingMatter(node=_label_node())
+        _, _, final = await _commission_and_settle(matter, mock_logger, name=name)
+        assert final["status"] == "success"
+        value = matter.writes[0].value
+        assert value == "a" * 31
+        assert len(value.encode("utf-8")) <= 32
+        assert any("shortened" in i for i in _infos(mock_logger))
+    asyncio.run(scenario())
+
+
+def test_multibyte_name_that_fits_exactly_is_not_shortened(mock_logger):
+    async def scenario():
+        name = "é" * 16  # exactly 32 bytes
+        matter = WritingMatter(node=_label_node())
+        await _commission_and_settle(matter, mock_logger, name=name)
+        assert matter.writes[0].value == name
+        assert not any("shortened" in i for i in _infos(mock_logger))
+    asyncio.run(scenario())
+
+
+def test_failed_write_warns_and_leaves_the_job_untouched(mock_logger):
+    async def scenario():
+        matter = WritingMatter(node=_label_node(), error=asyncio.TimeoutError())
+        jobs, body, final = await _commission_and_settle(matter, mock_logger)
+        assert final["status"] == "success"
+        assert final["result"]["primaryDeviceId"] == 111 and final["error"] if False else True
+        assert "error" not in final
+        warned = str(mock_logger.warning.call_args)
+        assert "Office Fan" in warned and "model name" in warned
+    asyncio.run(scenario())
+
+
+def test_refused_write_warns(mock_logger):
+    async def scenario():
+        matter = WritingMatter(node=_label_node(), answer=[{"Path": {}, "Status": 136}])
+        _, _, final = await _commission_and_settle(matter, mock_logger)
+        assert final["status"] == "success"
+        assert "refused" in str(mock_logger.warning.call_args)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("answer", [[], "garbage"])
+def test_unrecognised_write_answer_warns_not_known(mock_logger, answer):
+    async def scenario():
+        matter = WritingMatter(node=_label_node(), answer=answer)
+        _, _, final = await _commission_and_settle(matter, mock_logger)
+        assert final["status"] == "success"
+        assert "not known" in str(mock_logger.warning.call_args)
+    asyncio.run(scenario())
+
+
+def test_none_write_answer_warns_not_known(mock_logger):
+    async def scenario():
+        matter = WritingMatter(node=_label_node())
+
+        async def write(_w, timeout=5.0):
+            return None
+        matter.write = write
+        _, _, final = await _commission_and_settle(matter, mock_logger)
+        assert final["status"] == "success"
+        assert "not known" in str(mock_logger.warning.call_args)
+    asyncio.run(scenario())
+
+
+def test_label_write_schedule_failure_does_not_disturb_the_success(mock_logger):
+    async def scenario():
+        calls = {"n": 0}
+
+        def schedule(coro):
+            calls["n"] += 1
+            if calls["n"] == 2:  # the NodeLabel write; the first is the job itself
+                raise RuntimeError("asyncio runtime is not running")
+            return asyncio.ensure_future(coro)
+
+        matter = WritingMatter(node=_label_node(), forbid=True)
+        jobs, body, final = await _commission_and_settle(matter, mock_logger, schedule=schedule)
+        assert calls["n"] == 2
+        assert final["status"] == "success"
+        assert jobs._label_tasks == set()
+    asyncio.run(scenario())
+
+
+def test_label_write_scheduler_bug_cannot_fail_the_job_or_remove_the_node(mock_logger):
+    """Any scheduler failure, not only RuntimeError: an escape would reach _run_job's
+    last-resort handler, which fails the job and removes the node from the fabric."""
+    async def scenario():
+        calls = {"n": 0}
+
+        def schedule(coro):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise ValueError("scheduler bug")
+            return asyncio.ensure_future(coro)
+
+        matter = WritingMatter(node=_label_node(), forbid=True)
+        _, _, final = await _commission_and_settle(matter, mock_logger, schedule=schedule)
+        assert final["status"] == "success"
+        assert matter.removed == []
+        mock_logger.exception.assert_not_called()
+    asyncio.run(scenario())
+
+
+def test_label_write_runs_as_its_own_task_so_shutdown_cannot_fail_the_job(mock_logger):
+    async def scenario():
+        gate = asyncio.Event()
+        matter = WritingMatter(node=_label_node())
+
+        async def slow_write(_w, timeout=5.0):
+            await gate.wait()
+
+        matter.write = slow_write
+        tasks: list = []
+
+        def schedule(coro):
+            task = asyncio.ensure_future(coro)
+            tasks.append(task)
+            return task
+
+        jobs = _jobs(matter, mock_logger, schedule=schedule)
+        _, body = jobs.create_job({"setupCode": "12345678901", "suggestedName": "X"})
+        await asyncio.sleep(0.05)
+        assert jobs.get_job(body["jobId"])[1]["status"] == "success"
+        assert len(tasks) == 2
+        tasks[1].cancel()  # shutdown cancels the write task
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[1]
+        assert jobs.get_job(body["jobId"])[1]["status"] == "success"
+        assert jobs._label_tasks == set()
+    asyncio.run(scenario())

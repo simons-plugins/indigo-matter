@@ -136,7 +136,8 @@ GLOBAL_ATTRIBUTES: dict[int, str] = {
 #: only ever claims the plugin does not offer something.
 INFRASTRUCTURE_CLUSTERS: frozenset = frozenset({
     0x0003,  # Identify — IdentifyTime is a momentary command, not a setting
-    0x0028,  # BasicInformation — NodeLabel/Location/LocalConfigDisabled
+    0x0028,  # BasicInformation — NodeLabel/Location/LocalConfigDisabled. The chosen name is written to
+             # NodeLabel once at commissioning (#440); a one-off write is not a setting, so still not offered.
     0x0030,  # GeneralCommissioning — Breadcrumb
     0x0031,  # NetworkCommissioning — InterfaceEnabled
     0x0453,  # ThreadNetworkDirectory — PreferredExtendedPanId
