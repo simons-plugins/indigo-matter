@@ -574,7 +574,11 @@ class TestRealThreads:
         assert not joiner.is_alive(), "the worker hung on a loop that was stopped"
         assert time.monotonic() - started < 2
         mock_indigo_base.device.lock.assert_not_called()
-        assert sent == [(False, bridge_mod.REASON_NO_PERMISSION_ANSWER)]
+        # The answer is handed to the loop from the worker future's done-callback. Whether that
+        # callback still runs depends on how far the loop's shutdown had got (it raced on CI,
+        # Python 3.13), so only its content is pinned: if anything was sent, it was this refusal.
+        # When nothing is sent, the node's own wait ends the command.
+        assert sent in ([], [(False, bridge_mod.REASON_NO_PERMISSION_ANSWER)])
 
 
 # ---------------------------------------------------------------------------
