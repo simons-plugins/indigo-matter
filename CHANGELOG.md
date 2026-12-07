@@ -8,6 +8,8 @@ current version is `Info.plist`'s `PluginVersion`.
 - The text beside "Enable Matter export" ran off the right edge of the dialog. It is now shorter.
 - The long note under "Allow test/development device certificates" lost its last few words. It is now two shorter
   notes.
+- The "Matter bridge (export)" and "Connection details" headings were blue, which is very hard to read in Dark
+  Mode. They now use the normal text colour.
 - The 2026.47.1 layout has since been looked at on a real server, which is how these two were found. This fix has
   not been looked at yet.
 

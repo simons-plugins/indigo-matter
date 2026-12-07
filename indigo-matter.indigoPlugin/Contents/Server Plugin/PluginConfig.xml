@@ -9,7 +9,9 @@
      Label fields wrap. Each help label repeats its control's visibility binding.
      Keep a checkbox Description to about 50 characters (a longer one runs off the right
      edge of the dialog), and a help label to about 400: a 690-character label lost its
-     last line, so the longest note is split across two labels. -->
+     last line, so the longest note is split across two labels.
+     Section headings use the default text colour: fontColor="blue" is close to unreadable
+     on a dark window. -->
 <PluginConfig>
     <Field id="introLabel" type="label">
         <Label>Where is the Matter controller (matter-server) running? On this Mac, the plugin starts and manages it for you — there is nothing else to set up.</Label>
@@ -82,7 +84,7 @@
     <Field id="remoteSep" type="separator"
            visibleBindingId="serverLocation" visibleBindingValue="remote"
            alwaysUseInDialogHeightCalc="true"/>
-    <Field id="remoteHeader" type="label" fontColor="blue"
+    <Field id="remoteHeader" type="label"
            visibleBindingId="serverLocation" visibleBindingValue="remote"
            alwaysUseInDialogHeightCalc="true">
         <Label>Connection details</Label>
@@ -124,7 +126,7 @@
          labels are static in Indigo, so a read-only textfield is the only way to
          show a value computed at open time. -->
     <Field id="exportSep" type="separator"/>
-    <Field id="exportHeader" type="label" fontColor="blue">
+    <Field id="exportHeader" type="label">
         <Label>Matter bridge (export)</Label>
     </Field>
     <Field id="exportEnabled" type="checkbox" defaultValue="true">
