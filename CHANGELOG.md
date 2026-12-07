@@ -3,6 +3,14 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.47.1 — The help text in the plugin's Configure dialog is now visible
+
+- Seven settings had explanations that Indigo never displayed in full. The notes on the Node bin directory, Primary
+  network interface, Fabric label and the two export ports were not shown at all, and the notes on "Allow
+  test/development device certificates" and "Enable Matter export" were cut off after the first few words.
+- Each note is now small grey text under its setting, and it wraps. No setting, default or behaviour changed.
+- Not yet looked at in the dialog on a real server.
+
 ## 2026.47.0 — A colour-temperature-only lamp no longer shows a colour picker (#445)
 
 - Lamps are now set up from what each one reports about itself. A white-spectrum bulb (for example the IKEA
