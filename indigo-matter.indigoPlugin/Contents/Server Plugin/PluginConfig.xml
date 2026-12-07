@@ -1,7 +1,12 @@
 <?xml version="1.0"?>
 <!-- Conditional fields carry alwaysUseInDialogHeightCalc="true" so Indigo reserves
      their height at open time — otherwise the window is sized for the default
-     (local) view and the taller "On another computer" / advanced sections overflow. -->
+     (local) view and the taller "On another computer" / advanced sections overflow.
+
+     Help text lives in small grey label fields (id ends "Help"), not in <Description>.
+     Indigo shows a Description on a checkbox as one line that does not wrap, and a hard
+     return cuts it off with "…". On a text field a Description is not shown at all.
+     Label fields wrap. Each help label repeats its control's visibility binding. -->
 <PluginConfig>
     <Field id="introLabel" type="label">
         <Label>Where is the Matter controller (matter-server) running? On this Mac, the plugin starts and manages it for you — there is nothing else to set up.</Label>
@@ -31,15 +36,21 @@
            visibleBindingId="showAdvanced" visibleBindingValue="true"
            alwaysUseInDialogHeightCalc="true">
         <Label>Node bin directory (optional):</Label>
-        <Description>Directory containing node/npx. Leave blank to auto-detect
-            (Homebrew, then nvm, then PATH). nvm users can pin a version here, e.g.
-            ~/.nvm/versions/node/v22.18.0/bin; Homebrew users normally leave it blank.</Description>
+    </Field>
+    <Field id="nodeBinDirHelp" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true"
+           visibleBindingId="showAdvanced" visibleBindingValue="true" alwaysUseInDialogHeightCalc="true">
+        <Label>Directory containing node/npx. Leave blank to auto-detect (Homebrew, then nvm, then PATH). nvm users can pin a version here, e.g. ~/.nvm/versions/node/v22.18.0/bin; Homebrew users normally leave it blank.</Label>
     </Field>
     <Field id="primaryInterface" type="textfield" defaultValue="en0"
            visibleBindingId="showAdvanced" visibleBindingValue="true"
            alwaysUseInDialogHeightCalc="true">
         <Label>Primary network interface:</Label>
-        <Description>macOS interface matter-server uses for Matter/Thread discovery (e.g. en0).</Description>
+    </Field>
+    <Field id="primaryInterfaceHelp" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true"
+           visibleBindingId="showAdvanced" visibleBindingValue="true" alwaysUseInDialogHeightCalc="true">
+        <Label>macOS interface matter-server uses for Matter/Thread discovery (e.g. en0).</Label>
     </Field>
     <Field id="storagePath" type="textfield"
            defaultValue="~/Library/Application Support/com.simons-plugins.indigo-matter/matter-server"
@@ -51,16 +62,12 @@
            visibleBindingId="showAdvanced" visibleBindingValue="true"
            alwaysUseInDialogHeightCalc="true">
         <Label>Allow test/development device certificates:</Label>
-        <Description>Additionally trusts the Matter test-net DCL, so devices whose
-            certificates chain to a test root are accepted — needed for dev bridges such
-            as Homebridge. From matter-server 1.6.0 it also accepts a device that does
-            not report the vendor or product ID its Certification Declaration is checked
-            against, a check production verification would otherwise refuse it on. It
-            also allows test-net OTA firmware to be offered to commissioned devices, so
-            leave it off unless a commissioning attempt fails on device attestation, and
-            untick it once that device is paired. Applies to the managed server on this
-            Mac; takes effect when the plugin reloads, or via Plugins ▸ Matter ▸ Restart
-            the Matter controller.</Description>
+        <Description>Also trust the Matter test-net DCL (for dev bridges)</Description>
+    </Field>
+    <Field id="enableTestNetDclHelp" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true"
+           visibleBindingId="showAdvanced" visibleBindingValue="true" alwaysUseInDialogHeightCalc="true">
+        <Label>Additionally trusts the Matter test-net DCL, so devices whose certificates chain to a test root are accepted — needed for dev bridges such as Homebridge. From matter-server 1.6.0 it also accepts a device that does not report the vendor or product ID its Certification Declaration is checked against, a check production verification would otherwise refuse it on. It also allows test-net OTA firmware to be offered to commissioned devices, so leave it off unless a commissioning attempt fails on device attestation, and untick it once that device is paired. Applies to the managed server on this Mac; takes effect when the plugin reloads, or via Plugins ▸ Matter ▸ Restart the Matter controller.</Label>
     </Field>
 
     <!-- REMOTE: connect to a matter-server on another computer -->
@@ -81,8 +88,7 @@
            alignWithControl="true"
            visibleBindingId="serverLocation" visibleBindingValue="remote"
            alwaysUseInDialogHeightCalc="true">
-        <Label>Hostname or IP only — no "http://" and no port here (e.g. 192.168.1.20).
-            The remote matter-server must bind to a reachable address, not 127.0.0.1.</Label>
+        <Label>Hostname or IP only — no "http://" and no port here (e.g. 192.168.1.20). The remote matter-server must bind to a reachable address, not 127.0.0.1.</Label>
     </Field>
     <Field id="matterServerPort" type="textfield" defaultValue="5580"
            visibleBindingId="serverLocation" visibleBindingValue="remote"
@@ -115,11 +121,11 @@
     </Field>
     <Field id="exportEnabled" type="checkbox" defaultValue="true">
         <Label>Enable Matter export:</Label>
-        <Description>Publishes the devices listed in "Manage Matter Exports…" to Apple Home
-            and other ecosystems. Unticking this stops the bridge and its accessories go
-            unavailable — it does NOT unpair anything or delete accessories, so ticking it
-            again brings them straight back. Nothing runs until at least one device is
-            exported.</Description>
+        <Description>Publish the exported devices to Apple Home and other ecosystems</Description>
+    </Field>
+    <Field id="exportEnabledHelp" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true">
+        <Label>Publishes the devices listed in "Manage Matter Exports…" to Apple Home and other ecosystems. Unticking this stops the bridge and its accessories go unavailable — it does NOT unpair anything or delete accessories, so ticking it again brings them straight back. Nothing runs until at least one device is exported.</Label>
     </Field>
     <Field id="exportReadout" type="textfield" readonly="true">
         <Label>Status:</Label>
@@ -131,29 +137,31 @@
            visibleBindingId="showExportAdvanced" visibleBindingValue="true"
            alwaysUseInDialogHeightCalc="true">
         <Label>Bridge control port (loopback):</Label>
-        <Description>How the plugin talks to the bridge node. Loopback only — nothing outside
-            this Mac can reach it. Change it only if something else already uses 5581.</Description>
+    </Field>
+    <Field id="bridgeWsPortHelp" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true"
+           visibleBindingId="showExportAdvanced" visibleBindingValue="true" alwaysUseInDialogHeightCalc="true">
+        <Label>How the plugin talks to the bridge node. Loopback only — nothing outside this Mac can reach it. Change it only if something else already uses 5581.</Label>
     </Field>
     <Field id="bridgeMatterPort" type="textfield" defaultValue="5540"
            visibleBindingId="showExportAdvanced" visibleBindingValue="true"
            alwaysUseInDialogHeightCalc="true">
         <Label>Matter port:</Label>
-        <Description>The port ecosystems reach the bridge on. 5540 is the Matter default and
-            is what Alexa expects; move it only if another Matter stack on this Mac
-            (Homebridge 2.x, matterbridge, Home Assistant) already holds it — the bridge's
-            log will say so. Changing it takes effect on the next plugin reload.</Description>
+    </Field>
+    <Field id="bridgeMatterPortHelp" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true"
+           visibleBindingId="showExportAdvanced" visibleBindingValue="true" alwaysUseInDialogHeightCalc="true">
+        <Label>The port ecosystems reach the bridge on. 5540 is the Matter default and is what Alexa expects; move it only if another Matter stack on this Mac (Homebridge 2.x, matterbridge, Home Assistant) already holds it — the bridge's log will say so. Changing it takes effect on the next plugin reload.</Label>
     </Field>
 
     <!-- Always shown -->
     <Field id="fabricSep" type="separator"/>
     <Field id="fabricLabel" type="textfield" defaultValue="Indigo">
         <Label>Fabric label:</Label>
-        <Description>How this Indigo controller is named on your Matter devices —
-            it's what other ecosystems' apps show in their "connected services" /
-            admin lists. Checked on every connect and changed only when matter-server's
-            label differs (this renames it on existing devices too). If matter-server
-            keeps its own label, the Event Log says so. Max 32 characters; blank resets
-            to Indigo.</Description>
+    </Field>
+    <Field id="fabricLabelHelp" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true">
+        <Label>How this Indigo controller is named on your Matter devices — it's what other ecosystems' apps show in their "connected services" / admin lists. Checked on every connect and changed only when matter-server's label differs (this renames it on existing devices too). If matter-server keeps its own label, the Event Log says so. Max 32 characters; blank resets to Indigo.</Label>
     </Field>
     <Field id="verboseLogging" type="checkbox" defaultValue="false">
         <Label>Verbose Matter logging:</Label>
