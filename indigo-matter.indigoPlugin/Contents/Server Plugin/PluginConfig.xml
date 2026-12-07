@@ -6,7 +6,10 @@
      Help text lives in small grey label fields (id ends "Help"), not in <Description>.
      Indigo shows a Description on a checkbox as one line that does not wrap, and a hard
      return cuts it off with "…". On a text field a Description is not shown at all.
-     Label fields wrap. Each help label repeats its control's visibility binding. -->
+     Label fields wrap. Each help label repeats its control's visibility binding.
+     Keep a checkbox Description to about 50 characters (a longer one runs off the right
+     edge of the dialog), and a help label to about 400: a 690-character label lost its
+     last line, so the longest note is split across two labels. -->
 <PluginConfig>
     <Field id="introLabel" type="label">
         <Label>Where is the Matter controller (matter-server) running? On this Mac, the plugin starts and manages it for you — there is nothing else to set up.</Label>
@@ -67,7 +70,12 @@
     <Field id="enableTestNetDclHelp" type="label" fontSize="small" fontColor="darkgray"
            alignWithControl="true"
            visibleBindingId="showAdvanced" visibleBindingValue="true" alwaysUseInDialogHeightCalc="true">
-        <Label>Additionally trusts the Matter test-net DCL, so devices whose certificates chain to a test root are accepted — needed for dev bridges such as Homebridge. From matter-server 1.6.0 it also accepts a device that does not report the vendor or product ID its Certification Declaration is checked against, a check production verification would otherwise refuse it on. It also allows test-net OTA firmware to be offered to commissioned devices, so leave it off unless a commissioning attempt fails on device attestation, and untick it once that device is paired. Applies to the managed server on this Mac; takes effect when the plugin reloads, or via Plugins ▸ Matter ▸ Restart the Matter controller.</Label>
+        <Label>Additionally trusts the Matter test-net DCL, so devices whose certificates chain to a test root are accepted — needed for dev bridges such as Homebridge. From matter-server 1.6.0 it also accepts a device that does not report the vendor or product ID its Certification Declaration is checked against, a check production verification would otherwise refuse it on.</Label>
+    </Field>
+    <Field id="enableTestNetDclHelp2" type="label" fontSize="small" fontColor="darkgray"
+           alignWithControl="true"
+           visibleBindingId="showAdvanced" visibleBindingValue="true" alwaysUseInDialogHeightCalc="true">
+        <Label>It also allows test-net OTA firmware to be offered to commissioned devices, so leave it off unless a commissioning attempt fails on device attestation, and untick it once that device is paired. Applies to the managed server on this Mac; takes effect when the plugin reloads, or via Plugins ▸ Matter ▸ Restart the Matter controller.</Label>
     </Field>
 
     <!-- REMOTE: connect to a matter-server on another computer -->
@@ -121,7 +129,7 @@
     </Field>
     <Field id="exportEnabled" type="checkbox" defaultValue="true">
         <Label>Enable Matter export:</Label>
-        <Description>Publish the exported devices to Apple Home and other ecosystems</Description>
+        <Description>Publish exported devices to other ecosystems</Description>
     </Field>
     <Field id="exportEnabledHelp" type="label" fontSize="small" fontColor="darkgray"
            alignWithControl="true">

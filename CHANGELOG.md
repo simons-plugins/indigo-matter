@@ -3,6 +3,14 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.47.2 — Two pieces of text in the Configure dialog are no longer cut off
+
+- The text beside "Enable Matter export" ran off the right edge of the dialog. It is now shorter.
+- The long note under "Allow test/development device certificates" lost its last few words. It is now two shorter
+  notes.
+- The 2026.47.1 layout has since been looked at on a real server, which is how these two were found. This fix has
+  not been looked at yet.
+
 ## 2026.47.1 — The help text in the plugin's Configure dialog is now visible
 
 - Seven settings had explanations that Indigo never displayed in full. The notes on the Node bin directory, Primary
