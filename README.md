@@ -186,6 +186,40 @@ Install/update the Matter bridge** — and then pick your devices in *Manage Mat
 Exports…*. The bridge starts itself once something is exported. Full walkthrough in the
 install guide.
 
+### Settings in the Configure dialog
+
+The dialog (**Plugins ▸ Matter ▸ Configure…**) has room for only a line or two under each setting. The full notes:
+
+- **Node bin directory.** Directory containing node/npx. Leave blank to auto-detect (Homebrew,
+  then nvm, then PATH). nvm users can pin a version here, e.g.
+  ~/.nvm/versions/node/v22.18.0/bin; Homebrew users normally leave it blank.
+- **Primary network interface.** macOS interface matter-server uses for Matter/Thread discovery
+  (e.g. en0).
+- **Allow test/development device certificates.** Additionally trusts the Matter test-net DCL,
+  so devices whose certificates chain to a test root are accepted — needed for dev bridges such
+  as Homebridge. From matter-server 1.6.0 it also accepts a device that does not report the
+  vendor or product ID its Certification Declaration is checked against, a check production
+  verification would otherwise refuse it on. It also allows test-net OTA firmware to be offered
+  to commissioned devices, so leave it off unless a commissioning attempt fails on device
+  attestation, and untick it once that device is paired. Applies to the managed server on this
+  Mac; takes effect when the plugin reloads, or via Plugins ▸ Matter ▸ Restart the Matter
+  controller.
+- **Enable Matter export.** Publishes the devices listed in "Manage Matter Exports…" to Apple
+  Home and other ecosystems. Unticking this stops the bridge and its accessories go unavailable
+  — it does NOT unpair anything or delete accessories, so ticking it again brings them straight
+  back. Nothing runs until at least one device is exported.
+- **Bridge control port (loopback).** How the plugin talks to the bridge node. Loopback only —
+  nothing outside this Mac can reach it. Change it only if something else already uses 5581.
+- **Matter port.** The port ecosystems reach the bridge on. 5540 is the Matter default and is
+  what Alexa expects; move it only if another Matter stack on this Mac (Homebridge 2.x,
+  matterbridge, Home Assistant) already holds it — the bridge's log will say so. Changing it
+  takes effect on the next plugin reload.
+- **Fabric label.** How this Indigo controller is named on your Matter devices — it's what other
+  ecosystems' apps show in their "connected services" / admin lists. Checked on every connect
+  and changed only when matter-server's label differs (this renames it on existing devices too).
+  If matter-server keeps its own label, the Event Log says so. Max 32 characters; blank resets
+  to Indigo.
+
 ## Requirements
 
 - Indigo 2025.2+ on macOS.
