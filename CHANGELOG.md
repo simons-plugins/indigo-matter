@@ -3,6 +3,18 @@
 Notable changes per release. Versions are `YYYY.R.P`; the authoritative
 current version is `Info.plist`'s `PluginVersion`.
 
+## 2026.47.2 — The Configure dialog fits on screen, and nothing in it is cut off
+
+- The notes added in 2026.47.1 were too long. With "Show advanced server settings" ticked the dialog grew taller than
+  the window, which cannot scroll, so "Verbose Matter logging" and the WebSocket trace checkbox were pushed off the
+  bottom. Every note is now one to four lines.
+- The full notes moved to the README, under "Settings in the Configure dialog".
+- The text beside "Enable Matter export" and "Allow test/development device certificates" ran off the right edge.
+  Both are shorter.
+- The "Matter bridge (export)" and "Connection details" headings were blue, which is very hard to read in Dark
+  Mode. They now use the normal text colour.
+- Found from screenshots of the dialog on a real server. The shortened notes have not been looked at yet.
+
 ## 2026.47.1 — The help text in the plugin's Configure dialog is now visible
 
 - Seven settings had explanations that Indigo never displayed in full. The notes on the Node bin directory, Primary
